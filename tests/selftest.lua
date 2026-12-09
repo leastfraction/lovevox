@@ -919,7 +919,7 @@ function T.run(ctx)
   local tps = tonumber(sunvox.getTicksPerSecond())
   local rtProj = clickProject()
   local rtc = assert(clockMod.new(rtProj, {
-    bpm = 120, lpb = 4, lookahead = 0.2,
+    bpm = 120, lpb = 4, lookahead = 0.2, debugStamps = true,
     ticks = function() return math.floor(sim * tps + 0.5) end,
   }))
   rtc:start()
@@ -948,6 +948,20 @@ function T.run(ctx)
   check("real-time stamps stay on the beat across uneven dt", gapOk,
     ("%d beats, worst gap error %.3f ms"):format(#beatTicks, worstGap))
   rtProj:close()
+
+  local quiet = clickProject()
+  local plain = assert(clockMod.new(quiet, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+  check("stamps are off unless debugStamps is set", plain._stamps == nil)
+  plain:start()
+  plain:every("beat", { module = "Click", note = "C5", vel = 1, track = 0 })
+  for _ = 1, 40 do plain:update(0.05) end
+  plain:stop()
+  check("a running clock does not store stamps by default", plain._stamps == nil)
+  quiet:close()
+  check("setAudioSlice rejects a bad size", (errmsg(sunvox.setAudioSlice, 1.5) or ""):find("positive integer") ~= nil)
+  sunvox.setAudioSlice(64)
+  check("setAudioSlice changes the render slice", sunvox.AUDIO_SLICE == 64)
+  sunvox.setAudioSlice(16)
 
   package.loaded["lib.sunvox"] = sunvox
   local vendored = loadStrict("sunvox/clock.lua", "lib.sunvox.clock")

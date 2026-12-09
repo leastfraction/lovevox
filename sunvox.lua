@@ -406,6 +406,17 @@ end
 function lib.setAudioTimeSource(fn)
   S.audioTime = fn
 end
+--- How many frames render() pulls at a time while a clock owns the timeline.
+--- Smaller slices place timestamped events more tightly (the engine commits a stamp
+--- at the next slice) and cost more calls. 16 is the default: about one slice of
+--- lateness. 64 is cheaper and about four times as loose.
+function lib.setAudioSlice(n)
+  if type(n) ~= "number" or n ~= math.floor(n) or n < 1 then
+    error("sunvox.setAudioSlice: n must be a positive integer, got " .. tostring(n), 2)
+  end
+  lib.AUDIO_SLICE = n
+  return n
+end
 function lib.isOffline() return S.offline and true or false end
 
 function lib.audioCallback(buf, frames, latency, ticks)

@@ -211,6 +211,8 @@ end
 -- with the pre-update time lands about one dt late and the gap follows dt.
 function Clock:_tickFor(eventSeconds)
   if self.tickSource or not self.offline then
+    -- A negative ahead is intentional. The stamp is then in the past, and the
+    -- engine applies it at the next audio slice instead of dropping it.
     local ahead = eventSeconds - self.seconds - self.latency
     return u32(self.frameTicks + math.floor(ahead * self.tps + 0.5))
   end
@@ -222,7 +224,9 @@ end
 function Clock:_withTimestamp(seconds, fn)
   local raw = sunvox.raw()
   local tick = tickArg(self:_tickFor(seconds))
-  self._stamps[#self._stamps + 1] = { time = seconds, tick = u32(self:_tickFor(seconds)) }
+  if self._stamps then
+    self._stamps[#self._stamps + 1] = { time = seconds, tick = u32(self:_tickFor(seconds)) }
+  end
   local rc = raw.sv_set_event_t(self.project.slot, 1, tick)
   if rc ~= 0 then
     raw.sv_set_event_t(self.project.slot, 0, 0)
@@ -275,8 +279,9 @@ function Clock:_playAction(ev)
       if type(value) ~= "number" then
         error("clock action controller '" .. tostring(action.ctl) .. "' needs value= or to=", 0)
       end
-      -- proj:ctl converts scaled=0/1/2 the way the engine does, then sv_send_event
-      -- (which only accepts the 0..32768 pattern value) runs under the timestamp.
+      -- proj:ctl converts scaled=0/1/2, then sv_send_event (0..32768 only) runs under
+      -- the timestamp. It also clears a Lua ramp on that controller immediately,
+      -- which can be up to one lookahead before the stamped value lands. See README.
       local sent, cerr = self.project:ctl(action.module, action.ctl, value, { scaled = action.scaled })
       if sent == nil then return nil, cerr end
     end
@@ -555,6 +560,7 @@ end
 --- fall inside the current dt are delivered either way.
 --- opts.ticks: function() -> tick counter, instead of sv_get_ticks. Used for a simulated
 --- real-time clock. When set, stamps use that counter rather than the offline sample map.
+--- opts.debugStamps: when true, each stamp is kept on the clock as `_stamps`. Off by default.
 --- bpm and lpb default to the project's bpm and 24/tpl.
 function clock.new(project, opts)
   if type(project) ~= "table" or project.slot == nil then
@@ -624,7 +630,7 @@ function clock.new(project, opts)
     audioSamples = 0,
     running = false,
     events = {},
-    _stamps = {},
+    _stamps = opts.debugStamps and {} or nil,
     _id = 0,
     _installed = false,
   }, Clock)
