@@ -67,6 +67,7 @@ local lib = {
   LIB_VERSION = "2.1.4d",                -- the SunVox Library build this file and libs/ were made for
   MAX_SLOTS   = 16,                      -- the engine accepts slots 0..15
   MAX_TRACKS  = 32,                      -- sv_send_event tracks 0..31 sound; higher ones are silently dead
+  AUDIO_SLICE = 16,                      -- offline render slice while a clock owns the timeline
   CREDIT = "Powered by SunVox (modular synth & tracker)\n" ..
            "Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru",
   -- note commands (sv_send_event "note" argument)
@@ -390,6 +391,7 @@ function lib.deinit()
   end
   for slot in pairs(slotUsed) do sv.sv_close_slot(slot) end      -- orphans whose finalizer has not run yet
   slotUsed = {}
+  S.audioTime = nil
   local r = sv.sv_deinit()
   S.initialized = false
   S.generation = S.generation + 1                                -- pending GC finalizers become no-ops
@@ -398,16 +400,51 @@ end
 
 --- Offline mode: pull the next block of audio. buf must hold frames*2 values of the sample type chosen at init
 --- (float by default for offline=true). Returns true if sound was produced, false for silence.
+--- Optional out-time source for offline rendering. `fn(frames) -> ticks` is the sv_audio_callback
+--- out_time of the next slice (system ticks). Used by sunvox.clock so event timestamps and the
+--- rendered buffer share one timeline. Pass nil to clear. Real-time playback does not call this.
+function lib.setAudioTimeSource(fn)
+  S.audioTime = fn
+end
+--- How many frames render() pulls at a time while a clock owns the timeline.
+--- Smaller slices place timestamped events more tightly (the engine commits a stamp
+--- at the next slice) and cost more calls. 16 is the default: about one slice of
+--- lateness. 64 is cheaper and about four times as loose.
+function lib.setAudioSlice(n)
+  if type(n) ~= "number" or n ~= math.floor(n) or n < 1 then
+    error("sunvox.setAudioSlice: n must be a positive integer, got " .. tostring(n), 2)
+  end
+  lib.AUDIO_SLICE = n
+  return n
+end
+function lib.isOffline() return S.offline and true or false end
+
 function lib.audioCallback(buf, frames, latency, ticks)
+  if ticks == nil and S.audioTime then ticks = S.audioTime(frames) end
   return sv.sv_audio_callback(buf, frames, latency or 0, ticks or sv.sv_get_ticks()) ~= 0
 end
 local rbuf, rcap
 --- Offline convenience: renders `frames` frames into a reusable buffer and returns it (interleaved stereo,
 --- float[] or int16[] to match the init flags), plus the "not silent" boolean. The buffer is reused by the next call.
+--- While an audio-time source is installed (a running offline clock), the block is pulled in AUDIO_SLICE
+--- chunks so sv_set_event_t can land inside the buffer instead of on a coarse engine quantum.
 function lib.render(frames)
   if not S.offline then error("sunvox.render needs sunvox.init{offline=true}", 2) end
+  if frames == nil or frames < 0 then error("sunvox.render: frames must be >= 0", 2) end
+  if frames == 0 then
+    if not rbuf then rbuf = ffi.new(S.int16 and "int16_t[?]" or "float[?]", 2); rcap = 1 end
+    return rbuf, false
+  end
   if not rbuf or rcap < frames then rbuf = ffi.new(S.int16 and "int16_t[?]" or "float[?]", frames * 2); rcap = frames end
-  local sound = lib.audioCallback(rbuf, frames)
+  if not S.audioTime or frames <= lib.AUDIO_SLICE then
+    return rbuf, lib.audioCallback(rbuf, frames)
+  end
+  local sound, off = false, 0
+  while off < frames do
+    local n = math.min(lib.AUDIO_SLICE, frames - off)
+    if lib.audioCallback(rbuf + off * 2, n) then sound = true end
+    off = off + n
+  end
   return rbuf, sound
 end
 

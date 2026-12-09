@@ -35,6 +35,7 @@ local function snapshotG() local t = {}; for k in pairs(_G) do t[k] = true end; 
 
 -- ----- audio helpers -------------------------------------------------------------------------------------------
 local sunvox
+local clockMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -78,7 +79,10 @@ function T.run(ctx)
   section("load the library (strict globals check)")
   local before = snapshotG()
   sunvox = loadStrict("sunvox.lua", "sunvox")
+  package.loaded["sunvox"] = sunvox
+  clockMod = loadStrict("sunvox/clock.lua", "sunvox.clock")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
+  check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
   check("platform table", plat ~= nil, plat and plat.rel)
   local ok, err = sunvox.init{ offline = true }
@@ -697,6 +701,273 @@ function T.run(ctx)
       radio:close()
     end
   end
+
+  section("lookahead clock")
+  check("beatsToSeconds(2, 120) = 1", clockMod.beatsToSeconds(2, 120) == 1)
+  check("secondsToBeats(1, 120) = 2", clockMod.secondsToBeats(1, 120) == 2)
+  check("linesToSeconds 4 lines at 4 lpb, 120 bpm = 0.5", near(clockMod.linesToSeconds(4, 120, 4), 0.5, 1e-9))
+  check("bad subdivision quotes the value and lists options", (function()
+    local p = assert(sunvox.new())
+    local c = assert(clockMod.new(p, { bpm = 120, lpb = 4 }))
+    local e = errmsg(c.quantize, c, "1/32", function() end)
+    p:close()
+    return e and e:find("1/32") and e:find("1/16") and e:find("bar"), e
+  end)())
+
+  local function clickProject()
+    local p = assert(sunvox.new())
+    p:buildGraph({
+      modules = {{ name = "Click", type = "Generator", ctls = {
+        Volume = 32768, Waveform = { 0, scaled = "real" }, Attack = 0, Release = 400, Sustain = 0,
+      }}},
+      routes = {{ "Click", "Output" }},
+    })
+    return p
+  end
+  local function runFrames(c, dts, total)
+    local sr = sunvox.getSampleRate()
+    local acc, samples, t, i = 0, {}, 0, 1
+    while t < total - 1e-12 do
+      local dt = dts[((i - 1) % #dts) + 1]
+      if t + dt > total then dt = total - t end
+      local okUp, errUp = c:update(dt)
+      if not okUp then samples.err = errUp; return samples end
+      acc = acc + dt * sr
+      local n = math.floor(acc)
+      acc = acc - n
+      if n > 0 then
+        local buf = sunvox.render(n)
+        for s = 0, n - 1 do samples[#samples + 1] = buf[s * 2] end
+      end
+      t = t + dt
+      i = i + 1
+    end
+    return samples
+  end
+  local function findOnsets(samples, thresh, gap)
+    thresh, gap = thresh or 0.05, gap or 8000
+    local out, prev = {}, 0
+    for i = 1, #samples do
+      local a = math.abs(samples[i])
+      if a > thresh and prev <= thresh and (#out == 0 or i - 1 - out[#out] > gap) then
+        out[#out + 1] = i - 1
+      end
+      prev = a
+    end
+    return out
+  end
+  -- The engine commits a timestamp at the start of the next AUDIO_SLICE (16 frames)
+  -- once out_time reaches that tick, and the click is first audible one sample later.
+  -- Lateness is therefore at most one slice plus that sample.
+  local tol = sunvox.AUDIO_SLICE + 1
+  local savedVol = proj:volume(0)
+  local irregular = { 0.005, 0.033, 0.070 }
+
+  local click = clickProject()
+  local c = assert(clockMod.new(click, { bpm = 120, lpb = 4, beatsPerBar = 4, lookahead = 0.1 }))
+  check("new clock is stopped at 0", c:now() == 0 and c:barProgress() == 0)
+  local b1, beat1, line1, frac1 = c:position()
+  check("position at the start is bar 1 beat 1", b1 == 1 and beat1 == 1 and line1 == 0 and frac1 == 0, b1 .. "," .. beat1)
+  c:start()
+  c:at(1, { module = "Click", note = "C5", vel = 1, track = 0 })
+  c:at(2, { module = "Click", note = "E5", vel = 1, track = 0 })
+  c:at(3, { module = "Click", note = "G5", vel = 1, track = 0 })
+  local heard = runFrames(c, irregular, 2.0)
+  c:stop()
+  local ons = findOnsets(heard)
+  local expect = { math.floor(0.5 * 44100), math.floor(1.0 * 44100), math.floor(1.5 * 44100) }
+  local function onsetErr(i)
+    if not ons[i] then return nil end
+    return ons[i] - expect[i]
+  end
+  check("three grid notes under irregular frames", #ons == 3, "got " .. #ons .. " onsets")
+  check("note timing within " .. tol .. " samples", (function()
+    if #ons < 3 then return false, "missing onsets" end
+    local worst = 0
+    for i = 1, 3 do
+      local e = math.abs(onsetErr(i))
+      if e > worst then worst = e end
+      if e > tol then return false, ("note %d err %d samples (onset %d expect %d)"):format(i, onsetErr(i), ons[i], expect[i]) end
+    end
+    return true, "worst " .. worst .. " samples"
+  end)())
+  click:close()
+
+  local q = clickProject()
+  local cq = assert(clockMod.new(q, { bpm = 120, lpb = 4, beatsPerBar = 4, lookahead = 0.1 }))
+  cq:start()
+  cq:update(0.3)
+  local hit = {}
+  cq:quantize("beat", function(step, time) hit.beat = time end)
+  cq:quantize("bar", function(step, time) hit.bar = time end)
+  cq:quantize("line", function(step, time) hit.line = time end)
+  local qh = cq:quantize("bar", { module = "Click", note = "C6", vel = 1, track = 0 })
+  cq:cancel(qh)
+  runFrames(cq, { 0.02 }, 2.5)
+  cq:stop()
+  check("quantize beat from 0.3s lands on 0.5", hit.beat and near(hit.beat, 0.5, 1e-6), hit.beat)
+  check("quantize bar from 0.3s lands on 2", hit.bar and near(hit.bar, 2, 1e-6), hit.bar)
+  check("quantize line from 0.3s lands on 0.375", hit.line and near(hit.line, 0.375, 1e-6), hit.line)
+  q:close()
+  q = clickProject()
+  cq = assert(clockMod.new(q, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+  cq:start()
+  local cancelled = cq:quantize("beat", { module = "Click", note = "C6", vel = 1, track = 0 })
+  cq:cancel(cancelled)
+  local quiet = runFrames(cq, irregular, 1.2)
+  cq:stop()
+  check("cancelled note stays silent", #findOnsets(quiet) == 0, #findOnsets(quiet))
+  q:close()
+
+  local tempo = clickProject()
+  local ct = assert(clockMod.new(tempo, { bpm = 120, lpb = 4, lookahead = 0.15 }))
+  ct:start()
+  ct:at(4, { module = "Click", note = "C5", vel = 1, track = 0 })
+  local sr = sunvox.getSampleRate()
+  local acc, tempoSamples = 0, {}
+  local function pump(c0, seconds, dt)
+    local left = seconds
+    while left > 1e-12 do
+      local step = math.min(dt, left)
+      c0:update(step)
+      acc = acc + step * sr
+      local n = math.floor(acc)
+      acc = acc - n
+      if n > 0 then
+        local buf = sunvox.render(n)
+        for s = 0, n - 1 do tempoSamples[#tempoSamples + 1] = buf[s * 2] end
+      end
+      left = left - step
+    end
+  end
+  pump(ct, 1.0, 0.02)
+  ct:setBpm(60)
+  pump(ct, 2.4, 0.02)
+  ct:stop()
+  local tempoOn = findOnsets(tempoSamples)
+  local tempoExpect = math.floor(3.0 * sr)
+  check("tempo change moves the later beat (60 bpm from beat 2)", tempoOn[1]
+    and math.abs(tempoOn[1] - tempoExpect) <= tol,
+    tempoOn[1] and ("err " .. (tempoOn[1] - tempoExpect) .. " samples") or "no onset")
+  tempo:close()
+
+  local heldP = clickProject()
+  local ch = assert(clockMod.new(heldP, { bpm = 120, lpb = 4, lookahead = 0.05 }))
+  ch:start()
+  local calledAt
+  ch:at(2, function(step, time) calledAt = time end) -- beat 2 = 1.0s at 120 bpm
+  runFrames(ch, { 0.02 }, 0.9)
+  check("event beyond the window is held", calledAt == nil)
+  runFrames(ch, { 0.02 }, 0.25)
+  ch:stop()
+  check("held event runs on the frame that reaches it", calledAt and near(calledAt, 1, 1e-6), calledAt)
+  heldP:close()
+
+  proj:volume(1)
+  local song = proj
+  song:stop(); song:stop()
+  song:playFromBeginning()
+  local cf = assert(clockMod.new(song, { follow = true, lookahead = 0.1 }))
+  cf:start()
+  local facc = 0
+  for _ = 1, 40 do
+    local dt = 0.02
+    cf:update(dt)
+    facc = facc + dt * sr
+    local n = math.floor(facc)
+    facc = facc - n
+    if n > 0 then sunvox.render(n) end
+  end
+  cf:update(0)
+  local line = song:currentLine(true)
+  local songSec = line * (song:tpl() / 24) * (60 / song:bpm())
+  check("follow mode tracks the playing song", near(cf:now(), songSec, 0.05), cf:now() .. " vs " .. songSec)
+  cf:stop()
+  song:stop(); song:stop()
+  proj:volume(savedVol)
+
+  local filt = assert(sunvox.new())
+  filt:buildGraph({
+    modules = {{ name = "F", type = "Filter" }},
+    routes = {{ "F", "Output" }},
+  })
+  local cc = assert(clockMod.new(filt, { bpm = 120, lpb = 4, lookahead = 0.05 }))
+  cc:start()
+  cc:at(0, { module = "F", ctl = "Freq", value = 7000, scaled = 0 })
+  runFrames(cc, { 0.02 }, 0.12)
+  cc:stop()
+  local freqReal = filt:getCtl("F", "Freq", 0)
+  check("clock ctl scaled=0 reaches the real Filter Freq", near(freqReal, 7000, 1), freqReal)
+  filt:close()
+
+  local function lateCalls(mode)
+    local p = assert(sunvox.new())
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05, late = mode }))
+    c0:start()
+    c0:update(1.0)
+    local called = false
+    c0:at(0, function() called = true end)
+    c0:update(0.02)
+    c0:stop()
+    p:close()
+    return called
+  end
+  check("late=keep still runs a callback whose time already passed", lateCalls("keep") == true)
+  check("late=drop skips a callback whose time already passed", lateCalls("drop") == false)
+
+  local sim = 0
+  local tps = tonumber(sunvox.getTicksPerSecond())
+  local rtProj = clickProject()
+  local rtc = assert(clockMod.new(rtProj, {
+    bpm = 120, lpb = 4, lookahead = 0.2, debugStamps = true,
+    ticks = function() return math.floor(sim * tps + 0.5) end,
+  }))
+  rtc:start()
+  rtc:every("beat", { module = "Click", note = "C5", vel = 1, track = 0 })
+  local dts = { 0.005, 0.033, 0.070, 0.011, 0.028, 0.016 }
+  for n = 1, 80 do
+    local dt = dts[(n - 1) % #dts + 1]
+    sim = sim + dt
+    rtc:update(dt)
+  end
+  rtc:stop()
+  local beatTicks = {}
+  for _, s in ipairs(rtc._stamps) do
+    local k = s.time / 0.5
+    if math.abs(k - math.floor(k + 0.5)) < 1e-6 then
+      beatTicks[#beatTicks + 1] = s.tick
+    end
+  end
+  local gapOk, worstGap = #beatTicks >= 4, 0
+  for i = 2, #beatTicks do
+    local gapMs = (beatTicks[i] - beatTicks[i - 1]) / tps * 1000
+    local errMs = math.abs(gapMs - 500)
+    if errMs > worstGap then worstGap = errMs end
+    if errMs > 0.05 then gapOk = false end
+  end
+  check("real-time stamps stay on the beat across uneven dt", gapOk,
+    ("%d beats, worst gap error %.3f ms"):format(#beatTicks, worstGap))
+  rtProj:close()
+
+  local quiet = clickProject()
+  local plain = assert(clockMod.new(quiet, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+  check("stamps are off unless debugStamps is set", plain._stamps == nil)
+  plain:start()
+  plain:every("beat", { module = "Click", note = "C5", vel = 1, track = 0 })
+  for _ = 1, 40 do plain:update(0.05) end
+  plain:stop()
+  check("a running clock does not store stamps by default", plain._stamps == nil)
+  quiet:close()
+  check("setAudioSlice rejects a bad size", (errmsg(sunvox.setAudioSlice, 1.5) or ""):find("positive integer") ~= nil)
+  sunvox.setAudioSlice(64)
+  check("setAudioSlice changes the render slice", sunvox.AUDIO_SLICE == 64)
+  sunvox.setAudioSlice(16)
+
+  package.loaded["lib.sunvox"] = sunvox
+  local vendored = loadStrict("sunvox/clock.lua", "lib.sunvox.clock")
+  check("vendored require('lib.sunvox.clock') uses the parent module",
+    vendored.beatsToSeconds(1, 60) == 1 and #violations == 0, table.concat(violations, "; "))
+  package.loaded["lib.sunvox"] = nil
 
   section("slots, GC cleanup, deinit")
   local held = {}

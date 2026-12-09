@@ -1,0 +1,640 @@
+--- Lookahead clock for sample-accurate musical timing on top of sv_set_event_t.
+--- require("sunvox.clock") from the repo root. A vendored copy loaded as
+--- require("lib.sunvox.clock") attaches to require("lib.sunvox") instead.
+--
+-- Time source. Offline, the clock does not use sv_get_ticks() (that counter is wall-clock
+-- time and barely moves while render() runs). It owns a synthetic tick origin and advances
+-- the audio callback's out_time by samples * ticksPerSecond / sampleRate as sunvox.render
+-- pulls audio. One musical second is sampleRate samples and ticksPerSecond ticks (50000
+-- on the 2.1.4d build here; read at runtime). Real-time mode stamps events with
+-- sv_get_ticks() plus the seconds until the event. sv_set_event_t(slot, 1, 0) means
+-- "as soon as possible", not tick 0, so the origin is never zero.
+--
+-- Ticks are uint32 and wrap. Differences use modular arithmetic.
+--
+-- Latency. opts.latency (seconds, default 0) is subtracted from real-time stamps so a
+-- known output buffer can be compensated. Offline render passes latency 0: the buffer
+-- we just pulled is the sound itself, so no extra compensation. The engine does not
+-- report its device buffer; real-time latency stays 0 unless the caller sets it.
+--
+-- Stall. update catches up. Events whose time has passed are still sent, at their
+-- original timestamp, up to MAX_EVENTS_PER_UPDATE (64) per update. Nothing is dropped.
+-- A stall longer than the lookahead therefore takes several updates to flush.
+--
+-- Window. Timestamped events are handed to SunVox once their time is within `lookahead`
+-- (default 0.1 s) of the end of this frame. Lua functions wait until the frame that
+-- reaches their time, then run with that exact time.
+
+local loadedAs = ...
+local parentName = "sunvox"
+if type(loadedAs) == "string" then
+  local parent = loadedAs:match("^(.*)%.clock$")
+  if parent and parent ~= "" then parentName = parent end
+end
+local sunvox = require(parentName)
+
+local clock = {
+  TICKS_PER_BEAT = 24,          -- SunVox: one beat is 24 ticks; tpl is ticks per line
+  DEFAULT_LOOKAHEAD = 0.1,
+  MAX_EVENTS_PER_UPDATE = 64,
+  -- sv_set_event_t(..., 0) means "unspecified / as soon as possible", so the timeline
+  -- starts well clear of tick 0.
+  ORIGIN = 100000000,
+}
+local SUBDIVISION_LIST = "'bar', 'beat', 'line', '1/4', '1/8', '1/16', or a positive number of beats"
+
+local Clock = {}
+Clock.__index = Clock
+
+local function u32(n)
+  n = n % 4294967296
+  if n < 0 then n = n + 4294967296 end
+  return n
+end
+
+local function tickArg(n)
+  n = u32(n)
+  if n >= 2147483648 then n = n - 4294967296 end
+  return n
+end
+
+local function velRaw(v)
+  if v == nil then return 0 end
+  if type(v) ~= "number" then error("vel must be a number 0..1, got " .. type(v), 3) end
+  if v < 0 or v > 1 then error(("vel must be 0..1, got %s"):format(tostring(v)), 3) end
+  return 1 + math.floor(v * 128 + 0.5)
+end
+
+--- Seconds in `beats` at a constant `bpm`. No project and no tempo history.
+function clock.beatsToSeconds(beats, bpm)
+  if type(beats) ~= "number" or type(bpm) ~= "number" then
+    error("beatsToSeconds(beats, bpm): both arguments must be numbers", 2)
+  end
+  if bpm <= 0 then error(("beatsToSeconds: bpm must be > 0, got %s"):format(tostring(bpm)), 2) end
+  return beats * 60 / bpm
+end
+
+--- Seconds in `lines` at `bpm` and `lpb` lines per beat.
+function clock.linesToSeconds(lines, bpm, lpb)
+  if type(lines) ~= "number" or type(bpm) ~= "number" or type(lpb) ~= "number" then
+    error("linesToSeconds(lines, bpm, lpb): all arguments must be numbers", 2)
+  end
+  if bpm <= 0 or lpb <= 0 then
+    error(("linesToSeconds: bpm and lpb must be > 0, got bpm=%s lpb=%s"):format(tostring(bpm), tostring(lpb)), 2)
+  end
+  return (lines / lpb) * 60 / bpm
+end
+
+--- Beats in `seconds` at a constant `bpm`.
+function clock.secondsToBeats(seconds, bpm)
+  if type(seconds) ~= "number" or type(bpm) ~= "number" then
+    error("secondsToBeats(seconds, bpm): both arguments must be numbers", 2)
+  end
+  if bpm <= 0 then error(("secondsToBeats: bpm must be > 0, got %s"):format(tostring(bpm)), 2) end
+  return seconds * bpm / 60
+end
+
+function Clock:beatsToSeconds(beats) return clock.beatsToSeconds(beats, self.bpm) end
+function Clock:linesToSeconds(lines) return clock.linesToSeconds(lines, self.bpm, self.lpb) end
+function Clock:secondsToBeats(seconds) return clock.secondsToBeats(seconds, self.bpm) end
+
+function Clock:_beatsAt(seconds)
+  return self.anchorBeats + (seconds - self.anchorSeconds) * self.bpm / 60
+end
+
+function Clock:_secondsAt(beats)
+  return self.anchorSeconds + (beats - self.anchorBeats) * 60 / self.bpm
+end
+
+function Clock:_songSeconds()
+  local line = self.project:currentLine(true) or 0
+  local bpm = self.project:bpm()
+  local tpl = self.project:tpl()
+  if type(bpm) ~= "number" or bpm <= 0 or type(tpl) ~= "number" then return 0 end
+  return line * (tpl / clock.TICKS_PER_BEAT) * (60 / bpm)
+end
+
+--- Musical time in seconds. Free-running clocks count from start(); follow clocks report the song playhead.
+function Clock:now()
+  return self.seconds
+end
+
+--- bar, beat (both 1-based), line (0-based within the beat), fraction (0..1 through that line).
+function Clock:position()
+  local beats = self:_beatsAt(self.seconds)
+  if beats < 0 then beats = 0 end
+  local barLen = self.beatsPerBar
+  local barIndex = math.floor(beats / barLen)
+  local beatInBar = beats - barIndex * barLen
+  local beatIndex = math.floor(beatInBar)
+  local lineFloat = (beatInBar - beatIndex) * self.lpb
+  local line = math.floor(lineFloat + 1e-9)
+  if line >= self.lpb then line = math.max(0, math.floor(self.lpb) - 1) end
+  local frac = lineFloat - line
+  if frac < 0 then frac = 0 end
+  if frac > 1 then frac = 1 end
+  return barIndex + 1, beatIndex + 1, line, frac
+end
+
+--- 0..1 through the current bar.
+function Clock:barProgress()
+  local beats = self:_beatsAt(self.seconds)
+  if beats < 0 then beats = 0 end
+  local barLen = self.beatsPerBar
+  return (beats - math.floor(beats / barLen) * barLen) / barLen
+end
+
+--- 0..1 through the current beat.
+function Clock:beatProgress()
+  local beats = self:_beatsAt(self.seconds)
+  if beats < 0 then beats = 0 end
+  return beats - math.floor(beats)
+end
+
+local function badSubdivision(fn, sub)
+  error(("%s: bad subdivision %s. Valid: %s"):format(fn, tostring(sub), SUBDIVISION_LIST), 4)
+end
+
+function Clock:_subdivisionBeats(sub, fn)
+  if type(sub) == "number" then
+    if sub <= 0 or sub ~= sub then badSubdivision(fn, sub) end
+    return sub
+  end
+  if sub == "bar" then return self.beatsPerBar end
+  if sub == "beat" then return 1 end
+  if sub == "line" then return 1 / self.lpb end
+  if sub == "1/4" then return 1 end
+  if sub == "1/8" then return 0.5 end
+  if sub == "1/16" then return 0.25 end
+  badSubdivision(fn, sub)
+end
+
+local ACTION_KEYS = {
+  module = true, note = true, freq = true, vel = true, track = true, duration = true,
+  ctl = true, value = true, to = true, scaled = true, off = true, fn = true,
+}
+
+local function validateAction(action, fn)
+  if type(action) == "function" then return end
+  if type(action) ~= "table" then
+    error(("%s: action must be a function or an event table, got %s"):format(fn, type(action)), 3)
+  end
+  local unknown = {}
+  for k in pairs(action) do
+    if not ACTION_KEYS[k] then unknown[#unknown + 1] = tostring(k) end
+  end
+  if #unknown > 0 then
+    table.sort(unknown)
+    local valid = {}
+    for k in pairs(ACTION_KEYS) do valid[#valid + 1] = k end
+    table.sort(valid)
+    error(("%s: unknown action key '%s'. Valid keys: %s"):format(fn, unknown[1], table.concat(valid, ", ")), 3)
+  end
+  local needsModule = action.note ~= nil or action.freq ~= nil or action.ctl ~= nil or action.off ~= nil
+  if needsModule and action.module == nil then
+    error(fn .. ": action needs a module", 3)
+  end
+  if action.duration ~= nil and (type(action.duration) ~= "number" or action.duration < 0) then
+    error(("duration must be a number >= 0, got %s"):format(tostring(action.duration)), 3)
+  end
+end
+
+function Clock:_readTicks()
+  if self.tickSource then return self.tickSource() end
+  local raw = sunvox.raw()
+  if not raw then return 0 end
+  return tonumber(raw.sv_get_ticks()) or 0
+end
+
+-- Real-time stamps use the tick counter read after `seconds` advances, so the
+-- tick and the musical time describe the same instant. Pairing the new tick
+-- with the pre-update time lands about one dt late and the gap follows dt.
+function Clock:_tickFor(eventSeconds)
+  if self.tickSource or not self.offline then
+    -- A negative ahead is intentional. The stamp is then in the past, and the
+    -- engine applies it at the next audio slice instead of dropping it.
+    local ahead = eventSeconds - self.seconds - self.latency
+    return u32(self.frameTicks + math.floor(ahead * self.tps + 0.5))
+  end
+  local sample = math.floor(eventSeconds * self.sr + 1e-9)
+  if sample < 0 then sample = 0 end
+  return u32(self.origin + math.floor(sample * self.tps / self.sr + 1e-9))
+end
+
+function Clock:_withTimestamp(seconds, fn)
+  local raw = sunvox.raw()
+  local tick = tickArg(self:_tickFor(seconds))
+  if self._stamps then
+    self._stamps[#self._stamps + 1] = { time = seconds, tick = u32(self:_tickFor(seconds)) }
+  end
+  local rc = raw.sv_set_event_t(self.project.slot, 1, tick)
+  if rc ~= 0 then
+    raw.sv_set_event_t(self.project.slot, 0, 0)
+    return nil, "sv_set_event_t failed (" .. tostring(rc) .. ")"
+  end
+  local ok, a, b = pcall(fn)
+  raw.sv_set_event_t(self.project.slot, 0, 0)
+  if not ok then
+    error(a, 0)
+  end
+  return a, b
+end
+
+function Clock:_playAction(ev)
+  local action = ev.action
+  if type(action) == "function" then
+    action(ev.step, ev.time)
+    return true
+  end
+  if ev.kind == "off" then
+    return self:_withTimestamp(ev.time, function()
+      self.project:noteOff(ev.module, ev.note, ev.track)
+      return true
+    end)
+  end
+  local function go()
+    local track = action.track
+    if action.fn then action.fn(ev.step, ev.time) end
+    if action.off ~= nil then
+      local o = action.off
+      self.project:noteOff(action.module, o ~= true and o or nil, track)
+    end
+    if action.freq ~= nil then
+      local hz = action.freq
+      local n = math.max(1, math.min(127, math.floor(sunvox.freqToNote(hz) + 0.5)))
+      local used, err = self.project:note(action.module, n, action.vel, track)
+      if used == nil then return nil, err end
+      self.project:bend(used, hz, action.module)
+      ev.firedTrack = used
+      ev.firedNote = n
+    elseif action.note ~= nil then
+      local used, err = self.project:note(action.module, action.note, action.vel, track)
+      if used == nil then return nil, err end
+      ev.firedTrack = used
+      ev.firedNote = sunvox.noteNumber(action.note)
+    end
+    if action.ctl ~= nil then
+      local value = action.to
+      if value == nil then value = action.value end
+      if type(value) ~= "number" then
+        error("clock action controller '" .. tostring(action.ctl) .. "' needs value= or to=", 0)
+      end
+      -- proj:ctl converts scaled=0/1/2, then sv_send_event (0..32768 only) runs under
+      -- the timestamp. It also clears a Lua ramp on that controller immediately,
+      -- which can be up to one lookahead before the stamped value lands. See README.
+      local sent, cerr = self.project:ctl(action.module, action.ctl, value, { scaled = action.scaled })
+      if sent == nil then return nil, cerr end
+    end
+    return true
+  end
+  return self:_withTimestamp(ev.time, go)
+end
+
+function Clock:_armOff(ev)
+  local action = ev.action
+  if type(action) ~= "table" or action.duration == nil then return end
+  if not ev.firedTrack then return end
+  self._id = self._id + 1
+  local off = {
+    id = self._id,
+    kind = "off",
+    time = ev.time + action.duration,
+    module = action.module,
+    note = ev.firedNote,
+    track = ev.firedTrack,
+    parent = ev.id,
+    cancelled = false,
+    sent = false,
+  }
+  ev.offId = off.id
+  self.events[#self.events + 1] = off
+end
+
+function Clock:_due(ev)
+  if ev.cancelled or ev.sent then return false end
+  if ev.kind == "off" or type(ev.action) == "function" then
+    return self.seconds + 1e-12 >= ev.time
+  end
+  return ev.time <= self.seconds + self.lookahead + 1e-12
+end
+
+function Clock:_nextDue()
+  local best
+  for i = 1, #self.events do
+    local ev = self.events[i]
+    if self:_due(ev) and (not best or ev.time < best.time or (ev.time == best.time and ev.id < best.id)) then
+      best = ev
+    end
+  end
+  return best
+end
+
+function Clock:_fire(ev)
+  if type(ev.action) == "function" then
+    ev.action(ev.step, ev.time)
+  else
+    local ok, err = self:_playAction(ev)
+    if not ok then return nil, err end
+    self:_armOff(ev)
+  end
+  if ev.kind == "every" then
+    ev.step = ev.step + 1
+    ev.beat = ev.beat + ev.stepBeats
+    ev.time = self:_secondsAt(ev.beat)
+  else
+    ev.sent = true
+  end
+  return true
+end
+
+function Clock:_purge()
+  local keep = {}
+  for i = 1, #self.events do
+    local ev = self.events[i]
+    if not ev.cancelled and not ev.sent then keep[#keep + 1] = ev end
+  end
+  self.events = keep
+end
+
+function Clock:_skipStale(ev)
+  if self.late ~= "drop" then return false end
+  if ev.time >= self.frameStart - 1e-9 then return false end
+  if ev.kind == "every" then
+    local guard = 0
+    while ev.time < self.frameStart - 1e-9 and guard < 100000 do
+      ev.step = ev.step + 1
+      ev.beat = ev.beat + ev.stepBeats
+      ev.time = self:_secondsAt(ev.beat)
+      guard = guard + 1
+    end
+    return false
+  end
+  ev.sent = true
+  return true
+end
+
+function Clock:_dispatch()
+  local n, guard = 0, 0
+  while n < clock.MAX_EVENTS_PER_UPDATE and guard < 100000 do
+    guard = guard + 1
+    local ev = self:_nextDue()
+    if not ev then break end
+    if not self:_skipStale(ev) and self:_due(ev) then
+      local ok, err = self:_fire(ev)
+      if not ok then return nil, err end
+      n = n + 1
+    end
+  end
+  self:_purge()
+  return true
+end
+
+local function push(self, ev)
+  self.events[#self.events + 1] = ev
+  return ev
+end
+
+--- Schedule `action` at absolute beat `beat` (0 is the start, on the current tempo map).
+--- Returns a handle for cancel. The action is a function(step, time) or an event table
+--- (module, note|freq, vel, track, duration, ctl, value|to, off, fn).
+function Clock:at(beat, action)
+  if type(beat) ~= "number" then error("clock:at(beat, action): beat must be a number", 2) end
+  validateAction(action, "clock:at")
+  self._id = self._id + 1
+  return push(self, {
+    id = self._id, kind = "once", beat = beat, time = self:_secondsAt(beat),
+    action = action, step = 1, cancelled = false, sent = false,
+  })
+end
+
+--- Schedule `action` on the next boundary of `subdivision` at or after now.
+--- subdivision: "bar", "beat", "line", "1/4", "1/8", "1/16", or a number of beats.
+function Clock:quantize(subdivision, action)
+  validateAction(action, "clock:quantize")
+  local step = self:_subdivisionBeats(subdivision, "clock:quantize")
+  local beatsNow = self:_beatsAt(self.seconds)
+  local q = math.floor(beatsNow / step + 1e-9)
+  local boundary = q * step
+  if boundary < beatsNow - 1e-9 then boundary = (q + 1) * step end
+  return self:at(boundary, action)
+end
+
+--- Repeat `action` on every `subdivision`. Functions are called as fn(step, time)
+--- with step starting at 1. Cancel the returned handle to stop the repeat.
+function Clock:every(subdivision, action)
+  validateAction(action, "clock:every")
+  local step = self:_subdivisionBeats(subdivision, "clock:every")
+  local beatsNow = self:_beatsAt(self.seconds)
+  local q = math.floor(beatsNow / step + 1e-9)
+  local boundary = q * step
+  if boundary < beatsNow - 1e-9 then boundary = (q + 1) * step end
+  self._id = self._id + 1
+  return push(self, {
+    id = self._id, kind = "every", beat = boundary, stepBeats = step, time = self:_secondsAt(boundary),
+    action = action, step = 1, cancelled = false, sent = false,
+  })
+end
+
+--- Drop a handle from at / quantize / every, including a paired note-off that has not been sent yet.
+--- Once the event has been handed to SunVox, cancel cannot pull it back.
+function Clock:cancel(handle)
+  if type(handle) ~= "table" or handle.id == nil then
+    error("clock:cancel(handle): expected a handle from at, quantize, or every", 2)
+  end
+  for i = 1, #self.events do
+    local ev = self.events[i]
+    if ev.id == handle.id or ev.parent == handle.id then ev.cancelled = true end
+  end
+  handle.cancelled = true
+  return true
+end
+
+local function installSource(self)
+  if not self.offline then return end
+  sunvox.setAudioTimeSource(function(n)
+    local sample = self.audioSamples
+    self.audioSamples = self.audioSamples + n
+    local tick = self.origin + math.floor(sample * self.tps / self.sr + 1e-12)
+    return tickArg(tick)
+  end)
+  self._installed = true
+end
+
+local function removeSource(self)
+  if self._installed then
+    sunvox.setAudioTimeSource(nil)
+    self._installed = false
+  end
+end
+
+--- Begin scheduling. A stopped clock resumes from the same musical time; it does not jump back to 0.
+function Clock:start()
+  self.running = true
+  if self.offline then
+    self.sr = sunvox.getSampleRate() or self.sr
+    self.tps = tonumber(sunvox.raw().sv_get_ticks_per_second()) or self.tps
+  else
+    self.frameTicks = tonumber(sunvox.raw().sv_get_ticks()) or 0
+    self.frameStart = self.seconds
+  end
+  if self.offline and not self.tickSource then
+    if self.follow then
+      local sec = self:_songSeconds()
+      self.seconds = sec
+      self.audioSamples = math.floor(sec * self.sr + 1e-9)
+      self.schedSamples = self.audioSamples
+    end
+    installSource(self)
+  end
+  return true
+end
+
+--- Pause. Pending events stay queued. The offline render timeline is released.
+function Clock:stop()
+  self.running = false
+  removeSource(self)
+  return true
+end
+
+--- Change tempo from the next event onward. Beats already played stay where they were.
+function Clock:setBpm(bpm)
+  if type(bpm) ~= "number" or bpm <= 0 or bpm ~= bpm then
+    error(("clock:setBpm: bpm must be a number > 0, got %s"):format(tostring(bpm)), 2)
+  end
+  local beatsNow = self:_beatsAt(self.seconds)
+  self.anchorSeconds = self.seconds
+  self.anchorBeats = beatsNow
+  self.bpm = bpm
+  for i = 1, #self.events do
+    local ev = self.events[i]
+    if not ev.sent and not ev.cancelled and ev.beat ~= nil and ev.kind ~= "off" then
+      ev.time = self:_secondsAt(ev.beat)
+    end
+  end
+  for i = 1, #self.events do
+    local ev = self.events[i]
+    if ev.kind == "off" and not ev.sent and not ev.cancelled then
+      for j = 1, #self.events do
+        local parent = self.events[j]
+        if parent.id == ev.parent and parent.action and parent.action.duration then
+          ev.time = parent.time + parent.action.duration
+        end
+      end
+    end
+  end
+  return bpm
+end
+
+--- Advance one frame. `dt` is the love.update delta in seconds.
+--- Offline, the matching render is math.floor of the carried dt * sampleRate samples
+--- (the fraction carries to the next frame). Returns true, or nil, err if a send fails.
+function Clock:update(dt)
+  if not self.running then return true end
+  dt = dt or 0
+  if type(dt) ~= "number" then error("clock:update(dt): dt must be a number", 2) end
+  if dt ~= dt or dt < 0 then dt = 0 end
+  self.frameStart = self.seconds
+  if self.follow then
+    self.seconds = self:_songSeconds()
+  elseif self.tickSource or not self.offline then
+    self.seconds = self.seconds + dt
+  else
+    self.sampleAcc = self.sampleAcc + dt * self.sr
+    local frames = math.floor(self.sampleAcc)
+    self.sampleAcc = self.sampleAcc - frames
+    self.schedSamples = self.schedSamples + frames
+    self.seconds = self.schedSamples / self.sr
+  end
+  if self.tickSource or not self.offline then
+    self.frameTicks = self:_readTicks()
+  end
+  return self:_dispatch()
+end
+
+--- clock.new(project, opts) -> clock.
+--- opts.bpm, opts.lpb (lines per beat), opts.beatsPerBar (default 4),
+--- opts.lookahead (seconds, default 0.1), opts.follow (track the song playhead),
+--- opts.latency (seconds of output buffer to compensate in real time; default 0).
+--- opts.late: "keep" (default) still fires events whose time already passed before this
+--- frame (catch-up). "drop" skips those stale notes and function callbacks. Events that
+--- fall inside the current dt are delivered either way.
+--- opts.ticks: function() -> tick counter, instead of sv_get_ticks. Used for a simulated
+--- real-time clock. When set, stamps use that counter rather than the offline sample map.
+--- opts.debugStamps: when true, each stamp is kept on the clock as `_stamps`. Off by default.
+--- bpm and lpb default to the project's bpm and 24/tpl.
+function clock.new(project, opts)
+  if type(project) ~= "table" or project.slot == nil then
+    error("clock.new(project, opts): project must be a sunvox Project", 2)
+  end
+  opts = opts or {}
+  if type(opts) ~= "table" then error("clock.new: opts must be a table", 2) end
+  local bpm = opts.bpm or project:bpm()
+  local lpb = opts.lpb
+  if lpb == nil then
+    local tpl = project:tpl()
+    if type(tpl) ~= "number" or tpl <= 0 then
+      return nil, "clock.new: the project has no tpl; pass opts.lpb"
+    end
+    lpb = clock.TICKS_PER_BEAT / tpl
+  end
+  if type(bpm) ~= "number" or bpm <= 0 then
+    error(("clock.new: bpm must be > 0, got %s"):format(tostring(bpm)), 2)
+  end
+  if type(lpb) ~= "number" or lpb <= 0 then
+    error(("clock.new: lpb must be > 0, got %s"):format(tostring(lpb)), 2)
+  end
+  local beatsPerBar = opts.beatsPerBar or 4
+  if type(beatsPerBar) ~= "number" or beatsPerBar <= 0 then
+    error(("clock.new: beatsPerBar must be > 0, got %s"):format(tostring(beatsPerBar)), 2)
+  end
+  local lookahead = opts.lookahead
+  if lookahead == nil then lookahead = clock.DEFAULT_LOOKAHEAD end
+  if type(lookahead) ~= "number" or lookahead < 0 then
+    error(("clock.new: lookahead must be a number >= 0, got %s"):format(tostring(lookahead)), 2)
+  end
+  local latency = opts.latency or 0
+  if type(latency) ~= "number" or latency < 0 then
+    error(("clock.new: latency must be a number >= 0, got %s"):format(tostring(latency)), 2)
+  end
+  local late = opts.late or "keep"
+  if late ~= "keep" and late ~= "drop" then
+    error(("clock.new: late must be \"keep\" or \"drop\", got %s"):format(tostring(late)), 2)
+  end
+  if opts.ticks ~= nil and type(opts.ticks) ~= "function" then
+    error("clock.new: ticks must be a function() -> tick count", 2)
+  end
+  if not sunvox.raw() then return nil, "clock.new: sunvox is not initialised" end
+  local tps = tonumber(sunvox.raw().sv_get_ticks_per_second())
+  if not tps or tps <= 0 then return nil, "clock.new: sv_get_ticks_per_second returned " .. tostring(tps) end
+  local self = setmetatable({
+    project = project,
+    bpm = bpm,
+    lpb = lpb,
+    beatsPerBar = beatsPerBar,
+    lookahead = lookahead,
+    follow = opts.follow and true or false,
+    latency = latency,
+    late = late,
+    tickSource = opts.ticks,
+    offline = sunvox.isOffline(),
+    sr = sunvox.getSampleRate() or 44100,
+    tps = tps,
+    origin = clock.ORIGIN,
+    seconds = 0,
+    anchorSeconds = 0,
+    anchorBeats = 0,
+    frameStart = 0,
+    frameTicks = 0,
+    sampleAcc = 0,
+    schedSamples = 0,
+    audioSamples = 0,
+    running = false,
+    events = {},
+    _stamps = opts.debugStamps and {} or nil,
+    _id = 0,
+    _installed = false,
+  }, Clock)
+  return self
+end
+
+return clock

@@ -217,6 +217,25 @@ ctlCount, inputs, outputs}`; `proj:getCtls(module)` → list of `ctlInfo` tables
 name it also lists every controller: index, app number, range, current values); `proj:printModules([module])`.
 Press `d` in the demo, or call `print(proj:dump("FILTER"))`.
 
+### Lookahead clock
+
+`sunvox/clock.lua`, loaded with `require("sunvox.clock")`. It queues notes a short window ahead of time and stamps them with `sv_set_event_t`, so they stay on the grid when `love.update` jitters. `sunvox.lua` is unchanged for existing callers. Offline, a running clock (including follow mode) makes `sunvox.render` pull audio in `sunvox.AUDIO_SLICE` (16) sample blocks and drives `out_time` from the samples rendered, not from `sv_get_ticks()` (that counter is wall-clock time). `setAudioTimeSource` is global: only one offline clock, or one other render loop, can drive it at a time. `sunvox.setAudioSlice(n)` sets the slice length (default 16). SunVox applies a timestamp at the start of the next slice once `out_time` reaches that tick, and the click is first audible one sample later, so the tolerance is one slice plus that sample (17 samples at the default, about 0.4 ms at 44100 Hz). A slice of 64 widens that to about 65 samples and makes fewer callbacks. On this machine, 8 seconds of a one-generator clock took 3.2–3.7 ms at slice 16 (about 0.04% of real time) and 1.3–1.6 ms at slice 64 (about 0.02%), so 16 used about 2.4× the wall time. A heavier project on a slower machine was measured at 3.5% of real time versus 2.3% (about half again as long). The ratio depends on how much work sits inside each callback; the default stays 16. One second of music is `sampleRate` samples and `sv_get_ticks_per_second()` ticks. Real-time stamps use `sv_get_ticks()` read at the same instant as the clock's musical time (pass `opts.ticks` to substitute a counter). Pass `opts.latency` (seconds) to compensate for a known output buffer. The default latency is 0.
+
+```lua
+local clock = require("sunvox.clock")
+local c = clock.new(proj, { bpm = 120, lookahead = 0.1 }) -- lpb defaults to 24/tpl
+c:start()
+c:every("beat", { module = "Click", note = "A5", vel = 0.5, track = 0 })
+function love.update(dt)
+  c:update(dt)          -- dt is required; offline, then render floor(dt * sampleRate) samples
+  sunvox.update(dt)     -- ramps and timers; not a substitute for c:update
+end
+```
+
+`c:at(beat, action)` and `c:quantize(subdivision, action)` take an event table (`module`, `note` or `freq`, `vel`, `track`, `duration`, `ctl`, `value`, `scaled`) or a function. `scaled` matches `proj:ctl` (`0` real, `1` the default 0..32768, `2` the SunVox app's display value). Functions run on the first frame that reaches their time, as `fn(step, time)`. Timestamped notes are sent once they fall inside the lookahead window. `c:every` repeats. `c:cancel(handle)` drops the event only if it has not yet been handed to SunVox; a note already stamped still sounds. A controller action calls `proj:ctl` when it is dispatched, so any ramp on that controller stops then, up to one lookahead before the stamped value is applied. `c:setBpm(bpm)` retimes future beats from now, without moving what already played. A stall catches up (up to 64 events per update). `opts.late = "drop"` skips notes and callbacks whose time already passed before that frame; the default `"keep"` still fires them. `c:now()`, `c:position()` (bar and beat are 1-based, line is 0-based), `c:barProgress()`, `c:beatProgress()`. `beatsToSeconds`, `linesToSeconds`, and `secondsToBeats` are methods and plain functions (`clock.beatsToSeconds(beats, bpm)` needs no project).
+
+Vendored layout: `lib/sunvox.lua` plus `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. The clock requires whichever module name it was loaded under. See `examples/clock_metronome` (`love examples/clock_metronome`, or `--offline`).
+
 ## Gotchas
 
 1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored
