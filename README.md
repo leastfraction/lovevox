@@ -217,6 +217,25 @@ ctlCount, inputs, outputs}`; `proj:getCtls(module)` → list of `ctlInfo` tables
 name it also lists every controller: index, app number, range, current values); `proj:printModules([module])`.
 Press `d` in the demo, or call `print(proj:dump("FILTER"))`.
 
+### Lookahead clock
+
+`sunvox/clock.lua`, loaded with `require("sunvox.clock")`. It queues notes a short window ahead of time and stamps them with `sv_set_event_t`, so they stay on the grid when `love.update` jitters. `sunvox.lua` is unchanged for existing callers. Offline, a running clock makes `sunvox.render` pull audio in `sunvox.AUDIO_SLICE` (64) sample blocks and drives `out_time` from the samples rendered, not from `sv_get_ticks()` (that counter is wall-clock time). A stamped note lands within that slice: the suite allows 96 samples, about 2 ms at 44100 Hz. One second of music is `sampleRate` samples and `sv_get_ticks_per_second()` ticks. Real-time mode stamps against `sv_get_ticks()`; pass `opts.latency` (seconds) if you know the output buffer. The default latency is 0.
+
+```lua
+local clock = require("sunvox.clock")
+local c = clock.new(proj, { bpm = 120, lookahead = 0.1 }) -- lpb defaults to 24/tpl
+c:start()
+c:every("beat", { module = "Click", note = "A5", vel = 0.5, track = 0 })
+function love.update(dt)
+  c:update(dt)          -- dt is required; offline, then render floor(dt * sampleRate) samples
+  sunvox.update(dt)     -- ramps and timers; not a substitute for c:update
+end
+```
+
+`c:at(beat, action)` and `c:quantize(subdivision, action)` take an event table (`module`, `note` or `freq`, `vel`, `track`, `duration`, `ctl`, `value`) or a function. Functions run on the first frame that reaches their time, as `fn(step, time)`. Timestamped notes are sent once they fall inside the lookahead window. `c:every` repeats; `c:cancel(handle)` stops one. `c:setBpm(bpm)` retimes future beats from now, without moving what already played. A stall catches up (up to 64 events per update) instead of dropping notes. `c:now()`, `c:position()` (bar and beat are 1-based, line is 0-based), `c:barProgress()`, `c:beatProgress()`. `beatsToSeconds`, `linesToSeconds`, and `secondsToBeats` are methods and plain functions (`clock.beatsToSeconds(beats, bpm)` needs no project).
+
+Vendored layout: `lib/sunvox.lua` plus `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. The clock requires whichever module name it was loaded under. See `examples/clock_metronome` (`love examples/clock_metronome`, or `--offline`).
+
 ## Gotchas
 
 1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored

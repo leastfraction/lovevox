@@ -35,6 +35,8 @@ An earlier proof of concept (Fail Better, not in this repository) uses the same 
 
 **Where new v1.2 modules go:** each new module gets its own file beside `sunvox.lua` (for example `sunvox/clock.lua`, loaded with `require("sunvox.clock")`). The same pattern is `sunvox/music.lua`, `sunvox/rhythm.lua`, `sunvox/rng.lua`, `sunvox/units.lua`, and `sunvox/snapshot.lua`. `sunvox.lua` stays backwards compatible: add to it, don't rename or remove.
 
+F1 is that clock. It requires the SunVox module it was loaded under, so a vendored `lib/sunvox.lua` with `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. Offline, a running free-running clock installs `sunvox.setAudioTimeSource` and `sunvox.render` pulls `sunvox.AUDIO_SLICE` (64) frames at a time. That hook is additive: with no clock running, render behaves as before.
+
 F1 is the lookahead clock (`sv_set_event_t`). F2 is music (scales, chords, ratios, microtonal). F3 is Euclidean rhythms and step sequences. F4 is seeded streams. F5 is human units. F6 is snapshots from last-written values. Behaviour of each one is settled in that item's brief, not in this file. Names and the fact that they are planned are in [ROADMAP.md](ROADMAP.md). This file does not commit to details or dates.
 
 ## 3. Naming and formatting
