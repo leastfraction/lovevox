@@ -2,19 +2,18 @@
 
 lovevox is a Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI), plus a later workbench app. The aim is SunVox and LÖVE tools that non-coders can use. They are tuned for a dream-like point-and-click game and kept general.
 
-Describe the project as a library for LÖVE 11.5. Do not write that LÖVE endorses, backs, or is affiliated with lovevox.
+The project is described as a library for LÖVE 11.5. Wording does not say that LÖVE endorses, backs, or is affiliated with lovevox.
 
-Jason owns the project and approves merges. Beckett reviews pull requests. If this document and the code disagree, ask Beckett before changing the convention.
+Jason owns the project and approves merges. Beckett reviews pull requests. If this document and the code disagree, Beckett reconciles them before the convention changes.
 
 ## 1. Purpose and licence
 
 - The library code is MIT. The root `LICENSE` covers `sunvox.lua`, `main.lua`, the tests and the tools. The moonvox (megagrump) MIT notice is in `licenses/moonvox-MIT.txt` and is reproduced in the header of `sunvox.lua`.
-- The bundled SunVox binaries in `libs/` are not covered by that `LICENSE`. The notices beside them are:
-  - `licenses/lib_sunvox-MIT.txt`, the verbatim source-tree text from `lib_sunvox/LICENSE` in the official SunVox library download: "SunVox library is distributed under the MIT license: Copyright (c) 2007 - 2025, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru".
-  - The binaries' licence folder in the official download, `sunvox_lib/docs/license/`, holds four files: `LICENSE.txt` (free for any use, including commercial, on two conditions: show the "Powered by SunVox (modular synth & tracker) Copyright (c) 2008 - 2026 … WarmPlace.ru" credit line, and include the other TXT files), `sundog.txt` (MIT), `libflac.txt` and `tremor.txt`. `licenses/` holds identical copies of those four files.
-- Do not change the licence files on your own.
-- **TODO (open):** how `README.md` and the root `LICENSE` describe the terms of the bundled binaries, beyond the notes already in those files and in `licenses/`, is still being settled by Jason and Beckett. Do not add that wording.
-- If you update the binaries, also update `libs/SHA256SUMS.txt` and `LIB_VERSION` in `sunvox.lua`.
+- The bundled SunVox binaries in `libs/` are not covered by that `LICENSE`. They are under SunVox's own licence (`licenses/LICENSE.txt`), which allows free use, including commercial use, on condition that a product shows the "Powered by SunVox (modular synth & tracker) Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru" credit and ships that licence's text files. Component notices are in `licenses/`.
+- `licenses/lib_sunvox-MIT.txt` is the verbatim source-tree MIT from `lib_sunvox/LICENSE` in the official SunVox library download: "SunVox library is distributed under the MIT license: Copyright (c) 2007 - 2025, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru".
+- `licenses/` also holds `sundog.txt`, `libflac.txt`, `tremor.txt`, and the verbatim component notices `devrgn.txt` (region clipping), `libogg.txt`, `libvorbis.txt`, and `dr_mp3.txt`. See `licenses/README.txt`.
+- Licence files change only by agreement between Jason and Beckett.
+- A binary update also updates `libs/SHA256SUMS.txt` and `LIB_VERSION` in `sunvox.lua`.
 
 ## 2. Module layout
 
@@ -89,7 +88,7 @@ The Fail Better proof of concept has its own runner, and its README reports 59/5
 ## 6. Workflow
 
 1. The plan changes only by agreement between Jason and Beckett. Roadmap: [ROADMAP.md](ROADMAP.md), and the live board at <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83b328feca1/afa3b90e-75a6-4503-a627-667723d5d34c>.
-2. For each item, Beckett writes a brief. You implement it and open a pull request on <https://github.com/leastfraction/lovevox>.
+2. For each item, Beckett writes a brief. The work lands as a pull request on <https://github.com/leastfraction/lovevox>.
 3. Beckett reviews the pull request for consistency with these conventions. Jason approves the merge.
 4. An item is **Done** only when the tests pass and, where sound matters, Jason has heard it on Windows. The test script and CI run on Linux, so Windows audio is not verified by them.
 5. At first, one item per pull request. Later, a phase at a time, with testing and review. Jason may use Gemini for outside code review.
@@ -102,7 +101,7 @@ The Fail Better proof of concept has its own runner, and its README reports 59/5
 - **Asynchronous writes:** `ctl`/`note` are applied by the audio thread at the next block. `getCtl` straight after `ctl` may return the old value. The ramp engine therefore starts from the value it last wrote (`self._last`). Respect this for F6 snapshots.
 - **Time sources:** `sv_get_ticks()`, the `ticks` argument of `sv_audio_callback`, `sv_set_event_t` (declared but not yet wrapped), and `sv_get_time_map`. F1 must say which one it uses, and behave the same offline and in real time.
 - **Threads:** in real-time mode SunVox has its own audio thread. Controller and event calls are safe from the main thread. Structural changes need `proj:lock()`/`unlock()` or `withLock(fn)`, then `proj:refresh()`. `sunvox.update` and the helpers are main-thread only. Offline mode implies `ONE_THREAD`.
-- **Notes:** notes you send stay on until a note-off; give `duration`. Tracks are shared across the project: auto-notes use 8..31, and tracks ≥32 are silent. There are 16 slots.
+- **Notes:** a note stays on until a note-off, so the call passes `duration`. Tracks are shared across the project: auto-notes use 8..31, and tracks ≥32 are silent. There are 16 slots.
 - **Units:** `ctl` defaults to normalised 0..32768, which is quantised. `{scaled=0}` gives the real value. The SunVox app numbers controllers from 1, the API from 0. `volume` and `vel` are 0..1.
 - **SunVox accepts any bytes as a project**, so `load` checks the `SVOX` header itself.
 - **Shutdown:** call `sunvox.deinit()` in `love.quit`. GC finalizers use a generation counter, so a stale finalizer from an earlier init/deinit cycle does nothing.

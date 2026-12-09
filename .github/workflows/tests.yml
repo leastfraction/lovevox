@@ -2,8 +2,7 @@
 # The real-time smoke test prints SKIP and exits 0 when the runner has no
 # audio device (sv_init fails). A SKIP is a pass. Any other non-zero exit fails the job.
 # The official 11.5 build is the x86_64 AppImage, extracted because GitHub-hosted
-# runners often have no FUSE. This has not been proven on a GitHub-hosted runner
-# until the first pull-request check; see the pull-request description.
+# runners often have no FUSE.
 
 name: tests
 
@@ -15,7 +14,7 @@ jobs:
   selftest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install xvfb and LÖVE 11.5
         run: |

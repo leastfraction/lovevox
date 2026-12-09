@@ -22,7 +22,8 @@ CREDITS AND LICENCES
   Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
   The SunVox Library is free to use in your own products (even commercial ones) provided that the line
   above appears in your documentation/credits (see lib.CREDIT / lib.drawCredit()) and that the TXT files in
-  licenses/ (SunDog engine MIT, libFLAC, Tremor) are shipped with the game.
+  licenses/ are shipped with the game, including licenses/lib_sunvox-MIT.txt (source-tree MIT),
+  SunDog, libFLAC, Tremor, and the notices for region clipping, libogg, libvorbis, and dr_mp3.
 
   Portions of this file are derived from moonvox (https://github.com/9912/moonvox, bindings by megagrump):
   the platform/architecture library table, the "copy the DLL/.so out of the .love into the save directory

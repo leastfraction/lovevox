@@ -5,7 +5,7 @@ beside a fused exe) and loads the one matching the machine it runs on. The layou
 
 | folder | file | origin in the official `sunvox_lib-2.1.4d.zip` | tested here |
 |---|---|---|---|
-| `windows/x64`   | `sunvox.dll`   | `windows/lib_x86_64/sunvox.dll` | not run (box is Linux); byte-identical to the DLL `love_radio` shipped |
+| `windows/x64`   | `sunvox.dll`   | `windows/lib_x86_64/sunvox.dll` | not run (only linux/x64 is exercised in CI); byte-identical to the DLL `love_radio` shipped |
 | `windows/x86`   | `sunvox.dll`   | `windows/lib_x86/sunvox.dll`    | no (the cdef uses `__stdcall` there) |
 | `linux/x64`     | `sunvox.so`    | `linux/lib_x86_64/sunvox.so`    | **yes**, full test suite |
 | `linux/x86`     | `sunvox.so`    | `linux/lib_x86/sunvox.so`       | no |
