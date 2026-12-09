@@ -1,6 +1,6 @@
 #!/bin/bash
 # Headless test suite for sunvox.lua. Needs LOVE 11.5 and xvfb (or a display); no audio device (SunVox runs offline).
-#   usage: tools/run_tests.sh            env: LOVE=/path/to/love (default: love on PATH, else the box's AppImage tree)
+#   usage: tools/run_tests.sh            env: LOVE=/path/to/love (default: love on PATH)
 #   needs: bash, python3 (to build the .love zip), xvfb-run
 # Runs: (1) the suite from the game folder   (2) the same suite from a zipped .love (exercises the copy-DLL-to-save-dir path)
 #       (3) a real-time sv_init smoke test (skipped if there is no audio device)
@@ -9,7 +9,7 @@
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-LOVE=${LOVE:-$(command -v love || echo /home/box/tools/love/squashfs-root/AppRun)}
+LOVE=${LOVE:-love}
 OUT=$ROOT/test_output; mkdir -p "$OUT"
 filter() { grep -v "^ALSA\|^AL lib\|^SOUND\|^Max memory\|^Desired\|^Not freed\|^MEMORY CLEANUP" || true; }
 run() { timeout 300 xvfb-run -a -s "-screen 0 1024x768x24" "$@"; }

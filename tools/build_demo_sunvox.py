@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds assets/demo.sunvox, the tiny project used by the demo, with the Python tools in /workspace/sunvox_radio (sv.py).
+"""Builds assets/demo.sunvox, the tiny project used by the demo, with the Python tools in sunvox_radio (sv.py).
 
     LEAD  (Generator, saw)  --+
                               +--> FILTER (Filter) --> DIST (Distortion) --> VERB (Reverb) --> Output
@@ -7,11 +7,12 @@
     pattern "PAD LOOP" on the timeline: a slow Am-F-C-G chord loop on PAD (with explicit note-offs, so the pad breathes)
 
 LEAD has no pattern: the demo plays it from LOVE with proj:note(). Usage: build_demo_sunvox.py [out.sunvox]
-Env: SUNVOX_RADIO_DIR (default /workspace/sunvox_radio) - folder holding sv.py + lib/sunvox.so"""
+Env: SUNVOX_RADIO_DIR (default: ../sunvox_radio beside this repository) - folder holding sv.py + lib/sunvox.so"""
 import os, sys
-SR = os.environ.get("SUNVOX_RADIO_DIR", "/workspace/sunvox_radio"); sys.path.insert(0, SR)
-import sv
 HERE = os.path.dirname(os.path.abspath(__file__))
+SR = os.environ.get("SUNVOX_RADIO_DIR", os.path.abspath(os.path.join(HERE, "..", "..", "sunvox_radio")))
+sys.path.insert(0, SR)
+import sv
 out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "assets", "demo.sunvox")
 out = os.path.abspath(out)
 S = 0

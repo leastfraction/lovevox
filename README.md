@@ -63,14 +63,6 @@ In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not 
 Zipped `.love` / fused exe: a DLL cannot be loaded from inside a zip, so the matching binary is copied to the save
 directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`, refreshed when the size differs) and loaded from there.
 
-## Licence
-
-The bindings (`sunvox.lua`, `main.lua`, the tests and the tools) are under the MIT licence in the root `LICENSE`. That licence does not cover the binaries in `libs/`. The notices that already ship are listed in `licenses/README.txt`.
-
-**TODO (open — not decided in this pre-release):** How this README and the root `LICENSE` describe the terms of the bundled SunVox binaries in `libs/`, beyond the notes already in `LICENSE` and `licenses/`, is still being settled. Do not add new wording for those terms here.
-
-The credit line in [Credits](#credits) is required. Keep it visible in your documentation or credits. `sunvox.drawCredit()` draws it.
-
 ## API overview
 
 Everything lives on the module table (`sunvox.*`) or on a **Project** object (`proj:*`, one engine slot each).
@@ -285,6 +277,12 @@ Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, s
    module loading in the same Lua state;
 2. the same suite from a zipped `.love` (checks the binary was copied into the save directory);
 3. a real-time `sv_init` smoke test (skipped without an audio device).
+
+## Licence
+
+The bindings (`sunvox.lua`, `main.lua`, the tests and the tools) are MIT. See the root `LICENSE`. That licence does not cover the binaries in `libs/`.
+
+The binaries in `libs/` are under SunVox's own licence (`licenses/LICENSE.txt`). That licence allows free use, including commercial use, on condition that a product shows the "Powered by SunVox (modular synth & tracker) Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru" credit and ships that licence's text files. Component notices are in [`licenses/`](licenses/README.txt). `sunvox.drawCredit()` draws the credit.
 
 ## Credits
 
