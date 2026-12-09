@@ -313,3 +313,5 @@ That line is required in the documentation or credits of a product that uses the
 
 The platform table, the copy-to-save-directory trick and the GC-based slot cleanup come from
 [moonvox](https://github.com/9912/moonvox) by megagrump (MIT).
+
+Developed with Grok Bot and Cursor/Grok Build agents.
