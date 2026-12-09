@@ -1,0 +1,1592 @@
+--[[
+sunvox.lua  -  SunVox bindings for LOVE 11.x (LuaJIT FFI), single file.
+Version 1.1.0 - targets the official SunVox Library 2.1.4d (headers/sunvox.h, all 96 sv_* functions declared).
+NO MIDI, NO OSC: the SunVox engine runs inside your game's process; you talk to it by function calls.
+Adds a first-class graph builder (addModule/connect/buildGraph) so synth patches can live as plain Lua tables.
+
+    local sunvox = require("sunvox")
+    assert(sunvox.init())                              -- load the right DLL/.so for this OS, start the engine
+    local song = assert(sunvox.load("assets/song.sunvox"))
+    song:play()
+    song:ctlRamp("Filter", "Freq", 4000, 1.5, "smooth")  -- swell instead of jump
+    song:note("Lead", "C5", 0.8, nil, 0.3)               -- one-off note, auto track, auto note-off after 0.3 s
+    function love.update(dt) sunvox.update(dt) end       -- drives ramps and timers
+    function love.quit() sunvox.deinit() end
+
+See README.md for the full API and the gotchas.
+
+-------------------------------------------------------------------------------------------------------------
+CREDITS AND LICENCES
+
+  Powered by SunVox (modular synth & tracker)
+  Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+  The SunVox Library is free to use in your own products (even commercial ones) provided that the line
+  above appears in your documentation/credits (see lib.CREDIT / lib.drawCredit()) and that the TXT files in
+  licenses/ (SunDog engine MIT, libFLAC, Tremor) are shipped with the game.
+
+  Portions of this file are derived from moonvox (https://github.com/9912/moonvox, bindings by megagrump):
+  the platform/architecture library table, the "copy the DLL/.so out of the .love into the save directory
+  before ffi.load" technique, and the GC-based slot cleanup. Those portions remain under the MIT licence:
+
+      LuaJIT bindings for SunVox
+      Copyright 2020 megagrump@pm.me
+
+      Permission is hereby granted, free of charge, to any person obtaining a copy of
+      this software and associated documentation files (the "Software"), to deal in
+      the Software without restriction, including without limitation the rights to
+      use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+      of the Software, and to permit persons to whom the Software is furnished to do
+      so, subject to the following conditions:
+
+      The above copyright notice and this permission notice shall be included in all
+      copies or substantial portions of the Software.
+
+      THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+      IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+      FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+      AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+      LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+      OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+      SOFTWARE.
+
+  Everything else in this file: the SunVox 2.1.4d cdef, the Project object, name lookup, ramps, events,
+  the graph builder, helpers is new code (MIT, same terms as above), based on the earlier love_radio/sunvox.lua binding.
+  moonvox bugs deliberately NOT carried over: SV_GET_MODULE_XY / _FINETUNE helpers that returned nothing,
+  leaked globals (log2, out_freq...), love.errorhandler misuse, the hard 4-slot cap, math.pow.
+-------------------------------------------------------------------------------------------------------------
+]]
+
+local ffi = require("ffi")
+local bit = require("bit")
+local MODNAME = ...                      -- the name we were required as, e.g. "sunvox" or "lib.sunvox"
+local unpack = table.unpack or unpack
+
+local lib = {
+  VERSION     = "1.1.0",
+  LIB_VERSION = "2.1.4d",                -- the SunVox Library build this file and libs/ were made for
+  MAX_SLOTS   = 16,                      -- the engine accepts slots 0..15
+  MAX_TRACKS  = 32,                      -- sv_send_event tracks 0..31 sound; higher ones are silently dead
+  CREDIT = "Powered by SunVox (modular synth & tracker)\n" ..
+           "Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru",
+  -- note commands (sv_send_event "note" argument)
+  NOTE_OFF = 128, ALL_NOTES_OFF = 129, CLEAN_SYNTHS = 130, STOP = 131, PLAY = 132, SET_PITCH = 133, CLEAN_MODULE = 140,
+  -- sv_init flags
+  FLAGS = { NO_DEBUG_OUTPUT = 1, OFFLINE = 2, USER_AUDIO_CALLBACK = 2, AUDIO_INT16 = 4, AUDIO_FLOAT32 = 8, ONE_THREAD = 16 },
+  -- sv_get_module_flags bits
+  MODULE_FLAGS = { EXISTS = 1, GENERATOR = 2, EFFECT = 4, MUTE = 8, SOLO = 16, BYPASS = 32 },
+}
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 1. The C declarations: every sv_* function of the 2.1.4d header (from headers/sunvox.h, STATIC_LIB block).
+--    SVCALL becomes __stdcall on 32-bit Windows (the only place the header's calling convention matters).
+--    Declared one by one so a clash with another binding's cdef in the same Lua state is ignored, not fatal.
+-- ---------------------------------------------------------------------------------------------------------
+local CDEF_TYPES = [[
+typedef struct { uint8_t note; uint8_t vel; uint16_t module; uint16_t ctl; uint16_t ctl_val; } sunvox_note;
+void free(void*);
+]]
+
+local CDEF_FUNCS = [[
+int SVCALL sv_init( const char* config, int freq, int channels, uint32_t flags );
+int SVCALL sv_deinit( void );
+int SVCALL sv_get_sample_rate( void );
+int SVCALL sv_update_input( void );
+int SVCALL sv_audio_callback( void* buf, int frames, int latency, uint32_t out_time );
+int SVCALL sv_audio_callback2( void* buf, int frames, int latency, uint32_t out_time, int in_type, int in_channels, void* in_buf );
+int SVCALL sv_open_slot( int slot );
+int SVCALL sv_close_slot( int slot );
+int SVCALL sv_lock_slot( int slot );
+int SVCALL sv_unlock_slot( int slot );
+int SVCALL sv_load( int slot, const char* name );
+int SVCALL sv_load_from_memory( int slot, void* data, uint32_t data_size );
+int SVCALL sv_save( int slot, const char* name );
+void* SVCALL sv_save_to_memory( int slot, size_t* size );
+int SVCALL sv_play( int slot );
+int SVCALL sv_play_from_beginning( int slot );
+int SVCALL sv_stop( int slot );
+int SVCALL sv_pause( int slot );
+int SVCALL sv_resume( int slot );
+int SVCALL sv_sync_resume( int slot );
+int SVCALL sv_set_autostop( int slot, int autostop );
+int SVCALL sv_get_autostop( int slot );
+int SVCALL sv_end_of_song( int slot );
+int SVCALL sv_rewind( int slot, int line_num );
+int SVCALL sv_volume( int slot, int vol );
+int SVCALL sv_set_event_t( int slot, int set, int t );
+int SVCALL sv_send_event( int slot, int track_num, int note, int vel, int module, int ctl, int ctl_val );
+int SVCALL sv_get_current_line( int slot );
+int SVCALL sv_get_current_line2( int slot );
+int SVCALL sv_get_current_signal_level( int slot, int channel );
+const char* SVCALL sv_get_song_name( int slot );
+int SVCALL sv_set_song_name( int slot, const char* name );
+int SVCALL sv_get_base_version( int slot );
+int SVCALL sv_get_song_bpm( int slot );
+int SVCALL sv_get_song_tpl( int slot );
+uint32_t SVCALL sv_get_song_length_frames( int slot );
+uint32_t SVCALL sv_get_song_length_lines( int slot );
+int SVCALL sv_get_time_map( int slot, int start_line, int len, uint32_t* dest, int flags );
+int SVCALL sv_new_module( int slot, const char* type, const char* name, int x, int y, int z );
+int SVCALL sv_remove_module( int slot, int mod_num );
+int SVCALL sv_connect_module( int slot, int source, int destination );
+int SVCALL sv_disconnect_module( int slot, int source, int destination );
+int SVCALL sv_load_module( int slot, const char* file_name, int x, int y, int z );
+int SVCALL sv_load_module_from_memory( int slot, void* data, uint32_t data_size, int x, int y, int z );
+int SVCALL sv_sampler_load( int slot, int mod_num, const char* file_name, int sample_slot );
+int SVCALL sv_sampler_load_from_memory( int slot, int mod_num, void* data, uint32_t data_size, int sample_slot );
+int SVCALL sv_sampler_par( int slot, int mod_num, int sample_slot, int par, int par_val, int set );
+int SVCALL sv_metamodule_load( int slot, int mod_num, const char* file_name );
+int SVCALL sv_metamodule_load_from_memory( int slot, int mod_num, void* data, uint32_t data_size );
+int SVCALL sv_vplayer_load( int slot, int mod_num, const char* file_name );
+int SVCALL sv_vplayer_load_from_memory( int slot, int mod_num, void* data, uint32_t data_size );
+int SVCALL sv_get_number_of_modules( int slot );
+int SVCALL sv_find_module( int slot, const char* name );
+uint32_t SVCALL sv_get_module_flags( int slot, int mod_num );
+int* SVCALL sv_get_module_inputs( int slot, int mod_num );
+int* SVCALL sv_get_module_outputs( int slot, int mod_num );
+const char* SVCALL sv_get_module_type( int slot, int mod_num );
+const char* SVCALL sv_get_module_name( int slot, int mod_num );
+int SVCALL sv_set_module_name( int slot, int mod_num, const char* name );
+uint32_t SVCALL sv_get_module_xy( int slot, int mod_num );
+int SVCALL sv_set_module_xy( int slot, int mod_num, int x, int y );
+int SVCALL sv_get_module_color( int slot, int mod_num );
+int SVCALL sv_set_module_color( int slot, int mod_num, int color );
+uint32_t SVCALL sv_get_module_finetune( int slot, int mod_num );
+int SVCALL sv_set_module_finetune( int slot, int mod_num, int finetune );
+int SVCALL sv_set_module_relnote( int slot, int mod_num, int relative_note );
+uint32_t SVCALL sv_get_module_scope2( int slot, int mod_num, int channel, int16_t* dest_buf, uint32_t samples_to_read );
+int SVCALL sv_module_curve( int slot, int mod_num, int curve_num, float* data, int len, int w );
+int SVCALL sv_get_number_of_module_ctls( int slot, int mod_num );
+const char* SVCALL sv_get_module_ctl_name( int slot, int mod_num, int ctl_num );
+int SVCALL sv_get_module_ctl_value( int slot, int mod_num, int ctl_num, int scaled );
+int SVCALL sv_set_module_ctl_value( int slot, int mod_num, int ctl_num, int val, int scaled );
+int SVCALL sv_get_module_ctl_min( int slot, int mod_num, int ctl_num, int scaled );
+int SVCALL sv_get_module_ctl_max( int slot, int mod_num, int ctl_num, int scaled );
+int SVCALL sv_get_module_ctl_offset( int slot, int mod_num, int ctl_num );
+int SVCALL sv_get_module_ctl_type( int slot, int mod_num, int ctl_num );
+int SVCALL sv_get_module_ctl_group( int slot, int mod_num, int ctl_num );
+int SVCALL sv_new_pattern( int slot, int clone, int x, int y, int tracks, int lines, int icon_seed, const char* name );
+int SVCALL sv_remove_pattern( int slot, int pat_num );
+int SVCALL sv_get_number_of_patterns( int slot );
+int SVCALL sv_find_pattern( int slot, const char* name );
+int SVCALL sv_get_pattern_x( int slot, int pat_num );
+int SVCALL sv_get_pattern_y( int slot, int pat_num );
+int SVCALL sv_set_pattern_xy( int slot, int pat_num, int x, int y );
+int SVCALL sv_get_pattern_tracks( int slot, int pat_num );
+int SVCALL sv_get_pattern_lines( int slot, int pat_num );
+int SVCALL sv_set_pattern_size( int slot, int pat_num, int tracks, int lines );
+const char* SVCALL sv_get_pattern_name( int slot, int pat_num );
+int SVCALL sv_set_pattern_name( int slot, int pat_num, const char* name );
+sunvox_note* SVCALL sv_get_pattern_data( int slot, int pat_num );
+int SVCALL sv_set_pattern_event( int slot, int pat_num, int track, int line, int nn, int vv, int mm, int ccee, int xxyy );
+int SVCALL sv_get_pattern_event( int slot, int pat_num, int track, int line, int column );
+int SVCALL sv_pattern_mute( int slot, int pat_num, int mute );
+uint32_t SVCALL sv_get_ticks( void );
+uint32_t SVCALL sv_get_ticks_per_second( void );
+const char* SVCALL sv_get_log( int size );
+]]
+
+local sv                                  -- the ffi library namespace once loaded
+local S = { initialized = false, generation = 0, frame = 0, tried = {}, declared = false }
+local slotUsed = {}                       -- [slot] = true while the engine slot is open
+local projects = setmetatable({}, { __mode = "v" })   -- [slot] = Project (weak: dropped projects get GC-closed)
+
+local function L() return rawget(_G, "love") end      -- LOVE, if we are running under it (tests may stub it)
+
+local function declare()
+  if S.declared then return true end
+  local conv = (ffi.os == "Windows" and ffi.arch == "x86") and "__stdcall" or ""
+  local firstErr
+  pcall(ffi.cdef, CDEF_TYPES)
+  for line in CDEF_FUNCS:gmatch("[^\n]+") do
+    local ok, err = pcall(ffi.cdef, (line:gsub("SVCALL", conv)))
+    if not ok and not tostring(err):find("redefine", 1, true) then firstErr = firstErr or err end
+  end
+  if firstErr then return nil, "cdef failed: " .. tostring(firstErr) end
+  S.declared = true
+  return true
+end
+
+local function str(p) if p == nil then return "" end return ffi.string(p) end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 2. Platform table + library loading  (table and copy-to-save-dir trick: from moonvox, MIT)
+--    Layout:  libs/<platform>/<arch>/<sunvox.dll | sunvox.so | sunvox.dylib | libsunvox.so>
+-- ---------------------------------------------------------------------------------------------------------
+local FILES = { windows = "sunvox.dll", macos = "sunvox.dylib", linux = "sunvox.so", android = "libsunvox.so" }
+
+--- Which libs/<platform>/<arch> this machine needs. Returns { platform=, arch=, file=, rel= } or nil, err.
+function lib.platform()
+  local l = L()
+  local los = l and l.system and l.system.getOS and l.system.getOS() or nil
+  local plat
+  if los == "Android" then plat = "android"
+  elseif ffi.os == "Windows" then plat = "windows"
+  elseif ffi.os == "OSX" then plat = "macos"
+  elseif ffi.os == "Linux" then plat = "linux"
+  else return nil, "unsupported system: " .. tostring(los or ffi.os) .. "/" .. ffi.arch end
+  local a = ffi.arch
+  if a == "arm" and ffi.abi("64bit") then a = "arm64" end        -- old LuaJIT builds report arm64 as "arm"
+  local arch
+  if plat == "windows" and (a == "x86" or a == "x64") then arch = a
+  elseif plat == "macos" and (a == "x64" or a == "arm64") then arch = a
+  elseif plat == "linux" then
+    if a == "x86" or a == "x64" or a == "arm64" then arch = a
+    elseif a == "arm" then arch = ffi.abi("hardfp") and "armhf" or "armel" end
+  elseif plat == "android" then
+    if a == "x86" or a == "x64" or a == "arm64" then arch = a elseif a == "arm" then arch = "armv7" end
+  end
+  if not arch then return nil, "unsupported system: " .. plat .. "/" .. a end
+  return { platform = plat, arch = arch, file = FILES[plat], rel = plat .. "/" .. arch .. "/" .. FILES[plat] }
+end
+
+local function moduleDir()
+  local d = type(MODNAME) == "string" and MODNAME:match("^(.*)[%./][^%./]+$")
+  return d and (d:gsub("%.", "/")) or ""
+end
+
+local function osPath(p) if ffi.os == "Windows" then return (p:gsub("/", "\\")) end return p end
+
+-- Candidate library paths, in order. Each is { path, how }.
+local function candidates(opts, plat)
+  local list = {}
+  local function add(p, how) if p then list[#list + 1] = { path = p, how = how } end end
+  local l = L()
+  add(opts.libpath, "opts.libpath")
+  local fs = l and l.filesystem
+  if fs and plat then
+    local dirs, seen = {}, {}
+    local function d(x) if x ~= nil and not seen[x] then seen[x] = true; dirs[#dirs + 1] = x end end
+    d(opts.libdir); local md = moduleDir(); d(md ~= "" and (md .. "/libs") or nil); d("libs")
+    for _, dir in ipairs(dirs) do
+      local rel = dir .. "/" .. plat.rel
+      local info = fs.getInfo(rel, "file")
+      if info then
+        local okd, real = pcall(fs.getRealDirectory, rel)
+        local direct = okd and real and (real .. "/" .. rel)
+        local f = direct and io.open(direct, "rb")
+        if f then                                   -- running from a plain folder: load it in place
+          f:close(); add(direct, "game folder")
+        else                                        -- inside a .love/.zip or fused exe: DLLs cannot load from there,
+          local dstdir = "sunvox_lib/" .. lib.LIB_VERSION .. "-" .. plat.platform .. "-" .. plat.arch
+          local dst = dstdir .. "/" .. plat.file    -- so copy it into the save directory first (moonvox's trick)
+          local have = fs.getInfo(dst, "file")
+          local copyErr
+          if not have or have.size ~= info.size then
+            fs.createDirectory(dstdir)
+            local data = fs.read("data", rel)
+            local ok, err = fs.write(dst, data)
+            if not ok then copyErr = tostring(err) end
+          end
+          if not copyErr or fs.getInfo(dst, "file") then
+            add(fs.getSaveDirectory() .. "/" .. dst, "copied from " .. rel .. " to the save directory")
+          else
+            S.tried[#S.tried + 1] = "(copy of " .. rel .. " to save directory failed: " .. copyErr .. ")"
+          end
+        end
+      end
+    end
+    local base = fs.getSourceBaseDirectory()          -- beside the fused exe / the .love file
+    if plat then add(base .. "/libs/" .. plat.rel, "beside the game"); add(base .. "/" .. plat.file, "beside the game") end
+  end
+  if plat then add(plat.file, "system search path") end
+  return list
+end
+
+local function loadLibrary(opts)
+  if sv then return sv end
+  local plat, perr = lib.platform()
+  if not plat and not opts.libpath then return nil, perr end
+  local errs = {}
+  for _, c in ipairs(candidates(opts, plat)) do
+    local p = osPath(c.path)
+    local ok, res = pcall(ffi.load, p)
+    S.tried[#S.tried + 1] = p
+    if ok then
+      local okf = pcall(function() return res.sv_set_module_ctl_value end)   -- a 2.1+ function; 1.9/2.0 libs lack it
+      if okf then sv = res; lib.libpath = p; lib.libHow = c.how; return sv end
+      errs[#errs + 1] = p .. "\n    loaded, but it is too old: SunVox Library 2.1 or newer is required"
+    else
+      errs[#errs + 1] = p .. "\n    " .. tostring(res)
+    end
+  end
+  return nil, "Could not load the SunVox library for " .. (plat and (plat.platform .. "/" .. plat.arch) or "this system") ..
+    ". Tried:\n  " .. (#errs > 0 and table.concat(errs, "\n  ") or "(nothing: libs/" .. (plat and plat.rel or "?") .. " not found)") ..
+    "\nPut the official 2.1.4d binary at libs/" .. (plat and plat.rel or "<platform>/<arch>/<file>") .. " or pass opts.libpath."
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 3. init / deinit
+-- ---------------------------------------------------------------------------------------------------------
+local function parseFlags(f)
+  if f == nil then return 0 end
+  if type(f) == "number" then return f end
+  if type(f) == "string" then f = { f } end
+  local v = 0
+  for _, x in ipairs(f) do
+    if type(x) == "number" then v = bit.bor(v, x)
+    else
+      local bitv = lib.FLAGS[tostring(x):upper():gsub("^SV_INIT_FLAG_", "")]
+      if not bitv then
+        local names = {}
+        for k in pairs(lib.FLAGS) do names[#names + 1] = k end
+        table.sort(names)
+        error("sunvox.init: unknown flag '" .. tostring(x) .. "'. Valid: " .. table.concat(names, ", "), 3)
+      end
+      v = bit.bor(v, bitv)
+    end
+  end
+  return v
+end
+
+--- Load the library and start the engine.
+--- opts: freq (44100) channels (2, the only supported value) config (sv_init config string, e.g. "buffer=1024")
+---       flags ({"NO_DEBUG_OUTPUT", ...} or a number; default NO_DEBUG_OUTPUT)  debug=true (don't add NO_DEBUG_OUTPUT)
+---       offline=true (no audio device: you pull audio with lib.render / lib.audioCallback; implies OFFLINE+AUDIO_FLOAT32+ONE_THREAD)
+---       libpath, libdir (where to look for the binary; see README)
+--- Returns true, or nil + message.
+function lib.init(opts)
+  opts = opts or {}
+  if S.initialized then return true end
+  local ok, err = declare(); if not ok then return nil, err end
+  local lsv, lerr = loadLibrary(opts); if not lsv then return nil, lerr end
+  local flags = parseFlags(opts.flags)
+  if opts.flags == nil and not opts.debug then flags = bit.bor(flags, lib.FLAGS.NO_DEBUG_OUTPUT) end
+  if opts.offline then flags = bit.bor(flags, lib.FLAGS.OFFLINE, lib.FLAGS.AUDIO_FLOAT32, lib.FLAGS.ONE_THREAD) end
+  local ret = sv.sv_init(opts.config, opts.freq or 44100, opts.channels or 2, flags)
+  if ret < 0 then return nil, "sv_init failed (code " .. ret .. "): " .. lib.getLog(512) end
+  S.initialized = true; S.flags = flags; S.version = ret
+  S.offline = bit.band(flags, lib.FLAGS.OFFLINE) ~= 0
+  S.int16 = bit.band(flags, lib.FLAGS.AUDIO_INT16) ~= 0 and bit.band(flags, lib.FLAGS.AUDIO_FLOAT32) == 0
+  S.generation = S.generation + 1
+  S.sampleRate = sv.sv_get_sample_rate()
+  S.frame = 0
+  if not lib._sentinel then                           -- safety net: engine shut down when the Lua state closes
+    lib._sentinel = ffi.gc(ffi.new("int[1]"), function() pcall(lib.deinit) end)
+  end
+  return true
+end
+
+function lib.isInitialized() return S.initialized end
+--- "2.1.4" (the library's own version number; the trailing letter of 2.1.4d is not reported by the engine)
+function lib.getVersion()
+  local v = S.version or 0
+  return ("%d.%d.%d"):format(bit.band(bit.rshift(v, 16), 255), bit.band(bit.rshift(v, 8), 255), bit.band(v, 255))
+end
+function lib.getSampleRate() return S.initialized and sv.sv_get_sample_rate() or nil end
+function lib.getTicks() return sv.sv_get_ticks() end
+function lib.getTicksPerSecond() return sv.sv_get_ticks_per_second() end
+function lib.getLog(n) if not sv then return "" end local ok, s = pcall(function() return str(sv.sv_get_log(n or 1024)) end); return ok and s or "" end
+--- The raw ffi namespace: every sv_* function (lib.sv.sv_new_module(...) etc). Slot arguments are Project.slot.
+function lib.raw() return sv end
+function lib.libraryPath() return lib.libpath, lib.libHow, S.tried end
+
+--- Shut the engine down. Call it from love.quit(). Closes every open project. Safe to call twice.
+function lib.deinit()
+  if not S.initialized then return true end
+  for slot = 0, lib.MAX_SLOTS - 1 do
+    local p = projects[slot]
+    if p and p._h then p:close() end
+  end
+  for slot in pairs(slotUsed) do sv.sv_close_slot(slot) end      -- orphans whose finalizer has not run yet
+  slotUsed = {}
+  local r = sv.sv_deinit()
+  S.initialized = false
+  S.generation = S.generation + 1                                -- pending GC finalizers become no-ops
+  return r == 0
+end
+
+--- Offline mode: pull the next block of audio. buf must hold frames*2 values of the sample type chosen at init
+--- (float by default for offline=true). Returns true if sound was produced, false for silence.
+function lib.audioCallback(buf, frames, latency, ticks)
+  return sv.sv_audio_callback(buf, frames, latency or 0, ticks or sv.sv_get_ticks()) ~= 0
+end
+local rbuf, rcap
+--- Offline convenience: renders `frames` frames into a reusable buffer and returns it (interleaved stereo,
+--- float[] or int16[] to match the init flags), plus the "not silent" boolean. The buffer is reused by the next call.
+function lib.render(frames)
+  if not S.offline then error("sunvox.render needs sunvox.init{offline=true}", 2) end
+  if not rbuf or rcap < frames then rbuf = ffi.new(S.int16 and "int16_t[?]" or "float[?]", frames * 2); rcap = frames end
+  local sound = lib.audioCallback(rbuf, frames)
+  return rbuf, sound
+end
+
+--- Call once per frame from love.update(dt): advances every project's ramps, timers and auto note-offs.
+--- Invalid dt (NaN or negative) is treated as 0. Positive dt is never clamped, so tests can step arbitrarily.
+function lib.update(dt)
+  dt = dt or 0
+  if dt ~= dt or dt < 0 then dt = 0 end
+  S.frame = S.frame + 1
+  S.inUpdate = true
+  for slot = 0, lib.MAX_SLOTS - 1 do
+    local p = projects[slot]
+    if p and p._h then p:update(dt) end
+  end
+  S.inUpdate = false
+end
+
+-- credit ---------------------------------------------------------------------------------------------------
+function lib.credit() return lib.CREDIT end
+--- Draw the required credit line with love.graphics (set your own font/colour first).
+function lib.drawCredit(x, y, limit, align)
+  local l = L(); if l and l.graphics then l.graphics.printf(lib.CREDIT, x or 8, y or 8, limit or 600, align or "left") end
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 4. Pitch / frequency / note helpers.  SunVox pitch: 0 = highest, 0x7800 (30720) = note C0, 256 per semitone.
+--    Note numbers: 1 = C0 ... 61 = C5 (523 Hz) ... 127.
+-- ---------------------------------------------------------------------------------------------------------
+local LN2 = math.log(2)
+local BASEFREQ = 16.333984375                              -- from SV_PITCH_TO_FREQUENCY (pitch 30720)
+function lib.pitchToFreq(pitch) return 2 ^ ((30720 - pitch) / 3072) * BASEFREQ end
+function lib.freqToPitch(freq) return 30720 - math.log(freq / BASEFREQ) / LN2 * 3072 end
+function lib.noteToPitch(note) return 30720 - (note - 1) * 256 end
+function lib.pitchToNote(pitch) return (30720 - pitch) / 256 + 1 end          -- fractional
+function lib.noteToFreq(note) return lib.pitchToFreq(lib.noteToPitch(note)) end
+function lib.freqToNote(freq) return lib.pitchToNote(lib.freqToPitch(freq)) end  -- fractional
+
+local SEMI = { C = 0, D = 2, E = 4, F = 5, G = 7, A = 9, B = 11 }
+local NAMES = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }
+--- "C5", "c#4", "Db3", "A-4" (tracker style) or a number 1..127  ->  note number. Errors on nonsense.
+function lib.noteNumber(note)
+  local n
+  if type(note) == "number" then n = math.floor(note + 0.5)
+  elseif type(note) == "string" then
+    local letter, acc, oct = note:match("^%s*([A-Ga-g])([#b]?)%-?(%d+)%s*$")
+    if not letter then error("bad note '" .. note .. "' (use e.g. 'C5', 'F#3', 'Bb4' or a number 1..127)", 3) end
+    local semi = SEMI[letter:upper()] + (acc == "#" and 1 or acc == "b" and -1 or 0)
+    n = 1 + tonumber(oct) * 12 + semi
+  else error("bad note: expected a name or number, got " .. type(note), 3) end
+  if n < 1 or n > 127 then error("note " .. tostring(note) .. " is out of range (1..127, C0..G10)", 3) end
+  return n
+end
+function lib.noteName(n) n = math.floor(n + 0.5); return NAMES[(n - 1) % 12 + 1] .. math.floor((n - 1) / 12) end
+
+--- Unpack sv_get_module_xy's packed value -> x, y (signed). (moonvox's version returned nothing.)
+function lib.unpackXY(v)
+  local x = bit.band(v, 0xFFFF); if x >= 0x8000 then x = x - 0x10000 end
+  local y = bit.band(bit.rshift(v, 16), 0xFFFF); if y >= 0x8000 then y = y - 0x10000 end
+  return x, y
+end
+--- Unpack sv_get_module_finetune's packed value -> finetune, relative_note (signed).
+function lib.unpackFinetune(v)
+  local f = bit.band(v, 0xFFFF); if f >= 0x8000 then f = f - 0x10000 end
+  local r = bit.band(bit.rshift(v, 16), 0xFFFF); if r >= 0x8000 then r = r - 0x10000 end
+  return f, r
+end
+
+-- easing curves for ramps: name -> function(t in 0..1) -> 0..1. Add your own: sunvox.curves.wobble = function(t) ... end
+lib.curves = {
+  linear = function(t) return t end,
+  smooth = function(t) return t * t * (3 - 2 * t) end,
+  smoother = function(t) return t * t * t * (t * (t * 6 - 15) + 10) end,
+  ["in"] = function(t) return t * t end,
+  out = function(t) return 1 - (1 - t) * (1 - t) end,
+  inout = function(t) return t < 0.5 and 2 * t * t or 1 - 2 * (1 - t) * (1 - t) end,
+  sine = function(t) return 0.5 - 0.5 * math.cos(t * math.pi) end,
+}
+lib.curves.ease = lib.curves.smooth
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 5. Project: one engine slot (GC-closed when dropped; lib.deinit() / proj:close() close it deterministically)
+-- ---------------------------------------------------------------------------------------------------------
+local Project = {}
+Project.__index = Project
+lib.Project = Project
+
+local function slotFinalizer(h)                       -- runs when the Project (and thus its handle) is garbage collected
+  if S.initialized and h[1] == S.generation then
+    sv.sv_close_slot(h[0]); slotUsed[h[0]] = nil; projects[h[0]] = nil
+  end
+end
+
+local function openSlot()
+  for attempt = 1, 2 do
+    for slot = 0, lib.MAX_SLOTS - 1 do
+      if not slotUsed[slot] and sv.sv_open_slot(slot) == 0 then slotUsed[slot] = true; return slot end
+    end
+    if attempt == 1 then collectgarbage(); collectgarbage() end   -- give dropped projects the chance to free their slots
+  end
+  return nil, "all " .. lib.MAX_SLOTS .. " SunVox slots are in use; call proj:close() on projects you no longer need"
+end
+
+local function newProject()
+  if not S.initialized then return nil, "sunvox is not initialised: call sunvox.init() first" end
+  local slot, err = openSlot(); if not slot then return nil, err end
+  local p = setmetatable({
+    slot = slot, clock = 0,
+    trackFirst = 8, trackLast = lib.MAX_TRACKS - 1,   -- auto-allocated note tracks (patterns normally use the low ones)
+    _h = ffi.gc(ffi.new("int[2]", slot, S.generation), slotFinalizer),
+    _mods = nil, _ctls = {}, _ramps = {}, _pulse = {}, _timers = {}, _tracks = {}, _nextTrack = nil,
+    _handlers = {}, _defs = {}, _last = {}, _pulseId = 0, _timerId = 0, _lockDepth = 0,
+  }, Project)
+  slotUsed[slot] = true; projects[slot] = p
+  return p
+end
+
+local function live(self)
+  if not self._h then error("this SunVox project has been closed", 3) end
+  return self.slot
+end
+
+--- Create an empty project (no file): useful with addModule/buildGraph or the raw sv_* API.
+--- opts.trackFirst / opts.trackLast: auto-note track range (default 8..31). Patternless generative
+--- projects can pass { trackFirst = 0, trackLast = 31 } to use all 32 tracks.
+function lib.new(opts)
+  local p, err = newProject()
+  if not p then return nil, err end
+  if type(opts) == "table" and (opts.trackFirst ~= nil or opts.trackLast ~= nil) then
+    p:setTrackRange(opts.trackFirst or p.trackFirst, opts.trackLast or p.trackLast)
+  end
+  return p
+end
+
+local function getSongData(source)
+  if type(source) == "string" then
+    if source:sub(1, 4) == "SVOX" then return source, #source, "memory" end
+    local l = L()
+    if l and l.filesystem and l.filesystem.getInfo(source, "file") then
+      local fd, err = l.filesystem.read("data", source)
+      if not fd then return nil, err, "unreadable" end
+      return fd, fd:getSize(), "file"
+    end
+    return nil, nil, "path"
+  elseif type(source) == "userdata" and source.getPointer then return source, source:getSize(), "data"
+  end
+  return nil, nil, "bad"
+end
+
+--- Load a project. `source` is a path (relative to LOVE's filesystem, so it works inside a .love; or an absolute
+--- OS path), the raw bytes of a .sunvox file as a string, or a LOVE Data/FileData object.
+--- opts.force = true skips the check for the "SVOX" file header (the engine itself accepts any bytes silently).
+--- Returns the Project, or nil + message.
+function lib.load(source, opts)
+  if not S.initialized then return nil, "sunvox is not initialised: call sunvox.init() first" end
+  if type(opts) ~= "table" then opts = {} end
+  local data, size, kind = getSongData(source)
+  if kind == "bad" then return nil, "sunvox.load: expected a path, file contents or a Data object, got " .. type(source) end
+  if kind == "unreadable" then return nil, "sunvox.load: could not read " .. tostring(source) .. ": " .. tostring(size) end
+  local label = (type(source) == "string" and #source < 300 and source:sub(1, 4) ~= "SVOX") and source or "<data>"
+  if not opts.force then                                          -- the engine returns success for any junk, so look first
+    local head
+    if data then
+      head = type(data) == "string" and data:sub(1, 4) or ffi.string(ffi.cast("const char*", data:getPointer()), math.min(4, size))
+    else
+      local f = io.open(source, "rb"); if f then head = f:read(4); f:close() end
+    end
+    if head and head ~= "SVOX" then
+      return nil, "sunvox.load: '" .. label .. "' is not a SunVox project (no 'SVOX' header); pass {force=true} to try anyway"
+    end
+  end
+  local p, err = newProject(); if not p then return nil, err end
+  local rc
+  if data then
+    local ptr = type(data) == "string" and ffi.cast("void*", data) or ffi.cast("void*", data:getPointer())
+    rc = sv.sv_load_from_memory(p.slot, ptr, size)
+  else
+    rc = sv.sv_load(p.slot, source)
+  end
+  if rc ~= 0 then
+    p:close()
+    return nil, "SunVox could not load '" .. label .. "' (code " .. rc .. "). " ..
+      (kind == "path" and "File not found in the LOVE filesystem or on disk? " or "") .. lib.getLog(300)
+  end
+  return p
+end
+lib.loadFile, lib.loadString = lib.load, lib.load
+
+--- Release the slot now. (Dropping the last reference does the same at the next GC.)
+function Project:close()
+  if not self._h then return true end
+  ffi.gc(self._h, nil)
+  if S.initialized then sv.sv_close_slot(self.slot) end
+  slotUsed[self.slot] = nil
+  if projects[self.slot] == self then projects[self.slot] = nil end
+  self._h = nil
+  return true
+end
+function Project:isClosed() return self._h == nil end
+function Project:__tostring() return ("SunVox project slot %d%s"):format(self.slot, self._h and "" or " (closed)") end
+
+-- transport ------------------------------------------------------------------------------------------------
+function Project:play() return sv.sv_play(live(self)) == 0 end
+function Project:playFromBeginning() return sv.sv_play_from_beginning(live(self)) == 0 end
+Project.play_from_beginning = Project.playFromBeginning
+--- First call stops playback; a second call resets the engine to standby (kills reverb tails etc.).
+function Project:stop() return sv.sv_stop(live(self)) == 0 end
+function Project:pause() return sv.sv_pause(live(self)) == 0 end
+function Project:resume() return sv.sv_resume(live(self)) == 0 end
+function Project:rewind(line) return sv.sv_rewind(live(self), line or 0) == 0 end
+--- true while the song is playing (sv_end_of_song == 0)
+function Project:isPlaying() return sv.sv_end_of_song(live(self)) == 0 end
+function Project:endOfSong() return sv.sv_end_of_song(live(self)) ~= 0 end
+function Project:setAutostop(on) return sv.sv_set_autostop(live(self), on and 1 or 0) == 0 end
+function Project:getAutostop() return sv.sv_get_autostop(live(self)) ~= 0 end
+--- Volume as a 0..1 fraction (1 = 100%, SunVox's 256). proj:volume() reads; proj:volume(0.5) sets and returns the old value.
+function Project:volume(v)
+  local old = sv.sv_volume(live(self), v and math.max(0, math.min(256, math.floor(v * 256 + 0.5))) or -1) / 256
+  return old
+end
+--- Current line; with fine=true a fractional line (27.5 fixed point).
+function Project:currentLine(fine)
+  if fine then return sv.sv_get_current_line2(live(self)) / 32 end
+  return sv.sv_get_current_line(live(self))
+end
+function Project:signalLevel(channel) return sv.sv_get_current_signal_level(live(self), channel or 0) / 255 end
+function Project:name() return str(sv.sv_get_song_name(live(self))) end
+function Project:setName(n) return sv.sv_set_song_name(live(self), n) == 0 end
+function Project:bpm() return sv.sv_get_song_bpm(live(self)) end
+function Project:tpl() return sv.sv_get_song_tpl(live(self)) end
+function Project:lengthLines() return sv.sv_get_song_length_lines(live(self)) end
+function Project:lengthFrames() return sv.sv_get_song_length_frames(live(self)) end
+function Project:lengthSeconds() return sv.sv_get_song_length_frames(live(self)) / (S.sampleRate or 44100) end
+function Project:save(path) return sv.sv_save(live(self), path) == 0 end
+function Project:saveToString()
+  local size = ffi.new("size_t[1]")
+  local p = sv.sv_save_to_memory(live(self), size)
+  if p == nil then return nil end
+  local s = ffi.string(p, size[0])
+  if ffi.os ~= "Windows" then ffi.C.free(p) end         -- (on Windows the DLL's CRT differs from ours: leave the block)
+  return s
+end
+
+-- locking (only needed when you touch the slot from another thread, or use the structure-editing sv_* calls).
+-- Re-entrant: addModule/connect/buildGraph can nest inside withLock without a second sv_lock_slot.
+function Project:lock()
+  local slot = live(self)
+  self._lockDepth = self._lockDepth or 0
+  if self._lockDepth == 0 then
+    if sv.sv_lock_slot(slot) ~= 0 then return false end
+  end
+  self._lockDepth = self._lockDepth + 1
+  return true
+end
+function Project:unlock()
+  local slot = live(self)
+  local d = self._lockDepth or 0
+  if d > 1 then
+    self._lockDepth = d - 1
+    return true
+  end
+  self._lockDepth = 0
+  return sv.sv_unlock_slot(slot) == 0
+end
+--- Run fn(...) between lock and unlock; unlocks even if fn errors (the error is re-raised). Re-entrant.
+function Project:withLock(fn, ...)
+  self:lock()
+  local r = { pcall(fn, ...) }
+  self:unlock()
+  if not r[1] then error(r[2], 0) end
+  return unpack(r, 2, #r)
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 6. Modules and controllers by name (cached; case-insensitive; helpful errors)
+-- ---------------------------------------------------------------------------------------------------------
+local function listNames(items, max)
+  max = max or 60
+  local out = {}
+  for i = 1, math.min(#items, max) do out[i] = items[i] end
+  if #items > max then out[#out + 1] = ("... (%d more)"):format(#items - max) end
+  return table.concat(out, ", ")
+end
+
+local function modTable(self, rebuild)
+  if self._mods and not rebuild then return self._mods end
+  local slot = live(self)
+  local t = { exact = {}, lower = {}, list = {} }
+  for i = 0, sv.sv_get_number_of_modules(slot) - 1 do
+    if bit.band(sv.sv_get_module_flags(slot, i), 1) ~= 0 then
+      local name = str(sv.sv_get_module_name(slot, i))
+      t.list[#t.list + 1] = ("'%s' (#%d %s)"):format(name, i, str(sv.sv_get_module_type(slot, i)))
+      if t.exact[name] == nil then t.exact[name] = i end
+      local lo = name:lower(); if t.lower[lo] == nil then t.lower[lo] = i end
+    end
+  end
+  self._mods = t
+  return t
+end
+
+--- Forget cached module/controller names (call after you add/remove/rename modules with the raw API).
+function Project:refresh() self._mods = nil; self._ctls = {} end
+
+--- Module number from a name (exact, then case-insensitive) or a number (checked). Cached.
+--- "Output" (any case) always resolves to module 0, the slot's built-in output.
+function Project:module(ref)
+  local slot = live(self)
+  if type(ref) == "number" then
+    if ref >= 0 and ref == math.floor(ref) and bit.band(sv.sv_get_module_flags(slot, ref), 1) ~= 0 then return ref end
+    error(("module #%s does not exist in this project; available: %s"):format(tostring(ref), listNames(modTable(self, true).list)), 2)
+  elseif type(ref) ~= "string" then
+    error("module must be a name or number, got " .. type(ref), 2)
+  end
+  if ref:lower() == "output" then
+    if bit.band(sv.sv_get_module_flags(slot, 0), 1) ~= 0 then return 0 end
+  end
+  for pass = 1, 2 do
+    local t = modTable(self, pass == 2)
+    local i = t.exact[ref] or t.lower[ref:lower()]
+    if i then return i end
+  end
+  error(("module '%s' not found; available modules: %s"):format(ref, listNames(modTable(self).list)), 2)
+end
+
+local function ctlTable(self, m, rebuild)
+  if self._ctls[m] and not rebuild then return self._ctls[m] end
+  local slot = live(self)
+  local t = { exact = {}, lower = {}, names = {}, n = sv.sv_get_number_of_module_ctls(slot, m) }
+  for c = 0, t.n - 1 do
+    local name = str(sv.sv_get_module_ctl_name(slot, m, c))
+    t.names[c] = name
+    if t.exact[name] == nil then t.exact[name] = c end
+    local lo = name:lower(); if t.lower[lo] == nil then t.lower[lo] = c end
+  end
+  self._ctls[m] = t
+  return t
+end
+
+local function ctlList(t)
+  local items = {}
+  for c = 0, t.n - 1 do items[#items + 1] = ("%d '%s'"):format(c, t.names[c]) end
+  return listNames(items)
+end
+
+--- Controller number on a module from a name or number. Names: exact, case-insensitive, then a unique
+--- case-insensitive prefix ("cut" -> "Cutoff"). Returns ctlIndex, resolvedName.
+function Project:ctlIndex(module, ctl)
+  local m = self:module(module)
+  local t = ctlTable(self, m)
+  local mname = str(sv.sv_get_module_name(self.slot, m))
+  if type(ctl) == "number" then
+    if ctl >= 0 and ctl < t.n and ctl == math.floor(ctl) then return ctl, t.names[ctl], m end
+    error(("controller %s is out of range on module '%s' (it has %d: %s)"):format(tostring(ctl), mname, t.n, ctlList(t)), 2)
+  elseif type(ctl) ~= "string" then
+    error("controller must be a name or number, got " .. type(ctl), 2)
+  end
+  local lo = ctl:lower()
+  local c = t.exact[ctl] or t.lower[lo]
+  if not c then
+    local hit, many
+    for i = 0, t.n - 1 do
+      if t.names[i]:lower():sub(1, #lo) == lo then if hit then many = true else hit = i end end
+    end
+    if hit and not many then c = hit end
+    if many then
+      error(("controller '%s' is ambiguous on module '%s'; it prefixes several. Controllers: %s"):format(ctl, mname, ctlList(t)), 2)
+    end
+  end
+  if not c then
+    error(("controller '%s' not found on module '%s'. Controllers (index 'name'; SunVox's app shows index+1): %s"):format(ctl, mname, ctlList(t)), 2)
+  end
+  return c, t.names[c], m
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 7. Controllers: set / get / ramp
+--    scaled: 0 = real value, 1 = normalised 0..32768 (default; enum controllers use their real value),
+--            2 = value as displayed in the SunVox app
+-- ---------------------------------------------------------------------------------------------------------
+local SCALED = { [0] = 0, [1] = 1, [2] = 2, real = 0, raw = 0, norm = 1, scaled = 1, normalized = 1, display = 2, shown = 2 }
+local function scaledArg(s)
+  if s == nil or s == true then return 1 elseif s == false then return 0 end
+  local v = SCALED[s]
+  if v == nil then error("scaled must be 0 (real), 1 (0..32768, default) or 2 (display); got " .. tostring(s), 3) end
+  return v
+end
+
+local function ckey(m, c) return m * 65536 + c end
+
+function Project:_write(m, c, v, scaled)                 -- the raw write used by ctl() and the ramp engine
+  local rc = sv.sv_set_module_ctl_value(self.slot, m, c, v, scaled)
+  self._last[ckey(m, c)] = { v = v, scaled = scaled, frame = S.frame }
+  return rc
+end
+
+--- Set a controller now. value is in the units chosen by opts.scaled (default 1: 0..32768 across the controller's
+--- whole range). Cancels any ramp running on it. Returns the integer sent.
+function Project:ctl(module, ctl, value, opts)
+  live(self)
+  if type(opts) ~= "table" then opts = { scaled = opts } end
+  if opts.base then return self:setBase(module, ctl, value, opts) end
+  local c, _, m = self:ctlIndex(module, ctl)
+  local scaled = scaledArg(opts.scaled)
+  if type(value) ~= "number" then error("controller value must be a number, got " .. type(value), 2) end
+  local v = math.floor(value + 0.5)
+  if scaled == 1 then v = math.max(0, math.min(32768, v)) end
+  local key = ckey(m, c)
+  self._ramps[key] = nil; self._pulse[key] = nil
+  local rc = self:_write(m, c, v, scaled)
+  if rc ~= 0 then return nil, "sv_set_module_ctl_value failed (" .. rc .. ")" end
+  return v
+end
+
+--- Set a controller from 0..1 of its range.
+function Project:ctlNorm(module, ctl, x) return self:ctl(module, ctl, x * 32768, { scaled = 1 }) end
+
+--- Update the return-to value of an active ctlPulse, or set the controller immediately if no pulse is running.
+--- Continuous game parameters (e.g. "danger") can call this every frame without clobbering a swell in flight:
+--- the pulse still finishes, then lands on the *latest* base rather than the stale pre-pulse value.
+--- proj:ctl(module, ctl, value, { base = true, scaled = ... }) is an alias.
+function Project:setBase(module, ctl, value, opts)
+  live(self)
+  if type(opts) ~= "table" then opts = { scaled = opts } end
+  local c, _, m = self:ctlIndex(module, ctl)
+  local scaled = scaledArg(opts.scaled)
+  if type(value) ~= "number" then error("controller value must be a number, got " .. type(value), 2) end
+  local v = math.floor(value + 0.5)
+  if scaled == 1 then v = math.max(0, math.min(32768, v)) end
+  local key = ckey(m, c)
+  local pulse = self._pulse[key]
+  if pulse then
+    pulse.base = v
+    local r = self._ramps[key]
+    if r and r.pulseReturn then r.to = v end
+    return v
+  end
+  self._ramps[key] = nil
+  local rc = self:_write(m, c, v, scaled)
+  if rc ~= 0 then return nil, "sv_set_module_ctl_value failed (" .. rc .. ")" end
+  return v
+end
+
+--- Read a controller. NOTE: writes are applied by the audio thread, so a value you just set can read back as
+--- the old one until the next audio block has run (a few ms in real-time mode).
+function Project:getCtl(module, ctl, scaled)
+  live(self)
+  local c, _, m = self:ctlIndex(module, ctl)
+  return sv.sv_get_module_ctl_value(self.slot, m, c, scaledArg(scaled))
+end
+
+--- Everything about one controller: {index, name, min, max, offset, type, group, value, scaled, display, ...}
+function Project:ctlInfo(module, ctl)
+  local c, name, m = self:ctlIndex(module, ctl)
+  local s = live(self)
+  return {
+    module = m, index = c, appNumber = c + 1, name = name,
+    type = sv.sv_get_module_ctl_type(s, m, c) == 1 and "enum" or "normal",
+    min = sv.sv_get_module_ctl_min(s, m, c, 0), max = sv.sv_get_module_ctl_max(s, m, c, 0),
+    displayMin = sv.sv_get_module_ctl_min(s, m, c, 2), displayMax = sv.sv_get_module_ctl_max(s, m, c, 2),
+    offset = sv.sv_get_module_ctl_offset(s, m, c), group = sv.sv_get_module_ctl_group(s, m, c),
+    value = sv.sv_get_module_ctl_value(s, m, c, 0), scaled = sv.sv_get_module_ctl_value(s, m, c, 1),
+    display = sv.sv_get_module_ctl_value(s, m, c, 2),
+  }
+end
+
+function Project:_current(m, c, scaled)
+  local key = ckey(m, c)
+  local r = self._ramps[key]
+  if r and r.scaled == scaled then return r.cur end
+  local l = self._last[key]
+  if l and l.scaled == scaled and l.frame == S.frame then return l.v end   -- written this frame, not applied yet
+  return sv.sv_get_module_ctl_value(self.slot, m, c, scaled)
+end
+
+local function curveFn(curve)
+  if curve == nil then return lib.curves.linear end
+  if type(curve) == "function" then return curve end
+  local f = lib.curves[curve]
+  if not f then
+    local names = {}; for k in pairs(lib.curves) do names[#names + 1] = k end; table.sort(names)
+    error("unknown curve '" .. tostring(curve) .. "'. Available: " .. table.concat(names, ", ") .. " (or pass a function)", 3)
+  end
+  return f
+end
+
+--- Glide a controller to `target` over `seconds` (driven by sunvox.update(dt) / proj:update(dt)).
+--- curve: nil/"linear", "smooth", "in", "out", "inout", "sine", ... or a function(t)->0..1.
+--- opts: scaled (as in ctl), from (start value; default the current one), onDone(proj).
+--- A new ramp on the same controller replaces the old one, starting from where it had got to.
+function Project:ctlRamp(module, ctl, target, seconds, curve, opts)
+  live(self)
+  opts = opts or {}
+  local c, _, m = self:ctlIndex(module, ctl)
+  local scaled = scaledArg(opts.scaled)
+  if type(target) ~= "number" then error("ramp target must be a number", 2) end
+  local fn = curveFn(curve)
+  local key = ckey(m, c)
+  local from = opts.from or self:_current(m, c, scaled)
+  if scaled == 1 then target = math.max(0, math.min(32768, target)) end
+  if not seconds or seconds <= 0 then
+    self._ramps[key] = nil
+    self:_write(m, c, math.floor(target + 0.5), scaled)
+    if opts.onDone then opts.onDone(self) end
+    return
+  end
+  self._ramps[key] = { m = m, c = c, scaled = scaled, from = from, to = target, dur = seconds, t = 0, fn = fn,
+    cur = from, sent = nil, onDone = opts.onDone }
+end
+
+--- Swell and return: ramp up to `peak` in `rise` s, optionally hold, then ramp back to where it started in `fall` s.
+--- opts: scaled, hold (seconds at the top), base (value to return to; default the value before the first click),
+---       fallCurve, onDone. Re-triggering mid-pulse restarts the swell and still returns to the original base.
+function Project:ctlPulse(module, ctl, peak, rise, fall, curve, opts)
+  live(self)
+  opts = opts or {}
+  local c, _, m = self:ctlIndex(module, ctl)
+  local scaled = scaledArg(opts.scaled)
+  local key = ckey(m, c)
+  local st = self._pulse[key]
+  local base = opts.base or (st and st.base) or self:_current(m, c, scaled)
+  self._pulseId = self._pulseId + 1
+  local myid = self._pulseId
+  st = { base = base, id = myid }
+  local cur = st
+  local function mine() return self._pulse[key] == cur and cur.id == myid end
+  local function back()
+    if not mine() then return end
+    self:ctlRamp(m, c, cur.base, fall or rise, opts.fallCurve or curve, { scaled = scaled, onDone = function()
+      if mine() then self._pulse[key] = nil end
+      if opts.onDone then opts.onDone(self) end
+    end })
+    self._pulse[key] = cur                                -- ctlRamp replaced the ramp but this pulse is still ours
+    local r = self._ramps[key]
+    if r then r.pulseReturn = true end                    -- setBase can retarget the fall while it is in flight
+  end
+  self:ctlRamp(m, c, peak, rise, curve, { scaled = scaled, from = opts.from, onDone = function()
+    if not mine() then return end
+    if opts.hold and opts.hold > 0 then self:after(opts.hold, back) else back() end
+  end })
+  self._pulse[key] = cur
+end
+
+function Project:ctlCancel(module, ctl)
+  local c, _, m = self:ctlIndex(module, ctl)
+  self._ramps[ckey(m, c)] = nil; self._pulse[ckey(m, c)] = nil
+end
+function Project:ctlCancelAll() self._ramps = {}; self._pulse = {} end
+function Project:isRamping(module, ctl)
+  if module == nil then return next(self._ramps) ~= nil end
+  local c, _, m = self:ctlIndex(module, ctl)
+  return self._ramps[ckey(m, c)] ~= nil
+end
+
+-- timers ---------------------------------------------------------------------------------------------------
+--- Run fn(proj) after `seconds` of update time. Returns an id for cancelTimer.
+function Project:after(seconds, fn)
+  self._timerId = self._timerId + 1
+  self._timers[#self._timers + 1] = { id = self._timerId, due = self.clock + (seconds or 0), fn = fn }
+  return self._timerId
+end
+function Project:cancelTimer(id)
+  for i, t in ipairs(self._timers) do if t.id == id then table.remove(self._timers, i); return true end end
+  return false
+end
+
+--- Advance ramps and timers by dt seconds. sunvox.update(dt) calls this for every open project;
+--- call it yourself only if you do NOT call sunvox.update (calling both would run time twice).
+function Project:update(dt)
+  if not self._h then return end
+  dt = dt or 0
+  if dt ~= dt or dt < 0 then dt = 0 end
+  if not S.inUpdate then S.frame = S.frame + 1 end                -- (lib.update already counted this frame)
+  self.clock = self.clock + dt
+  if next(self._ramps) then
+    local keys = {}
+    for k in pairs(self._ramps) do keys[#keys + 1] = k end
+    for _, k in ipairs(keys) do
+      local r = self._ramps[k]
+      if r then
+        r.t = r.t + dt
+        local f = r.t >= r.dur and 1 or r.t / r.dur
+        local x = f >= 1 and 1 or r.fn(f)
+        r.cur = r.from + (r.to - r.from) * x
+        local v = math.floor(r.cur + 0.5)
+        if f >= 1 then v = math.floor(r.to + 0.5) end
+        if v ~= r.sent then r.sent = v; self:_write(r.m, r.c, v, r.scaled) end
+        if f >= 1 and self._ramps[k] == r then
+          self._ramps[k] = nil
+          if r.onDone then r.onDone(self) end
+        end
+      end
+    end
+  end
+  if #self._timers > 0 then
+    local due = {}
+    for i = #self._timers, 1, -1 do
+      local t = self._timers[i]
+      if t.due <= self.clock then due[#due + 1] = t; table.remove(self._timers, i) end
+    end
+    table.sort(due, function(a, b) if a.due ~= b.due then return a.due < b.due end return a.id < b.id end)
+    for _, t in ipairs(due) do t.fn(self) end
+  end
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 8. Notes.  A note stays ON until a note-off reaches its track (patterns in a .sunvox contain their own
+--    note-offs; notes you send from code do not), so note() takes an optional duration and noteOff() exists.
+--    NOTE: a track is one voice for the whole project, whatever the module: two modules cannot share a track.
+--    Auto-allocated tracks come from proj.trackFirst..proj.trackLast (default 8..31, round-robin) so they stay
+--    clear of the low tracks that song patterns use.
+-- ---------------------------------------------------------------------------------------------------------
+local function velRaw(v)
+  if v == nil then return 0 end                                  -- 0 = the module's default velocity
+  v = math.max(0, math.min(1, v))
+  return 1 + math.floor(v * 128 + 0.5)                           -- SunVox velocity is 1..129
+end
+
+function Project:_allocTrack()
+  local first, last = self.trackFirst, self.trackLast
+  local n = last - first + 1
+  local start = self._nextTrack or first
+  for i = 0, n - 1 do
+    local t = first + (start - first + i) % n
+    if not self._tracks[t] then self._nextTrack = first + (t - first + 1) % n; return t end
+  end
+  local oldest, ot                                               -- every track busy: take the longest-held note
+  for t = first, last do
+    local r = self._tracks[t]
+    if r and (not ot or r.t < ot) then oldest, ot = t, r.t end
+  end
+  self._nextTrack = first + (oldest - first + 1) % n
+  return oldest
+end
+
+function Project:_off(track)
+  local rec = self._tracks[track]
+  sv.sv_send_event(self.slot, track, lib.NOTE_OFF, 0, rec and (rec.module + 1) or 0, 0, 0)
+  self._tracks[track] = nil
+end
+
+--- Play a note on a module. note: "C5" / "F#3" / 1..127 (61 = C5). vel: 0..1 (nil = default). track: nil = auto.
+--- duration: seconds until an automatic note-off (needs sunvox.update). Returns the track used.
+function Project:note(module, note, vel, track, duration)
+  local slot = live(self)
+  local m = self:module(module)
+  local n = lib.noteNumber(note)
+  if track == nil then track = self:_allocTrack()
+  elseif type(track) ~= "number" or track < 0 or track >= lib.MAX_TRACKS or track ~= math.floor(track) then
+    error("track must be an integer 0.." .. (lib.MAX_TRACKS - 1) .. " (higher tracks are silent in SunVox)", 2)
+  end
+  local rc = sv.sv_send_event(slot, track, n, velRaw(vel), m + 1, 0, 0)
+  if rc ~= 0 then return nil, "sv_send_event failed (" .. rc .. ")" end
+  local rec = { module = m, note = n, t = self.clock }
+  self._tracks[track] = rec
+  if duration then
+    self:after(duration, function() if self._tracks[track] == rec then self:_off(track) end end)
+  end
+  return track
+end
+
+--- Release notes. noteOff(module, note) releases the matching note(s) played with proj:note();
+--- noteOff(module) all of that module's; noteOff() every note proj:note() has started;
+--- noteOff(module, nil, track) one explicit track. Returns how many note-offs were sent.
+function Project:noteOff(module, note, track)
+  local slot = live(self)
+  if track ~= nil then
+    local rec = self._tracks[track]
+    local m = module ~= nil and self:module(module) or (rec and rec.module)
+    sv.sv_send_event(slot, track, lib.NOTE_OFF, 0, m and (m + 1) or 0, 0, 0)
+    self._tracks[track] = nil
+    return 1
+  end
+  local m = module ~= nil and self:module(module) or nil
+  local n = note ~= nil and lib.noteNumber(note) or nil
+  local hit = {}
+  for t, rec in pairs(self._tracks) do
+    if (not m or rec.module == m) and (not n or rec.note == n) then hit[#hit + 1] = t end
+  end
+  for _, t in ipairs(hit) do self:_off(t) end
+  return #hit
+end
+
+--- Note-off to every module (NOTECMD_ALL_NOTES_OFF): also stops notes started by the song's own patterns.
+function Project:allNotesOff()
+  sv.sv_send_event(live(self), 0, lib.ALL_NOTES_OFF, 0, 0, 0, 0)
+  self._tracks = {}
+end
+--- Put every module into standby and clear its buffers (NOTECMD_CLEAN_SYNTHS): cuts reverb/echo tails dead.
+function Project:silence()
+  sv.sv_send_event(live(self), 0, lib.CLEAN_SYNTHS, 0, 0, 0, 0)
+  self._tracks = {}
+end
+
+--- Set the auto-allocation track range. Requires 0 <= first <= last <= 31 (default 8..31).
+function Project:setTrackRange(first, last)
+  live(self)
+  if type(first) ~= "number" or type(last) ~= "number"
+      or first ~= math.floor(first) or last ~= math.floor(last)
+      or first < 0 or last > lib.MAX_TRACKS - 1 or first > last then
+    error(("track range must satisfy 0 <= first <= last <= %d, got %s..%s"):format(
+      lib.MAX_TRACKS - 1, tostring(first), tostring(last)), 2)
+  end
+  self.trackFirst, self.trackLast = first, last
+  if not self._nextTrack or self._nextTrack < first or self._nextTrack > last then
+    self._nextTrack = first
+  end
+  return first, last
+end
+
+--- How many tracks currently have a note started by proj:note() (sustaining or waiting for auto note-off).
+function Project:activeTracks()
+  local n = 0
+  for _ in pairs(self._tracks) do n = n + 1 end
+  return n
+end
+
+--- Raw sv_send_event: track, note (1..127, 128 off, 129+ commands), vel (0..129), module (0-based or nil), ctl (0xCCEE), ctl_val.
+function Project:send(track, note, vel, module, ctl, ctlVal)
+  local m = module ~= nil and (self:module(module) + 1) or 0
+  return sv.sv_send_event(live(self), track or 0, note or 0, vel or 0, m, ctl or 0, ctlVal or 0)
+end
+
+--- Bend a playing note (on `track`) to an exact frequency in Hz (NOTECMD_SET_PITCH).
+function Project:bend(track, hz, module)
+  local rec = self._tracks[track]
+  local m = module ~= nil and self:module(module) or (rec and rec.module)
+  local pitch = math.max(0, math.min(0x7800, math.floor(lib.freqToPitch(hz) + 0.5)))
+  return sv.sv_send_event(live(self), track, lib.SET_PITCH, 0, m and (m + 1) or 0, 0, pitch) == 0
+end
+
+--- Play a note at an exact frequency in Hz (nearest note number, then pitch-set). Returns the track.
+function Project:noteFreq(module, hz, vel, track, duration)
+  local n = math.max(1, math.min(127, math.floor(lib.freqToNote(hz) + 0.5)))
+  local t, err = self:note(module, n, vel, track, duration)
+  if not t then return nil, err end
+  self:bend(t, hz, module)
+  return t
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 9. Events: name a game event once, hang notes/controller moves on it, fire it from your click handler.
+--      proj:on("itemClicked", function(proj, x, y) ... end)       -- free-form handler
+--      proj:define("itemClicked", { {note="C5", module="Lead", duration=0.3},
+--                                   {module="Dist", ctl="Power", ramp=0.2, to=26000, back=1.5, curve="smooth"} })
+--      proj:trigger("itemClicked", x, y)
+-- ---------------------------------------------------------------------------------------------------------
+local ACTION_KEYS = {
+  module = 1, note = 1, freq = 1, vel = 1, track = 1, duration = 1, off = 1,
+  ctl = 1, value = 1, to = 1, ramp = 1, back = 1, hold = 1, curve = 1, scaled = 1, from = 1,
+  play = 1, stop = 1, volume = 1, rewind = 1, fn = 1, delay = 1,
+}
+
+local function val(v, self, args)
+  if type(v) == "function" then return v(self, unpack(args, 1, args.n)) end
+  return v
+end
+
+local function runAction(self, a, args)
+  if a.fn then a.fn(self, unpack(args, 1, args.n)) end
+  if a.play then if a.play == "continue" then self:play() else self:playFromBeginning() end end
+  if a.stop then self:stop() end
+  if a.rewind ~= nil then self:rewind(val(a.rewind, self, args)) end
+  if a.volume ~= nil then self:volume(val(a.volume, self, args)) end
+  local mod = val(a.module, self, args)
+  if a.off ~= nil then
+    local o = val(a.off, self, args)
+    self:noteOff(mod, o ~= true and o or nil, a.track)
+  end
+  if a.freq ~= nil then
+    self:noteFreq(mod, val(a.freq, self, args), val(a.vel, self, args), a.track, val(a.duration, self, args))
+  elseif a.note ~= nil then
+    self:note(mod, val(a.note, self, args), val(a.vel, self, args), a.track, val(a.duration, self, args))
+  end
+  if a.ctl ~= nil then
+    local ctl = val(a.ctl, self, args)
+    local target = val(a.to, self, args)
+    if target == nil then target = val(a.value, self, args) end
+    if target == nil then error("event action on controller '" .. tostring(ctl) .. "' needs value= (or to=)", 0) end
+    local scaled = a.scaled
+    if a.ramp and a.back then
+      self:ctlPulse(mod, ctl, target, a.ramp, a.back, a.curve, { scaled = scaled, hold = a.hold, from = a.from })
+    elseif a.ramp then
+      self:ctlRamp(mod, ctl, target, a.ramp, a.curve, { scaled = scaled, from = a.from })
+    else
+      self:ctl(mod, ctl, target, { scaled = scaled })
+    end
+  end
+end
+
+--- Define (or replace) the declarative actions fired by trigger(name). `actions` is a list of action tables
+--- (or one action table). Keys: module, note | freq, vel, track, duration, off (note name or true),
+--- ctl + value|to, ramp (seconds), back (seconds to return), hold, curve, scaled, from,
+--- play (true = from beginning, "continue"), stop, rewind, volume, fn(proj, ...), delay (seconds).
+--- Any value may be a function(proj, ...trigger args) returning the value. A `module` field on the list itself is the default.
+--- Names are checked now, so typos fail at define time rather than at the first click.
+function Project:define(name, actions)
+  live(self)
+  if type(name) ~= "string" then error("event name must be a string", 2) end
+  if type(actions) ~= "table" then error("define(name, actions): actions must be a table", 2) end
+  if actions[1] == nil then actions = { actions } end
+  local list = {}
+  for i, a in ipairs(actions) do
+    if type(a) ~= "table" then error(("event '%s' action #%d is not a table"):format(name, i), 2) end
+    local copy = {}
+    for k, v in pairs(a) do
+      if not ACTION_KEYS[k] then
+        local ks = {}; for kk in pairs(ACTION_KEYS) do ks[#ks + 1] = kk end; table.sort(ks)
+        error(("event '%s' action #%d: unknown key '%s'. Valid keys: %s"):format(name, i, tostring(k), table.concat(ks, ", ")), 2)
+      end
+      copy[k] = v
+    end
+    copy.module = copy.module ~= nil and copy.module or actions.module
+    local mod = copy.module
+    local needsModule = copy.note ~= nil or copy.freq ~= nil or copy.ctl ~= nil or copy.off ~= nil
+    if needsModule and mod == nil then error(("event '%s' action #%d needs a module"):format(name, i), 2) end
+    if type(mod) ~= "function" and mod ~= nil then
+      self:module(mod)
+      if type(copy.ctl) ~= "function" and copy.ctl ~= nil then self:ctlIndex(mod, copy.ctl) end
+    end
+    if copy.note ~= nil and type(copy.note) ~= "function" then lib.noteNumber(copy.note) end
+    if copy.curve ~= nil then curveFn(copy.curve) end
+    list[i] = copy
+  end
+  self._defs[name] = list
+end
+function Project:undefine(name) self._defs[name] = nil end
+
+--- Register a free-form handler fn(proj, ...) for an event name. Returns fn (for off()).
+function Project:on(name, fn)
+  if type(fn) ~= "function" then error("on(name, fn): fn must be a function", 2) end
+  local h = self._handlers[name]
+  if not h then h = {}; self._handlers[name] = h end
+  h[#h + 1] = fn
+  return fn
+end
+--- Remove one handler (or all handlers of that name if fn is nil).
+function Project:off(name, fn)
+  if fn == nil then self._handlers[name] = nil; return end
+  local h = self._handlers[name]; if not h then return end
+  for i = #h, 1, -1 do if h[i] == fn then table.remove(h, i) end end
+  if #h == 0 then self._handlers[name] = nil end
+end
+
+--- Fire an event: runs the on() handlers, then the define()d actions. Returns how many things ran.
+function Project:trigger(name, ...)
+  live(self)
+  local args = { n = select("#", ...), ... }
+  local fired = 0
+  local h = self._handlers[name]
+  if h then
+    local copy = { unpack(h) }
+    for _, fn in ipairs(copy) do fn(self, ...); fired = fired + 1 end
+  end
+  local d = self._defs[name]
+  if d then
+    for _, a in ipairs(d) do
+      local delay = val(a.delay, self, args)
+      if delay and delay > 0 then self:after(delay, function() runAction(self, a, args) end)
+      else runAction(self, a, args) end
+      fired = fired + 1
+    end
+  end
+  return fired
+end
+
+--- Names of all events that have handlers or definitions.
+function Project:eventNames()
+  local seen, out = {}, {}
+  for k in pairs(self._handlers) do seen[k] = true end
+  for k in pairs(self._defs) do seen[k] = true end
+  for k in pairs(seen) do out[#out + 1] = k end
+  table.sort(out)
+  return out
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 10. Inspector (for debugging: what modules and controllers does this project really have?)
+-- ---------------------------------------------------------------------------------------------------------
+--- List of modules: {index, name, type, generator, effect, mute, solo, bypass, x, y, color, finetune, relnote,
+--- ctlCount, inputs={module numbers}, outputs={module numbers}}
+function Project:getModules()
+  local slot = live(self)
+  local out = {}
+  for i = 0, sv.sv_get_number_of_modules(slot) - 1 do
+    local fl = sv.sv_get_module_flags(slot, i)
+    if bit.band(fl, 1) ~= 0 then
+      local x, y = lib.unpackXY(sv.sv_get_module_xy(slot, i))
+      local ft, rel = lib.unpackFinetune(sv.sv_get_module_finetune(slot, i))
+      local e = {
+        index = i, name = str(sv.sv_get_module_name(slot, i)), type = str(sv.sv_get_module_type(slot, i)),
+        generator = bit.band(fl, 2) ~= 0, effect = bit.band(fl, 4) ~= 0, mute = bit.band(fl, 8) ~= 0,
+        solo = bit.band(fl, 16) ~= 0, bypass = bit.band(fl, 32) ~= 0, x = x, y = y,
+        color = sv.sv_get_module_color(slot, i), finetune = ft, relnote = rel,
+        ctlCount = sv.sv_get_number_of_module_ctls(slot, i), inputs = {}, outputs = {},
+      }
+      local nin, nout = bit.band(bit.rshift(fl, 16), 255), bit.band(bit.rshift(fl, 24), 255)
+      local pin, pout = sv.sv_get_module_inputs(slot, i), sv.sv_get_module_outputs(slot, i)
+      for j = 0, nin - 1 do if pin ~= nil and pin[j] >= 0 then e.inputs[#e.inputs + 1] = pin[j] end end
+      for j = 0, nout - 1 do if pout ~= nil and pout[j] >= 0 then e.outputs[#e.outputs + 1] = pout[j] end end
+      out[#out + 1] = e
+    end
+  end
+  return out
+end
+
+--- List of a module's controllers (see ctlInfo for the fields).
+function Project:getCtls(module)
+  local m = self:module(module)
+  local out = {}
+  for c = 0, sv.sv_get_number_of_module_ctls(live(self), m) - 1 do out[#out + 1] = self:ctlInfo(m, c) end
+  return out
+end
+
+--- Human-readable listing of everything (all modules, or one module with its controllers).
+function Project:dump(module)
+  local lines = { ("SunVox project '%s'  slot %d  %d BPM  %d TPL  %d lines"):format(
+    self:name(), self.slot, self:bpm(), self:tpl(), self:lengthLines()) }
+  local mods = self:getModules()
+  local only = module ~= nil and self:module(module) or nil
+  local nm = {}; for _, e in ipairs(mods) do nm[e.index] = e.name end
+  for _, e in ipairs(mods) do
+    if not only or e.index == only then
+      local outs = {}; for _, o in ipairs(e.outputs) do outs[#outs + 1] = (nm[o] or "?") .. "#" .. o end
+      lines[#lines + 1] = ("module #%d '%s'  (%s%s%s%s)  ->  %s"):format(e.index, e.name, e.type,
+        e.generator and ", generator" or "", e.effect and ", effect" or "", e.mute and ", MUTED" or "",
+        #outs > 0 and table.concat(outs, ", ") or "(nothing)")
+      if only then
+        for _, c in ipairs(self:getCtls(e.index)) do
+          lines[#lines + 1] = ("    ctl %2d (app %2d)  %-24s %-6s real %d..%d  value %d  scaled %d  shown %d"):format(
+            c.index, c.appNumber, "'" .. c.name .. "'", c.type, c.min, c.max, c.value, c.scaled, c.display)
+        end
+      end
+    end
+  end
+  return table.concat(lines, "\n")
+end
+function Project:printModules(module) print(self:dump(module)) end
+lib.getModules = function(p) return p:getModules() end
+lib.getCtls = function(p, m) return p:getCtls(m) end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 11. Graph builder: construct a synth patch in Lua (no .sunvox file needed).
+--     Official SunVox 2.1.4 module type names; addModule/connect/removeModule lock automatically
+--     and are safe to nest inside withLock / buildGraph.
+-- ---------------------------------------------------------------------------------------------------------
+lib.MODULE_TYPES = {
+  "ADSR", "Amplifier", "Analog generator", "Compressor", "Ctl2Note", "DC Blocker", "Delay",
+  "Distortion", "DrumSynth", "EQ", "Echo", "FFT", "FM", "FMX", "Feedback", "Filter", "Filter Pro",
+  "Flanger", "GPIO", "Generator", "Glide", "Input", "Kicker", "LFO", "Loop", "MetaModule",
+  "Modulator", "MultiCtl", "MultiSynth", "Pitch Detector", "Pitch shifter", "Pitch2Ctl", "Reverb",
+  "Sampler", "Smooth", "Sound2Ctl", "SpectraVoice", "Velocity2Ctl", "Vibrato", "Vocal filter",
+  "Vorbis player", "WaveShaper",
+}
+local MODULE_TYPE_CANON = {}
+for _, n in ipairs(lib.MODULE_TYPES) do MODULE_TYPE_CANON[n:lower()] = n end
+
+local function moduleTypeList()
+  return table.concat(lib.MODULE_TYPES, ", ")
+end
+
+local function resolveModuleType(typ)
+  if type(typ) ~= "string" or typ == "" then
+    error("module type must be a string (e.g. \"Analog generator\", \"Filter Pro\"); got " .. type(typ), 3)
+  end
+  return MODULE_TYPE_CANON[typ:lower()] or typ
+end
+
+local function newModuleError(typ, name, rc)
+  return ("sv_new_module failed (code %s) creating '%s' of type '%s'. Valid types: %s"):format(
+    tostring(rc), tostring(name), tostring(typ), moduleTypeList())
+end
+
+-- A .sunsynth (or wav/ogg/xi/...) from a path, raw bytes, or a LOVE Data object.
+local function getModuleData(source)
+  if type(source) == "string" then
+    local magic = source:sub(1, 4)
+    if magic == "SSYN" or magic == "RIFF" or magic == "OggS" or magic == "fLaC" or magic == "FORM"
+        or magic == "ID3\3" or #source > 4096 or source:find("\0", 1, true) then
+      return source, #source, "memory"
+    end
+    local l = L()
+    if l and l.filesystem and l.filesystem.getInfo(source, "file") then
+      local fd, err = l.filesystem.read("data", source)
+      if not fd then return nil, err, "unreadable" end
+      return fd, fd:getSize(), "file"
+    end
+    return nil, nil, "path"
+  elseif type(source) == "userdata" and source.getPointer then
+    return source, source:getSize(), "data"
+  end
+  return nil, nil, "bad"
+end
+
+--- Create a module. Locks automatically (re-entrant). typ is a SunVox type name (case-insensitive).
+--- Returns the new module number. Errors with the official type list if the engine rejects the type.
+function Project:addModule(modType, name, x, y, z)
+  live(self)
+  local typ = resolveModuleType(modType)
+  name = name or typ
+  x, y, z = x or 0, y or 0, z or 0
+  local id = self:withLock(function()
+    return sv.sv_new_module(self.slot, typ, name, x, y, z)
+  end)
+  if not id or id < 0 then error(newModuleError(modType, name, id), 2) end
+  self:refresh()
+  return id
+end
+
+--- Load a .sunsynth (or sample) from a path, raw bytes, or a LOVE Data object. Locks, refreshes, returns the module id.
+function Project:loadModule(pathOrData, x, y, z)
+  live(self)
+  x, y, z = x or 0, y or 0, z or 0
+  local data, size, kind = getModuleData(pathOrData)
+  if kind == "bad" then
+    error("loadModule: expected a path, file contents or a Data object, got " .. type(pathOrData), 2)
+  end
+  if kind == "unreadable" then
+    error("loadModule: could not read " .. tostring(pathOrData) .. ": " .. tostring(size), 2)
+  end
+  local label = (type(pathOrData) == "string" and #pathOrData < 300 and kind ~= "memory") and pathOrData or "<data>"
+  local id = self:withLock(function()
+    if data then
+      local ptr = type(data) == "string" and ffi.cast("void*", data) or ffi.cast("void*", data:getPointer())
+      return sv.sv_load_module_from_memory(self.slot, ptr, size, x, y, z)
+    end
+    return sv.sv_load_module(self.slot, pathOrData, x, y, z)
+  end)
+  if not id or id < 0 then
+    error(("loadModule: could not load '%s' (code %s). %s"):format(label, tostring(id), lib.getLog(300)), 2)
+  end
+  self:refresh()
+  return id
+end
+
+--- Remove a module by name or id. Refuses to remove Output (module 0).
+function Project:removeModule(mod)
+  live(self)
+  if (type(mod) == "number" and mod == 0) or (type(mod) == "string" and mod:lower() == "output") then
+    error("cannot remove the Output module (0)", 2)
+  end
+  local m = self:module(mod)
+  if m == 0 then error("cannot remove the Output module (0)", 2) end
+  local rc = self:withLock(function()
+    return sv.sv_remove_module(self.slot, m)
+  end)
+  if rc ~= 0 then error(("sv_remove_module failed (code %s) for module %s"):format(tostring(rc), tostring(mod)), 2) end
+  self:refresh()
+  return true
+end
+
+--- Connect source -> destination. Names or ids, including "Output" / 0. Locks automatically.
+function Project:connect(src, dst)
+  live(self)
+  local s, d = self:module(src), self:module(dst)
+  local rc = self:withLock(function()
+    return sv.sv_connect_module(self.slot, s, d)
+  end)
+  if rc ~= 0 then
+    error(("sv_connect_module failed (code %s) %s -> %s"):format(tostring(rc), tostring(src), tostring(dst)), 2)
+  end
+  return true
+end
+
+--- Disconnect source -> destination. Names or ids, including "Output" / 0. Locks automatically.
+function Project:disconnect(src, dst)
+  live(self)
+  local s, d = self:module(src), self:module(dst)
+  local rc = self:withLock(function()
+    return sv.sv_disconnect_module(self.slot, s, d)
+  end)
+  if rc ~= 0 then
+    error(("sv_disconnect_module failed (code %s) %s -> %s"):format(tostring(rc), tostring(src), tostring(dst)), 2)
+  end
+  return true
+end
+
+local function applyCtlMap(self, mod, map)
+  if not map then return end
+  for ctl, val in pairs(map) do
+    if type(val) == "table" then
+      local v = val[1] or val.value or val.to
+      self:ctl(mod, ctl, v, val)
+    else
+      self:ctl(mod, ctl, val)
+    end
+  end
+end
+
+local function routeEnds(r)
+  if type(r) ~= "table" then
+    error("buildGraph: each route must be { src, dst } (or { src = ..., dst = ... })", 3)
+  end
+  local src = r.src or r.source or r[1]
+  local dst = r.dst or r.destination or r.dest or r[2]
+  if src == nil or dst == nil then
+    error("buildGraph: a route is missing src or dst", 3)
+  end
+  return src, dst
+end
+
+--- Build a whole synth graph in one call. Creates modules and wires them inside a single withLock,
+--- refreshes the name cache once, then applies controllers. Returns a map { [name] = moduleId }.
+---
+---   proj:buildGraph({
+---     modules = {
+---       { name = "Drone", type = "Analog generator", x = -200, y = -100, ctls = { Volume = 11000, Waveform = { 2, scaled = "real" } } },
+---       { name = "Patch", file = "assets/organ.sunsynth", x = 0, y = 80 },
+---     },
+---     routes = { { "Drone", "Output" }, { "Patch", 0 } },   -- also accepts `connections`
+---     ctls = { Drone = { Attack = 4000 } },                 -- or a list of { module=, ctl=, value= }
+---   })
+function Project:buildGraph(spec)
+  live(self)
+  if type(spec) ~= "table" then error("buildGraph: expected a table { modules, routes, ctls }", 2) end
+  local mods = spec.modules or {}
+  local routes = spec.routes or spec.connections or {}
+  if type(mods) ~= "table" then error("buildGraph: modules must be a list", 2) end
+  if type(routes) ~= "table" then error("buildGraph: routes must be a list of { src, dst } pairs", 2) end
+
+  local seen, existing = {}, {}
+  for _, e in ipairs(self:getModules()) do existing[e.name:lower()] = e.index end
+  for i, m in ipairs(mods) do
+    if type(m) ~= "table" then error("buildGraph: modules[" .. i .. "] must be a table", 2) end
+    if type(m.name) ~= "string" or m.name == "" then
+      error("buildGraph: each module needs a name", 2)
+    end
+    local lo = m.name:lower()
+    if seen[lo] then
+      error(("buildGraph: duplicate module name '%s'"):format(m.name), 2)
+    end
+    if existing[lo] then
+      error(("buildGraph: a module named '%s' already exists in this project"):format(m.name), 2)
+    end
+    if lo == "output" then
+      error("buildGraph: cannot add a module named 'Output' (module 0 already is)", 2)
+    end
+    if not (m.type or m.file or m.sunsynth) then
+      error(("buildGraph: module '%s' needs a type or a file/sunsynth"):format(m.name), 2)
+    end
+    seen[lo] = true
+  end
+
+  local ids = {}
+  self:withLock(function()
+    for _, m in ipairs(mods) do
+      local id
+      local file = m.file or m.sunsynth
+      if file then
+        id = self:loadModule(file, m.x, m.y, m.z)
+        -- keep the name the spec asked for (the file may have brought its own)
+        if str(sv.sv_get_module_name(self.slot, id)) ~= m.name then
+          sv.sv_set_module_name(self.slot, id, m.name)
+          self:refresh()
+        end
+      else
+        id = self:addModule(m.type, m.name, m.x, m.y, m.z)
+      end
+      ids[m.name] = id
+    end
+    for _, r in ipairs(routes) do
+      local src, dst = routeEnds(r)
+      self:connect(src, dst)
+    end
+  end)
+  self:refresh()
+
+  for _, m in ipairs(mods) do
+    if m.ctls then applyCtlMap(self, m.name, m.ctls) end
+  end
+  local extra = spec.ctls
+  if type(extra) == "table" then
+    if extra[1] then
+      for _, item in ipairs(extra) do
+        local v = item.value or item.to or item[3]
+        self:ctl(item.module or item[1], item.ctl or item[2], v, item)
+      end
+    else
+      for mod, map in pairs(extra) do applyCtlMap(self, mod, map) end
+    end
+  end
+  return ids
+end
+
+return lib

@@ -1,0 +1,6 @@
+*.dll binary
+*.so binary
+*.dylib binary
+*.png binary
+*.sunvox binary
+*.sunsynth binary

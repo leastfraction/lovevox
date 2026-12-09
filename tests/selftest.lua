@@ -1,0 +1,794 @@
+-- tests/selftest.lua : headless test suite for sunvox.lua.  Run through tools/run_tests.sh (`love . --test`).
+-- SunVox runs OFFLINE (no audio device): audio is pulled with sunvox.render(), so the tests are deterministic.
+local ffi = require("ffi")
+local bit = require("bit")
+local T = {}
+
+local results, failures = {}, 0
+local function check(name, ok, detail)
+  results[#results + 1] = { name = name, ok = ok and true or false, detail = detail }
+  if not ok then failures = failures + 1 end
+  print(("[%s] %s%s"):format(ok and "PASS" or "FAIL", name, detail and ("  " .. tostring(detail)) or ""))
+end
+local function section(s) print("\n== " .. s) end
+local function near(a, b, tol) return math.abs(a - b) <= tol end
+local function errmsg(fn, ...) local ok, e = pcall(fn, ...); return (not ok) and tostring(e) or nil end
+
+-- ----- strict loading: run sunvox.lua in an environment that records every global it touches -------------------
+local ALLOWED_READS = {}
+for w in ([[require ipairs pairs type tostring tonumber error pcall select setmetatable next rawget unpack
+            math string table collectgarbage _G print assert io os]]):gmatch("%S+") do ALLOWED_READS[w] = true end
+local violations = {}
+local function loadStrict(path, ...)
+  local chunk = assert(love.filesystem.load(path))
+  local env = setmetatable({}, {
+    __index = function(_, k)
+      if not ALLOWED_READS[k] then violations[#violations + 1] = "read of undeclared global '" .. tostring(k) .. "'" end
+      return _G[k]
+    end,
+    __newindex = function(_, k) violations[#violations + 1] = "WRITE to global '" .. tostring(k) .. "'" end,
+  })
+  setfenv(chunk, env)
+  return chunk(...)
+end
+local function snapshotG() local t = {}; for k in pairs(_G) do t[k] = true end; return t end
+
+-- ----- audio helpers -------------------------------------------------------------------------------------------
+local sunvox
+local function rms(blocks, frames)           -- render and return RMS of the stereo mix
+  frames = frames or 1024
+  local s, n = 0, 0
+  for _ = 1, blocks or 1 do
+    local buf = sunvox.render(frames)
+    for i = 0, frames * 2 - 1 do s = s + buf[i] * buf[i] end
+    n = n + frames * 2
+  end
+  return math.sqrt(s / n)
+end
+local function capture(frames)               -- mono samples (left channel) as a Lua array
+  local out, buf = {}, nil
+  local done = 0
+  while done < frames do
+    local n = math.min(1024, frames - done)
+    buf = sunvox.render(n)
+    for i = 0, n - 1 do out[done + i + 1] = buf[i * 2] end
+    done = done + n
+  end
+  return out
+end
+local function freqOf(samples, sr)            -- positive-going zero crossings per second
+  local c = 0
+  for i = 2, #samples do if samples[i - 1] < 0 and samples[i] >= 0 then c = c + 1 end end
+  return c / (#samples / sr)
+end
+local function settle(sec) rms(math.ceil((sec or 1) * 44100 / 1024)) end
+
+local function step(proj, seconds, fps)       -- advance game time AND audio time together, like a real frame loop
+  fps = fps or 60
+  for _ = 1, math.floor(seconds * fps + 0.5) do
+    sunvox.update(1 / fps)
+    sunvox.render(math.floor(44100 / fps))
+  end
+end
+
+function T.run(ctx)
+  local DEMO = "assets/demo.sunvox"
+  local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
+
+  section("load the library (strict globals check)")
+  local before = snapshotG()
+  sunvox = loadStrict("sunvox.lua", "sunvox")
+  check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
+  local plat = sunvox.platform()
+  check("platform table", plat ~= nil, plat and plat.rel)
+  local ok, err = sunvox.init{ offline = true }
+  check("init (offline)", ok, err)
+  if not ok then print(err); return T.finish(ctx) end
+  local how, tried
+  do local p; p, how, tried = sunvox.libraryPath(); print("library: " .. tostring(p) .. "  (" .. tostring(how) .. ")") end
+  if os.getenv("SUNVOX_EXPECT_COPY") then
+    local p = sunvox.libraryPath()
+    local f = io.open(p, "rb"); if f then f:close() end
+    check("zipped .love: the binary was copied into the save directory", how:find("copied") ~= nil and f ~= nil and p:find(love.filesystem.getSaveDirectory(), 1, true) ~= nil, p .. " (" .. how .. ")")
+  else
+    check("running from a folder: binary loaded in place", how == "game folder", how)
+  end
+  check("library 2.1.4 reported", sunvox.getVersion() == "2.1.4", sunvox.getVersion())
+  check("sample rate 44100", sunvox.getSampleRate() == 44100, sunvox.getSampleRate())
+  check("expected function list has 96 entries", #T.expectedFunctions == 96, #T.expectedFunctions)
+  check("cdef: all 96 sv_* functions resolve", (function()
+    local raw, missing = sunvox.raw(), {}
+    for _, name in ipairs(T.expectedFunctions or {}) do
+      if not pcall(function() return raw[name] end) then missing[#missing + 1] = name end
+    end
+    return #missing == 0, #missing .. " missing: " .. table.concat(missing, ",")
+  end)())
+
+  local proj = assert(sunvox.load(DEMO))
+  local MODS = { "LEAD", "PAD", "FILTER", "DIST", "VERB" }
+
+  section("name lookup")
+  check("module by exact name", proj:module("FILTER") == 3)
+  check("module by lower-case name", proj:module("filter") == 3)
+  check("module by number", proj:module(4) == 4)
+  check("Output is module 0", proj:module("output") == 0)
+  local e = errmsg(proj.module, proj, "nope")
+  check("unknown module -> error listing the available names", e and e:find("not found") and e:find("'LEAD'") and e:find("'FILTER'"), e)
+  e = errmsg(proj.module, proj, 99)
+  check("bad module number -> error", e and e:find("does not exist"), e)
+  check("ctl by exact name", select(1, proj:ctlIndex("FILTER", "Freq")) == 1)
+  check("ctl by lower-case name", select(1, proj:ctlIndex("FILTER", "freq")) == 1)
+  check("ctl by shouting name", select(1, proj:ctlIndex("filter", "RESONANCE")) == 2)
+  check("ctl by unique prefix", select(1, proj:ctlIndex("DIST", "pow")) == 2)
+  check("ctl by number", select(1, proj:ctlIndex("DIST", 2)) == 2)
+  e = errmsg(proj.ctlIndex, proj, "FILTER", "Cutoff")
+  check("unknown ctl -> error lists controllers", e and e:find("not found") and e:find("'Freq'") and e:find("'Resonance'"), e and e:sub(1, 160))
+  e = errmsg(proj.ctlIndex, proj, "FILTER", "r")
+  check("ambiguous prefix -> error", e and e:find("ambiguous"), e and e:sub(1, 120))
+  e = errmsg(proj.ctlIndex, proj, "FILTER", 99)
+  check("ctl number out of range -> error", e and e:find("out of range"), e and e:sub(1, 100))
+  local mods = proj:getModules()
+  check("getModules lists 6 modules", #mods == 6, #mods)
+  check("getModules: names/types/flags", mods[2].name == "LEAD" and mods[2].type == "Generator" and mods[2].generator and mods[4].effect)
+  check("getModules: x,y unpacked (signed)", mods[2].x == 100 and mods[2].y == 100, mods[2].x .. "," .. mods[2].y)
+  check("getModules: connections", mods[2].outputs[1] == 3 and mods[6].outputs[1] == 0 and #mods[4].inputs == 2, "")
+  local ci = proj:getCtls("FILTER")
+  check("getCtls: 15 controllers with names", #ci == 15 and ci[2].name == "Freq" and ci[2].max == 14000 and ci[2].appNumber == 2)
+  check("getCtls: enum vs normal", ci[4].type == "enum" and ci[2].type == "normal")
+  check("dump() is a readable string", proj:dump("FILTER"):find("'Freq'") ~= nil)
+  check("cache: second lookup identical", proj:module("lead") == proj:module("LEAD"))
+
+  section("helpers")
+  check("noteNumber('C5') == 61", sunvox.noteNumber("C5") == 61)
+  check("noteNumber('A-4') tracker style", sunvox.noteNumber("A-4") == 58)
+  check("noteNumber('C#5') / ('Db5') / numbers", sunvox.noteNumber("C#5") == 62 and sunvox.noteNumber("Db5") == 62 and sunvox.noteNumber(61) == 61)
+  check("noteName round trip", sunvox.noteName(61) == "C5" and sunvox.noteName(sunvox.noteNumber("F#3")) == "F#3")
+  check("bad note names raise", errmsg(sunvox.noteNumber, "H5") ~= nil and errmsg(sunvox.noteNumber, 0) ~= nil and errmsg(sunvox.noteNumber, 128) ~= nil)
+  check("pitchToFreq(30720) == 16.333984375", near(sunvox.pitchToFreq(30720), 16.333984375, 1e-9))
+  check("noteToFreq(C5=61) ~ 523 Hz", near(sunvox.noteToFreq(61), 523.3, 1.0), sunvox.noteToFreq(61))
+  check("freq <-> pitch round trip", near(sunvox.pitchToFreq(sunvox.freqToPitch(440)), 440, 1e-6))
+  check("freq <-> note round trip", near(sunvox.freqToNote(sunvox.noteToFreq(70)), 70, 1e-9))
+  local px, py = sunvox.unpackXY(bit.bor(bit.band(-5, 0xFFFF), bit.lshift(bit.band(7, 0xFFFF), 16)))
+  check("unpackXY returns signed x,y", px == -5 and py == 7, px .. "," .. py)
+  local pf, pr = sunvox.unpackFinetune(bit.bor(bit.band(-30, 0xFFFF), bit.lshift(bit.band(-2, 0xFFFF), 16)))
+  check("unpackFinetune returns finetune, relnote", pf == -30 and pr == -2, pf .. "," .. pr)
+
+  section("notes produce sound")
+  settle(0.5)
+  local silent = rms(10)
+  check("silent before any note", silent < 1e-4, ("rms %.6f"):format(silent))
+  local t1 = proj:note("LEAD", "C5", 0.9)
+  local loud = rms(10)
+  check("note() makes sound", loud > 0.01, ("rms %.4f"):format(loud))
+  check("auto track starts at trackFirst (8)", t1 == 8, t1)
+  local t2 = proj:note("LEAD", "E5"); local t3 = proj:note("LEAD", "G5")
+  check("auto tracks are distinct and rotate", t2 == 9 and t3 == 10, t2 .. "," .. t3)
+  local louder = rms(10)
+  check("three notes are louder than one", louder > loud * 1.2, ("%.4f > %.4f"):format(louder, loud))
+  check("noteOff(module, note) releases that note", proj:noteOff("LEAD", "E5") == 1)
+  check("noteOff() releases the rest", proj:noteOff() == 2)
+  settle(1.5); proj:silence(); settle(0.5)
+  local after = rms(10)
+  check("sound dies after note-off", after < loud * 0.1, ("rms %.5f"):format(after))
+  local tr = proj:note("LEAD", 61, nil, 20)
+  check("explicit track honoured", tr == 20)
+  proj:noteOff("LEAD", nil, 20); settle(1)
+  check("note on bad track raises", errmsg(proj.note, proj, "LEAD", "C5", 1, 32) ~= nil)
+  check("note on unknown module raises with names", (errmsg(proj.note, proj, "Nope", "C5") or ""):find("'LEAD'") ~= nil)
+  -- duration + auto note-off
+  proj:note("LEAD", "C5", 1, nil, 0.25)
+  step(proj, 0.1)
+  check("note with duration still sounding at 0.1 s", rms(2) > 0.005)
+  step(proj, 0.3)
+  check("auto note-off after duration: track bookkeeping freed", next(proj._tracks) == nil)
+  settle(2); proj:silence(); settle(0.3)
+  check("...and the sound has gone", rms(5) < 0.002, ("rms %.5f"):format(rms(5)))
+  -- exhaust the pool: 40 notes, no error, tracks stay in range
+  local worst = 0
+  for i = 1, 40 do local t = proj:note("LEAD", 40 + (i % 20)); if t > worst then worst = t end end
+  check("pool exhaustion steals oldest, never leaves 8..31", worst == 31)
+  proj:allNotesOff(); proj:silence(); settle(0.5)
+  check("allNotesOff clears bookkeeping", next(proj._tracks) == nil)
+  check("note velocity: low < high", (function()
+    proj:silence(); settle(0.3)
+    proj:note("LEAD", "C5", 0.1); local lo = rms(8); proj:allNotesOff(); proj:silence(); settle(0.5)
+    proj:note("LEAD", "C5", 1.0); local hi = rms(8); proj:allNotesOff(); proj:silence(); settle(0.5)
+    return hi > lo * 1.5, ("lo %.4f hi %.4f"):format(lo, hi)
+  end)())
+
+  section("pitch")
+  -- clean sine, no reverb, no distortion, filter open: count zero crossings
+  proj:ctl("VERB", "Wet", 0); proj:ctl("VERB", "Dry", 32768); proj:ctl("LEAD", "Waveform", 5, { scaled = 0 })
+  proj:ctl("FILTER", "Freq", 32768); proj:ctl("FILTER", "Resonance", 0); settle(0.5)
+  local function measure(hz)
+    local t = proj:noteFreq("LEAD", hz, 0.8); settle(0.2)
+    local f = freqOf(capture(44100), 44100)
+    proj:noteOff("LEAD", nil, t); proj:silence(); settle(0.3)
+    return f
+  end
+  local f440, f880 = measure(440), measure(880)
+  check("noteFreq(440) sounds at 440 Hz", near(f440, 440, 5), ("%.1f Hz"):format(f440))
+  check("noteFreq(880) sounds at 880 Hz", near(f880, 880, 9), ("%.1f Hz"):format(f880))
+  local t = proj:note("LEAD", "A4", 0.8); settle(0.2)
+  local fa = freqOf(capture(22050), 44100)
+  proj:bend(t, 220); settle(0.2)
+  local fb = freqOf(capture(22050), 44100)
+  check("bend() moves a playing note to the new pitch", near(fb, 220, 4) and near(fa, 440, 5), ("%.1f -> %.1f Hz"):format(fa, fb))
+  proj:noteOff("LEAD", nil, t); proj:silence(); settle(0.3)
+
+  section("controllers: set / read back")
+  proj:ctl("FILTER", "Freq", 16384); settle(0.05)
+  check("scaled (default) readback", near(proj:getCtl("FILTER", "Freq", 1), 16384, 1), proj:getCtl("FILTER", "Freq", 1))
+  check("scaled 16384 = half of the real range 14000", near(proj:getCtl("FILTER", "Freq", 0), 7000, 2), proj:getCtl("FILTER", "Freq", 0))
+  proj:ctl("FILTER", "Freq", 5000, { scaled = 0 }); settle(0.05)
+  check("real value (scaled=0)", near(proj:getCtl("FILTER", "Freq", 0), 5000, 2), proj:getCtl("FILTER", "Freq", 0))
+  proj:ctl("FILTER", "Freq", 3000, { scaled = 2 }); settle(0.05)
+  check("display value (scaled=2)", near(proj:getCtl("FILTER", "Freq", 2), 3000, 2), proj:getCtl("FILTER", "Freq", 2))
+  proj:ctl("LEAD", "Waveform", 3, { scaled = 0 }); settle(0.05)
+  check("enum controller", proj:getCtl("LEAD", "Waveform", 0) == 3)
+  proj:ctl("FILTER", 1, 99999); settle(0.05)
+  check("scaled value clamps to 32768 (and ctl by number)", proj:getCtl("FILTER", "Freq", 1) == 32768)
+  proj:ctl("FILTER", "freq", -50); settle(0.05)
+  check("scaled value clamps to 0", proj:getCtl("FILTER", "Freq", 1) == 0)
+  proj:ctlNorm("FILTER", "Freq", 0.5); settle(0.05)
+  check("ctlNorm(0.5)", near(proj:getCtl("FILTER", "Freq", 1), 16384, 1))
+  local info = proj:ctlInfo("DIST", "Power")
+  check("ctlInfo", info.index == 2 and info.appNumber == 3 and info.max == 256 and info.type == "normal")
+  check("ctl on unknown name raises", errmsg(proj.ctl, proj, "FILTER", "nope", 1) ~= nil)
+  check("ctl with bad value type raises", errmsg(proj.ctl, proj, "FILTER", "Freq", "x") ~= nil)
+  check("ctl with bad scaled raises", errmsg(proj.ctl, proj, "FILTER", "Freq", 1, { scaled = 7 }) ~= nil)
+
+  section("controllers take effect on the sound")
+  proj:ctl("LEAD", "Waveform", 1, { scaled = 0 }); proj:ctl("VERB", "Wet", 8000)
+  proj:ctl("FILTER", "Freq", 32768); proj:ctl("DIST", "Power", 0)
+  proj:note("LEAD", "C4", 1.0); settle(0.3)
+  local open = rms(10)
+  proj:ctl("FILTER", "Freq", 800); settle(0.3)
+  local closed = rms(10)
+  check("closing the filter changes the level", closed < open * 0.6, ("open %.4f closed %.4f"):format(open, closed))
+  proj:ctl("FILTER", "Freq", 32768); settle(0.3)
+  local reopened = rms(10)
+  check("re-opening restores it", near(reopened, open, open * 0.1), ("%.4f vs %.4f"):format(reopened, open))
+  local before_d = capture(4096)
+  proj:ctl("DIST", "Power", 30000); proj:ctl("DIST", "Volume", 16384); settle(0.3)
+  local with_d = capture(4096)
+  local function peaks(s) local m = 0; for i = 1, #s do m = math.max(m, math.abs(s[i])) end; return m end
+  check("distortion power changes the waveform", math.abs(peaks(with_d) - peaks(before_d)) > 0.02 or math.abs(rms(1) - open) > open * 0.05,
+    ("peak %.3f -> %.3f"):format(peaks(before_d), peaks(with_d)))
+  proj:allNotesOff(); proj:silence(); proj:ctl("DIST", "Power", 0); proj:ctl("DIST", "Volume", 14080); settle(0.5)
+
+  section("ramps")
+  proj:ctl("FILTER", "Freq", 9000, { scaled = 0 }); settle(0.1)
+  local done = 0
+  proj:ctlRamp("FILTER", "Freq", 3000, 1.0, "linear", { scaled = 0, onDone = function() done = done + 1 end })
+  check("isRamping", proj:isRamping("FILTER", "Freq") and proj:isRamping())
+  step(proj, 0.5)
+  local mid = proj:getCtl("FILTER", "Freq", 0)
+  check("linear ramp is at the midpoint after half the time", near(mid, 6000, 60), mid)
+  step(proj, 0.6)
+  local fin = proj:getCtl("FILTER", "Freq", 0)
+  check("ramp reaches its target", near(fin, 3000, 2) and not proj:isRamping(), fin)
+  check("onDone called exactly once", done == 1, done)
+  proj:ctl("FILTER", "Freq", 0, { scaled = 1 }); settle(0.1)
+  proj:ctlRamp("FILTER", "Freq", 32768, 1.0, "smooth"); step(proj, 0.25)
+  local smooth25 = proj:getCtl("FILTER", "Freq", 1)
+  check("smooth curve: slower than linear at 25%", smooth25 < 8192 * 0.85 and smooth25 > 1000, smooth25)
+  step(proj, 0.9)
+  check("scaled ramp reaches 32768", proj:getCtl("FILTER", "Freq", 1) == 32768, proj:getCtl("FILTER", "Freq", 1))
+  proj:ctlRamp("FILTER", "Freq", 0, 1.0, function(t) return t * t end); step(proj, 0.5)
+  local q = proj:getCtl("FILTER", "Freq", 1)
+  check("custom curve function (t^2): 25% of the way at half time", near(q, 32768 * 0.75, 600), q)
+  proj:ctl("FILTER", "Freq", 20000); settle(0.05)
+  check("direct ctl() cancels a running ramp", not proj:isRamping("FILTER", "Freq"))
+  step(proj, 1.0)
+  check("...and the ramp does not fight back", near(proj:getCtl("FILTER", "Freq", 1), 20000, 6), proj:getCtl("FILTER", "Freq", 1))
+  local edone = false
+  proj:ctlRamp("FILTER", "Freq", 1400, 0, nil, { scaled = 0, onDone = function() edone = true end }); settle(0.05)
+  check("zero-length ramp is immediate", edone and near(proj:getCtl("FILTER", "Freq", 0), 1400, 2), proj:getCtl("FILTER", "Freq", 0))
+  check("unknown curve raises", (errmsg(proj.ctlRamp, proj, "FILTER", "Freq", 1, 1, "wibble") or ""):find("Available") ~= nil)
+  -- replaced ramp starts from where the old one had got to
+  proj:ctl("FILTER", "Freq", 0); settle(0.05)
+  proj:ctlRamp("FILTER", "Freq", 32768, 1.0); step(proj, 0.5)
+  proj:ctlRamp("FILTER", "Freq", 0, 0.5)
+  check("a new ramp replaces the old one and starts from its current value", near(proj._ramps[next(proj._ramps)].from, 16384, 700), proj._ramps[next(proj._ramps)].from)
+  step(proj, 0.6)
+  check("...and reaches its own target", proj:getCtl("FILTER", "Freq", 1) == 0)
+
+  proj:ctl("FILTER", "Freq", 0); settle(0.05)
+  proj:ctlRamp("FILTER", "Freq", 32768, 1.0); step(proj, 0.2)
+  proj:ctlCancel("FILTER", "Freq"); local frozen = proj:getCtl("FILTER", "Freq", 1); step(proj, 1.0)
+  check("ctlCancel stops a ramp where it is", not proj:isRamping() and near(proj:getCtl("FILTER", "Freq", 1), frozen, 3) and frozen > 0 and frozen < 32768, frozen)
+  proj:ctlRamp("FILTER", "Freq", 32768, 5.0); proj:ctlRamp("DIST", "Power", 20000, 5.0); proj:ctlCancelAll()
+  check("ctlCancelAll", not proj:isRamping())
+
+  section("pulse (swell and return)")
+  proj:ctl("DIST", "Power", 0); settle(0.1)
+  proj:ctlPulse("DIST", "Power", 30000, 0.5, 1.0, "smooth")
+  step(proj, 0.5)
+  check("pulse reaches the peak (Power has 256 steps = 128 scaled units each)", near(proj:getCtl("DIST", "Power", 1), 30000, 130), proj:getCtl("DIST", "Power", 1))
+  step(proj, 0.4)
+  local mid2 = proj:getCtl("DIST", "Power", 1)
+  check("...and is falling back", mid2 < 30000 and mid2 > 0, mid2)
+  proj:ctlPulse("DIST", "Power", 30000, 0.2, 1.0, "smooth")            -- re-trigger mid-fall
+  step(proj, 0.2 + 1.2)
+  check("re-triggered pulse still returns to the ORIGINAL base (0), not to the mid-fall value", proj:getCtl("DIST", "Power", 1) == 0, proj:getCtl("DIST", "Power", 1))
+  check("pulse state is cleared afterwards", next(proj._pulse) == nil and not proj:isRamping())
+  proj:ctlPulse("DIST", "Power", 20000, 0.1, 0.1, nil, { hold = 0.5 })
+  step(proj, 0.4)
+  check("pulse hold keeps the peak", near(proj:getCtl("DIST", "Power", 1), 20000, 130), proj:getCtl("DIST", "Power", 1))
+  step(proj, 0.5)
+  check("...then returns", proj:getCtl("DIST", "Power", 1) == 0)
+
+  -- setBase: continuous parameters update a pulse's return target without clobbering it
+  proj:ctl("DIST", "Power", 5000); settle(0.1)
+  proj:ctlPulse("DIST", "Power", 30000, 0.4, 0.6, "linear")
+  step(proj, 0.2)
+  check("pulse is in flight before setBase", proj:isRamping("DIST", "Power"))
+  local midRise = proj:getCtl("DIST", "Power", 1)
+  check("...and has left the old base", midRise > 5000 + 200, midRise)
+  local sb = proj:setBase("DIST", "Power", 8000)
+  check("setBase during a pulse returns the new base and does not cancel the ramp",
+    sb == 8000 and proj:isRamping("DIST", "Power") and next(proj._pulse) ~= nil)
+  step(proj, 1.0)   -- finish rise (0.2 left) + fall (0.6) with a little extra
+  local landed = proj:getCtl("DIST", "Power", 1)
+  check("pulse returns to the UPDATED base (8000), not the stale pre-pulse value (5000)",
+    near(landed, 8000, 130) and not proj:isRamping(), landed)
+  -- mid-fall retarget + the ctl(..., {base=true}) alias
+  proj:ctl("DIST", "Power", 0); settle(0.1)
+  proj:ctlPulse("DIST", "Power", 30000, 0.2, 1.0, "linear")
+  step(proj, 0.4)   -- into the fall
+  check("pulse is falling", proj:isRamping("DIST", "Power") and proj:getCtl("DIST", "Power", 1) < 30000)
+  proj:ctl("DIST", "Power", 12000, { base = true })
+  step(proj, 1.1)
+  local landed2 = proj:getCtl("DIST", "Power", 1)
+  check("ctl(..., {base=true}) mid-fall retargets the return: lands on 12000",
+    near(landed2, 12000, 130) and next(proj._pulse) == nil, landed2)
+  -- no pulse: setBase writes immediately
+  local imm = proj:setBase("DIST", "Power", 4000)
+  settle(0.1)
+  check("setBase with no pulse sets the controller immediately",
+    imm == 4000 and near(proj:getCtl("DIST", "Power", 1), 4000, 130), proj:getCtl("DIST", "Power", 1))
+  proj:ctl("DIST", "Power", 0); settle(0.05)
+
+  section("events registry")
+  local seen = {}
+  local fnToken = proj:on("clicked", function(p, a, b) seen[#seen + 1] = { p == proj, a, b } end)
+  check("on(): returns the handler", type(fnToken) == "function")
+  check("trigger() runs handlers with (proj, ...)", proj:trigger("clicked", 7, "x") == 1 and seen[1][1] and seen[1][2] == 7 and seen[1][3] == "x")
+  proj:off("clicked", fnToken)
+  check("off(): handler removed", proj:trigger("clicked") == 0 and #seen == 1)
+  check("trigger of an unknown event is harmless", proj:trigger("never") == 0)
+  proj:define("item", {
+    module = "LEAD",
+    { note = function(_, idx) return 60 + idx end, vel = 0.8, duration = 0.3 },
+    { module = "DIST", ctl = "Power", to = 28000, ramp = 0.1, back = 0.4, curve = "smooth" },
+    { module = "FILTER", ctl = "Freq", value = 12000, scaled = 0 },
+    { fn = function(p, idx) seen.fn = idx end },
+  })
+  check("define(): lists names", table.concat(proj:eventNames(), ",") == "item")
+  settle(0.5)
+  local n = proj:trigger("item", 5)
+  check("trigger() returns the number of actions run", n == 4, n)
+  step(proj, 0.1)
+  check("define: note action sounds", rms(3) > 0.005)
+  check("define: note used the function-valued note (65 = F5) on an auto track", (function()
+    for _, r in pairs(proj._tracks) do return r.note == 65 end
+  end)())
+  check("define: ctl ramp reaches its peak", near(proj:getCtl("DIST", "Power", 1), 28000, 130), proj:getCtl("DIST", "Power", 1))
+  check("define: immediate ctl action applied (real 12000)", near(proj:getCtl("FILTER", "Freq", 0), 12000, 2), proj:getCtl("FILTER", "Freq", 0))
+  check("define: fn action got the trigger args", seen.fn == 5)
+  step(proj, 0.6)
+  check("define: pulse returned and note auto-off'd", proj:getCtl("DIST", "Power", 1) == 0 and next(proj._tracks) == nil)
+  check("define: typo in a key fails immediately", (errmsg(proj.define, proj, "bad", { { module = "LEAD", nott = 1 } }) or ""):find("unknown key") ~= nil)
+  check("define: unknown module fails immediately (with names)", (errmsg(proj.define, proj, "bad", { { module = "LED", note = 1 } }) or ""):find("'LEAD'") ~= nil)
+  check("define: unknown controller fails immediately", (errmsg(proj.define, proj, "bad", { { module = "FILTER", ctl = "Cutof", value = 1 } }) or ""):find("not found") ~= nil)
+  check("define: bad note name fails immediately", (errmsg(proj.define, proj, "bad", { { module = "LEAD", note = "H9" } }) or ""):find("bad note") ~= nil)
+  check("define: action without a module fails", (errmsg(proj.define, proj, "bad", { { note = 60 } }) or ""):find("needs a module") ~= nil)
+  proj:define("late", { { delay = 0.3, module = "LEAD", note = "C5", duration = 0.1 } })
+  proj:trigger("late"); step(proj, 0.1)
+  check("delay: nothing yet at 0.1 s", next(proj._tracks) == nil)
+  step(proj, 0.3)
+  check("delay: fires after 0.3 s", next(proj._tracks) ~= nil or rms(2) > 0.001)
+  step(proj, 0.3); proj:silence(); settle(0.5)
+  proj:define("transport", { { play = true }, { volume = 0.5 } })
+  proj:trigger("transport")
+  check("define: play + volume actions", proj:isPlaying() and near(proj:volume(), 0.5, 0.01))
+  proj:stop(); proj:stop(); proj:volume(1)
+
+  section("project transport / info")
+  proj:rewind(0); check("rewind", proj:currentLine() == 0)
+  check("play / isPlaying", proj:playFromBeginning() and proj:isPlaying())
+  rms(40)
+  check("currentLine advances while playing", proj:currentLine() > 5, proj:currentLine())
+  check("currentLine(true) returns a number", type(proj:currentLine(true)) == "number")
+  check("signalLevel 0..1", (function() local l = proj:signalLevel(0); return l >= 0 and l <= 1, l end)())
+  check("pad pattern is audible", rms(20) > 0.005)
+  proj:setAutostop(false); check("autostop off", proj:getAutostop() == false)
+  proj:pause(); local ln = proj:currentLine(); rms(10); check("pause freezes the position", proj:currentLine() == ln)
+  proj:resume(); rms(10); check("resume continues", proj:currentLine() ~= ln)
+  proj:stop(); proj:stop()
+  check("name/bpm/tpl/length", proj:name() == "love_sunvox demo" and proj:bpm() == 125 and proj:tpl() == 6 and proj:lengthLines() == 64)
+  check("lengthSeconds ~ 64 lines * 6 ticks at 125 bpm", near(proj:lengthSeconds(), 64 * 6 * 60 / 125 / 24, 0.2), proj:lengthSeconds())
+  check("volume get/set (old value returned)", near(proj:volume(0.25), 1.0, 0.01) and near(proj:volume(), 0.25, 0.01)); proj:volume(1)
+  local bytes = proj:saveToString()
+  check("saveToString gives a .sunvox", type(bytes) == "string" and bytes:sub(1, 4) == "SVOX", bytes and #bytes)
+  local p2 = assert(sunvox.load(bytes))
+  check("load from string (round trip)", p2:name() == "love_sunvox demo" and p2:module("dist") == 4)
+  local fdata = love.filesystem.read("data", DEMO)
+  local p3 = assert(sunvox.load(fdata))
+  check("load from a LOVE FileData", p3:lengthLines() == 64)
+  p2:close(); p3:close()
+  local nf, nerr = sunvox.load("assets/does_not_exist.sunvox")
+  check("load of a missing file returns nil + message", nf == nil and nerr:find("could not load") ~= nil, nerr and nerr:sub(1, 100))
+  local ng, gerr = sunvox.load("this is not a song at all, just text")
+  check("load of a path that is not there returns nil + message", ng == nil and gerr ~= nil and gerr:find("could not load"), gerr)
+  local ng2, gerr2 = sunvox.load((love.filesystem.read("conf.lua")))
+  check("load of non-project bytes is refused", ng2 == nil and gerr2 ~= nil)
+  local ng3 = sunvox.load("conf.lua")
+  check("load of a non-project file path is refused", ng3 == nil)
+
+  section("locking")
+  check("lock / unlock", proj:lock() and proj:unlock())
+  check("withLock returns fn's values", select("#", proj:withLock(function(a, b) return a + b, "x" end, 1, 2)) == 2 and (proj:withLock(function(a, b) return a + b, "x" end, 1, 2)) == 3 and proj:withLock(function(a) return a end, 9) == 9)
+  local le = errmsg(proj.withLock, proj, function() error("boom") end)
+  check("withLock re-raises and still unlocks", le and le:find("boom") and proj:withLock(function() return true end))
+
+  section("update() dt guard (no silent clamp of positive dt)")
+  local clock0 = proj.clock
+  sunvox.update(-1)
+  check("negative dt is ignored (clock does not go backwards)", proj.clock == clock0, proj.clock)
+  sunvox.update(0/0)
+  check("NaN dt is ignored", proj.clock == clock0, proj.clock)
+  sunvox.update(0)
+  check("zero dt is a no-op", proj.clock == clock0)
+  sunvox.update(2.5)   -- deliberately large: must NOT be clamped, so tests can step arbitrarily
+  check("positive dt is not clamped", near(proj.clock, clock0 + 2.5, 1e-9), proj.clock)
+
+  section("graph builder")
+  local g = assert(sunvox.new())
+  check("Output alias (any case) is module 0 on an empty project", g:module("Output") == 0 and g:module("OUTPUT") == 0 and g:module("output") == 0)
+  local lead = g:addModule("Generator", "Lead", 100, 50, 0)
+  check("addModule returns a positive id", type(lead) == "number" and lead > 0, lead)
+  check("addModule is findable by name", g:module("Lead") == lead)
+  local typ = (function()
+    for _, m in ipairs(g:getModules()) do if m.index == lead then return m.type, m.x, m.y end end
+  end)()
+  check("addModule writes the official type and position", typ == "Generator")
+  local flt = g:addModule("filter", "Flt", 200, 50)     -- type is case-insensitive
+  check("addModule type is case-insensitive", g:module("Flt") == flt and (function()
+    for _, m in ipairs(g:getModules()) do if m.index == flt then return m.type == "Filter" end end
+  end)())
+  g:connect("Lead", "Flt")
+  g:connect("Flt", "Output")
+  local by = {}
+  for _, m in ipairs(g:getModules()) do by[m.name] = m end
+  check("connect Lead -> Flt -> Output",
+    by.Lead.outputs[1] == flt and by.Flt.outputs[1] == 0 and by.Flt.inputs[1] == lead, "")
+  g:disconnect("Lead", "Flt")
+  by = {}
+  for _, m in ipairs(g:getModules()) do by[m.name] = m end
+  check("disconnect Lead -> Flt", #by.Lead.outputs == 0 or by.Lead.outputs[1] ~= flt)
+  g:connect("Lead", "Flt")   -- put it back
+  check("removeModule refuses Output by name", (errmsg(g.removeModule, g, "Output") or ""):find("cannot remove") ~= nil)
+  check("removeModule refuses Output by id 0", (errmsg(g.removeModule, g, 0) or ""):find("cannot remove") ~= nil)
+  g:removeModule("Flt")
+  check("removeModule drops the module", (errmsg(g.module, g, "Flt") or ""):find("not found") ~= nil)
+  local be = errmsg(g.addModule, g, "NotAModule", "X")
+  check("bad module type lists official names",
+    be and be:find("failed") and be:find("Analog generator") and be:find("Filter Pro") and be:find("Vorbis player") and be:find("MetaModule"),
+    be and be:sub(1, 200))
+
+  -- re-entrant lock: addModule inside withLock must not deadlock
+  local echoId
+  g:withLock(function() echoId = g:addModule("Echo", "E2") end)
+  check("addModule inside withLock is re-entrant", type(echoId) == "number" and echoId > 0 and g:module("E2") == echoId)
+  g:removeModule("E2")
+
+  -- loadModule: official organ.sunsynth (tiny, in assets/)
+  local organId, organErr = (function()
+    local ok, r = pcall(g.loadModule, g, "assets/organ.sunsynth", 0, 200, 0)
+    if ok then return r else return nil, r end
+  end)()
+  check("loadModule loads assets/organ.sunsynth", organId ~= nil and organId > 0, organErr or organId)
+  if organId then
+    -- rename may have kept the file's own name; refresh already happened
+    local oname
+    for _, m in ipairs(g:getModules()) do if m.index == organId then oname = m.name end end
+    check("loadModule module exists", oname ~= nil, oname)
+  end
+  check("loadModule of a missing file raises", (errmsg(g.loadModule, g, "assets/no_such_synth.sunsynth") or ""):find("could not load") ~= nil)
+  g:close()
+
+  -- buildGraph: a multi-module synth from scratch, no .sunvox file, must produce sound
+  local g2 = assert(sunvox.new())
+  local dup = errmsg(g2.buildGraph, g2, {
+    modules = { { name = "A", type = "Generator" }, { name = "a", type = "Filter" } },
+  })
+  check("buildGraph rejects duplicate names (case-insensitive)", dup and dup:find("duplicate"), dup)
+  local taken = errmsg(g2.buildGraph, g2, { modules = { { name = "Output", type = "Generator" } } })
+  check("buildGraph rejects the name Output", taken and (taken:find("Output") or taken:find("already exists")), taken)
+  local ids = g2:buildGraph({
+    modules = {
+      { name = "Tone", type = "Generator", x = -120, y = 0, ctls = {
+        Volume = 32768, Waveform = { 5, scaled = "real" },
+        Attack = { 0, scaled = "real" }, Release = { 0, scaled = "real" },
+      }},
+      { name = "OpenFlt", type = "Filter", x = 0, y = 0, ctls = { Freq = 32768, Resonance = 0 } },
+    },
+    routes = { { "Tone", "OpenFlt" }, { "OpenFlt", "Output" } },
+    ctls = { Tone = { Sustain = { 1, scaled = "real" } } },
+  })
+  check("buildGraph returns a name -> id map", ids and ids.Tone and ids.OpenFlt and ids.Tone ~= ids.OpenFlt, "")
+  check("buildGraph modules are wired Tone -> OpenFlt -> Output", (function()
+    local by = {}
+    for _, m in ipairs(g2:getModules()) do by[m.name] = m end
+    return by.Tone and by.Tone.outputs[1] == ids.OpenFlt and by.OpenFlt.outputs[1] == 0
+  end)())
+  -- connections alias + module-level ctl already applied: Tone is a sine, filter wide open
+  settle(0.2)
+  local silentG = rms(8)
+  check("empty graph is silent before a note", silentG < 1e-4, ("rms %.6f"):format(silentG))
+  g2:note("Tone", "A4", 0.9, nil, 1.0)
+  local heardG = rms(16)
+  check("buildGraph synth produces sound (no .sunvox file)", heardG > 0.01, ("rms %.4f"):format(heardG))
+  -- pitch check: 440 Hz sine
+  settle(0.15)
+  local fA4 = freqOf(capture(44100), 44100)
+  check("buildGraph Tone A4 is ~440 Hz", near(fA4, 440, 8), ("%.1f Hz"):format(fA4))
+  g2:allNotesOff(); g2:silence(); settle(0.3)
+  -- connections alias
+  local g3 = assert(sunvox.new())
+  g3:buildGraph({
+    modules = { { name = "Click", type = "Generator" } },
+    connections = { { "Click", 0 } },
+  })
+  check("buildGraph accepts `connections` as an alias of `routes`", (function()
+    for _, m in ipairs(g3:getModules()) do if m.name == "Click" then return m.outputs[1] == 0 end end
+  end)())
+  g2:close(); g3:close()
+
+  section("setTrackRange and activeTracks")
+  local gt = assert(sunvox.new({ trackFirst = 0, trackLast = 31 }))
+  check("sunvox.new({trackFirst=0, trackLast=31})", gt.trackFirst == 0 and gt.trackLast == 31)
+  check("setTrackRange rejects inverted / out-of-range values",
+    errmsg(gt.setTrackRange, gt, 5, 4) ~= nil
+    and errmsg(gt.setTrackRange, gt, -1, 5) ~= nil
+    and errmsg(gt.setTrackRange, gt, 0, 32) ~= nil
+    and errmsg(gt.setTrackRange, gt, 1.5, 3) ~= nil)
+  gt:setTrackRange(2, 4)
+  check("setTrackRange stores first/last", gt.trackFirst == 2 and gt.trackLast == 4)
+  -- need a generator to hold notes for bookkeeping (no audio assertion here)
+  gt:addModule("Generator", "T", 0, 0)
+  gt:connect("T", "Output")
+  check("activeTracks starts at 0", gt:activeTracks() == 0)
+  local t0 = gt:note("T", "C2", 0.55, 0)          -- explicit sustain on track 0 (outside the auto range)
+  check("note on explicit track 0 is counted", t0 == 0 and gt:activeTracks() == 1)
+  local a = gt:note("T", "C5", 0.8, nil, 0.25)
+  local b = gt:note("T", "E5", 0.8, nil, 0.25)
+  local c = gt:note("T", "G5", 0.8)
+  check("auto tracks stay inside setTrackRange 2..4", a == 2 and b == 3 and c == 4, tostring(a) .. "," .. tostring(b) .. "," .. tostring(c))
+  check("activeTracks counts sustained + auto + timed notes", gt:activeTracks() == 4, gt:activeTracks())
+  local d = gt:note("T", "B5")                     -- pool exhausted: steal oldest auto track (2)
+  check("range exhaustion steals the oldest auto track", d == 2, d)
+  check("stolen track still counts as one active note", gt:activeTracks() == 4, gt:activeTracks())
+  step(gt, 0.35)
+  -- timed notes on 3 (and maybe 2 if it wasn't stolen before timeout — 2 was retriggered without duration)
+  -- after 0.35s the 0.25s notes that were NOT stolen should have auto-off'd.
+  -- track 3 had E5 with 0.25s; track 4 had G5 with no duration (sustains); track 0 sustains; track 2 was retriggered without duration.
+  -- a (track 2) had 0.25s but was stolen by d (no duration) — still active.
+  -- b (track 3) 0.25s should be gone. So active = 3 (0, 2, 4)
+  check("auto note-off frees a timed track; sustained notes remain", gt:activeTracks() == 3, gt:activeTracks())
+  check("noteOff(module) releases the rest of that module", gt:noteOff("T") == 3 and gt:activeTracks() == 0)
+  gt:note("T", "C4", 1, 0)
+  gt:note("T", "E4", 1, 2)
+  check("two manual tracks counted", gt:activeTracks() == 2)
+  gt:allNotesOff()
+  check("allNotesOff clears activeTracks", gt:activeTracks() == 0)
+  gt:note("T", "C4", 1, 1)
+  gt:silence()
+  check("silence() clears activeTracks", gt:activeTracks() == 0)
+  gt:close()
+  -- restore nothing: we did not change the demo proj's track range
+
+  -- mute the demo project so the PoC smoke's audio isn't mixed with leftover demo sound
+  proj:allNotesOff(); proj:silence(); proj:stop(); proj:stop(); proj:volume(0); settle(0.3)
+
+  section("generative PoC smoke (examples/generative_poc/main.lua, offline)")
+  do
+    local pocPath = "examples/generative_poc/main.lua"
+    if not love.filesystem.getInfo(pocPath) then
+      print("SKIP: " .. pocPath .. " not in the game filesystem")
+    else
+      local envLove = setmetatable({
+        window = {
+          setTitle = function() end,
+          setMode = function() return true end,
+        },
+      }, { __index = love })
+      local env = setmetatable({
+        love = envLove,
+        sunvox = sunvox,
+        require = function(n)
+          if n == "sunvox" then return sunvox end
+          return require(n)
+        end,
+        print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+        type = type, pairs = pairs, ipairs = ipairs, select = select,
+        pcall = pcall, error = error, unpack = unpack, next = next,
+        math = math, string = string, table = table,
+      }, { __index = _G })
+      local chunk = assert(love.filesystem.load(pocPath))
+      setfenv(chunk, env)
+      chunk()
+      local created = {}
+      local origNew = sunvox.new
+      sunvox.new = function(...)
+        local pr, e = origNew(...)
+        if pr then created[#created + 1] = pr end
+        return pr, e
+      end
+      local okLoad, loadErr = pcall(envLove.load)
+      sunvox.new = origNew
+      check("PoC love.load succeeds against an already-offline engine", okLoad, loadErr)
+      if okLoad then
+        local function frame()
+          envLove.update(1 / 60)
+          return sunvox.render(math.floor(44100 / 60))
+        end
+        local heard, peak = 0, 0
+        local function listen(n)
+          for _ = 1, n do
+            local buf, sound = frame()
+            if sound then heard = heard + 1 end
+            if buf then
+              local frames = math.floor(44100 / 60)
+              for i = 0, frames * 2 - 1 do
+                local a = buf[i]
+                if a < 0 then a = -a end
+                if a > peak then peak = a end
+              end
+            end
+          end
+        end
+        listen(45)                                     -- drone already running
+        envLove.mousepressed(220, 180, 1)              -- beaconClick on G5
+        listen(30)
+        envLove.keypressed("space")                    -- shockwave
+        listen(30)
+        check("PoC smoke: beaconClick + shockwave + drone produce sound",
+          heard > 0 and peak > 0.001, ("heard %d blocks, peak %.4f"):format(heard, peak))
+      end
+      for _, pr in ipairs(created) do
+        pcall(function() pr:silence(); pr:close() end)
+      end
+      -- do not call envLove.quit(): we wrapped deinit so it only runs if the PoC started the engine
+    end
+  end
+  proj:volume(1)
+
+  section("radio: the 13-station wireless set (MetaModule)")
+  local rf = io.open(radioPath, "rb") or (love.filesystem.getInfo(radioPath) and true)
+  if not rf then print("SKIP: " .. radioPath .. " not found")
+  else
+    if type(rf) ~= "boolean" then rf:close() end
+    local radio, rerr = sunvox.load(radioPath)
+    check("radio project loads", radio ~= nil, rerr)
+    if radio then
+      local rm = radio:getModules()
+      local names = {}; for _, m in ipairs(rm) do names[#names + 1] = m.name .. ":" .. m.type end
+      print("radio modules: " .. table.concat(names, ", "))
+      local mm = radio:module("wireless set")
+      local ti, tname = radio:ctlIndex("WIRELESS SET", "Tuning")
+      check("Tuning found by name on the MetaModule (index 5, the app shows 6)", ti == 5 and tname == "Tuning", ti)
+      local tinfo = radio:ctlInfo("wireless set", "tuning")
+      check("Tuning range is 0..32768", tinfo.max == 32768 and tinfo.min == 0, tinfo.min .. ".." .. tinfo.max)
+      radio:playFromBeginning(); rms(20)
+      local levels = {}
+      for _, pos in ipairs({ 0, 6000, 16384, 26000, 32768 }) do
+        radio:ctl("WIRELESS SET", "Tuning", pos); settle(0.4)
+        levels[#levels + 1] = rms(20)
+        check(("Tuning %5d reads back"):format(pos), near(radio:getCtl("WIRELESS SET", "Tuning", 1), pos, 1), radio:getCtl("WIRELESS SET", "Tuning", 1))
+      end
+      local nonsilent = true; for _, l in ipairs(levels) do if l < 1e-4 then nonsilent = false end end
+      check("the radio makes sound at every dial position", nonsilent, table.concat((function() local t = {}; for i, l in ipairs(levels) do t[i] = ("%.4f"):format(l) end; return t end)(), " "))
+      local d0 = radio:getCtl("WIRELESS SET", 5, 1)
+      radio:ctlRamp("WIRELESS SET", "Tuning", 4000, 2.0, "smooth"); step(radio, 2.1)
+      check("dial ramp (spin) reaches the target on the MetaModule", near(radio:getCtl("WIRELESS SET", "Tuning", 1), 4000, 1) and d0 ~= 4000)
+      radio:close()
+    end
+  end
+
+  section("slots, GC cleanup, deinit")
+  local held = {}
+  for i = 1, sunvox.MAX_SLOTS - 1 do
+    local pr, perr = sunvox.new()
+    if pr then held[#held + 1] = pr else check("open slot " .. i, false, perr) end
+  end
+  -- 'proj' holds slot 0 already; so we got MAX-1 new ones
+  check("opens every slot the engine has", #held == sunvox.MAX_SLOTS - 1, #held)
+  local np, nerr2 = sunvox.new()
+  check("slot exhaustion: nil + clear message", np == nil and nerr2:find("slots are in use") ~= nil, nerr2)
+  held[1]:close()
+  check("close() frees a slot for reuse", sunvox.new() ~= nil)
+  collectgarbage(); collectgarbage()
+  for i = #held, 2, -1 do held[i] = nil end
+  held = nil
+  collectgarbage(); collectgarbage()
+  local reopened = {}
+  for _ = 1, sunvox.MAX_SLOTS - 1 do local pr = sunvox.new(); if pr then reopened[#reopened + 1] = pr end end
+  check("GC cleanup: dropped projects give their slots back", #reopened == sunvox.MAX_SLOTS - 1, #reopened)
+  for _, pr in ipairs(reopened) do pr:close() end
+  reopened = nil
+  local c1 = proj
+  check("method on a closed project raises", (function() local x = sunvox.new(); x:close(); return (errmsg(x.play, x) or ""):find("closed") ~= nil end)())
+
+  -- a project from before deinit must not close slots of the next session when its finalizer runs
+  local old = assert(sunvox.load(DEMO))
+  local oldSlot = old.slot
+  proj:close()
+  check("deinit() returns true", sunvox.deinit() == true)
+  check("isInitialized false after deinit", sunvox.isInitialized() == false)
+  check("deinit twice is harmless", sunvox.deinit() == true)
+  check("load after deinit: nil + message", (select(2, sunvox.load(DEMO)) or ""):find("not initialised") ~= nil)
+  check("re-init works", sunvox.init{ offline = true } == true)
+  local fresh0 = assert(sunvox.load(DEMO))
+  local fresh = assert(sunvox.load(DEMO))                          -- takes the very slot number `old` had
+  check("new session reuses the old slot number", fresh.slot == oldSlot, fresh.slot .. " vs " .. oldSlot)
+  old = nil; collectgarbage(); collectgarbage(); collectgarbage()
+  check("stale finalizer did not close the new session's slot", fresh:lengthLines() == 64 and fresh:module("lead") == 1)
+  fresh:note("LEAD", "C5"); check("...and it still plays", rms(8) > 0.005)
+  fresh:close(); fresh0:close()
+
+  section("globals")
+  check("no global reads of undeclared names, no global writes (strict env)", #violations == 0, table.concat(violations, "; "))
+  local after, leaked = snapshotG(), {}
+  for k in pairs(after) do if not before[k] then leaked[#leaked + 1] = tostring(k) end end
+  check("_G has no new keys after exercising the whole API", #leaked == 0, table.concat(leaked, ","))
+
+  section("second instance after deinit (cdef redefinition is tolerated)")
+  sunvox.deinit()
+  package.loaded["sunvox"] = nil
+  local lib2 = require("sunvox")
+  check("a second copy of the module loads in the same state", type(lib2) == "table" and lib2 ~= sunvox)
+  check("...and initialises", lib2.init{ offline = true } == true)
+  local q2 = lib2.load(DEMO); check("...and loads a project", q2 ~= nil and q2:lengthLines() == 64)
+  if q2 then q2:close() end
+  lib2.deinit()
+
+  return T.finish(ctx)
+end
+
+function T.finish(ctx)
+  print(("\n%d checks, %d failed"):format(#results, failures))
+  local out = os.getenv("SUNVOX_TEST_OUT")
+  if out then
+    local f = io.open(out .. "/results.txt", "w")
+    if f then
+      for _, r in ipairs(results) do f:write(("%s  %s%s\n"):format(r.ok and "PASS" or "FAIL", r.name, r.detail and ("   [" .. tostring(r.detail) .. "]") or "")) end
+      f:write(("\n%d checks, %d failed\n"):format(#results, failures)); f:close()
+    end
+  end
+  return failures
+end
+
+-- every sv_* function in the 2.1.4d header (checked against the loaded library)
+T.expectedFunctions = {}
+for w in ([[sv_init sv_deinit sv_get_sample_rate sv_update_input sv_audio_callback sv_audio_callback2 sv_open_slot sv_close_slot
+sv_lock_slot sv_unlock_slot sv_load sv_load_from_memory sv_save sv_save_to_memory sv_play sv_play_from_beginning sv_stop sv_pause
+sv_resume sv_sync_resume sv_set_autostop sv_get_autostop sv_end_of_song sv_rewind sv_volume sv_set_event_t sv_send_event
+sv_get_current_line sv_get_current_line2 sv_get_current_signal_level sv_get_song_name sv_set_song_name sv_get_base_version
+sv_get_song_bpm sv_get_song_tpl sv_get_song_length_frames sv_get_song_length_lines sv_get_time_map sv_new_module sv_remove_module
+sv_connect_module sv_disconnect_module sv_load_module sv_load_module_from_memory sv_sampler_load sv_sampler_load_from_memory
+sv_sampler_par sv_metamodule_load sv_metamodule_load_from_memory sv_vplayer_load sv_vplayer_load_from_memory
+sv_get_number_of_modules sv_find_module sv_get_module_flags sv_get_module_inputs sv_get_module_outputs sv_get_module_type
+sv_get_module_name sv_set_module_name sv_get_module_xy sv_set_module_xy sv_get_module_color sv_set_module_color
+sv_get_module_finetune sv_set_module_finetune sv_set_module_relnote sv_get_module_scope2 sv_module_curve
+sv_get_number_of_module_ctls sv_get_module_ctl_name sv_get_module_ctl_value sv_set_module_ctl_value sv_get_module_ctl_min
+sv_get_module_ctl_max sv_get_module_ctl_offset sv_get_module_ctl_type sv_get_module_ctl_group sv_new_pattern sv_remove_pattern
+sv_get_number_of_patterns sv_find_pattern sv_get_pattern_x sv_get_pattern_y sv_set_pattern_xy sv_get_pattern_tracks
+sv_get_pattern_lines sv_set_pattern_size sv_get_pattern_name sv_set_pattern_name sv_get_pattern_data sv_set_pattern_event
+sv_get_pattern_event sv_pattern_mute sv_get_ticks sv_get_ticks_per_second sv_get_log]]):gmatch("%S+") do
+  T.expectedFunctions[#T.expectedFunctions + 1] = w
+end
+
+return T
