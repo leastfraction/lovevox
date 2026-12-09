@@ -1,5 +1,5 @@
 -- main.lua — Interactive Generative Audio PoC using sunvox.lua (LOVE 11.x)
--- Run from the love_sunvox folder:  love examples/generative_poc
+-- Run from the lovevox folder:  love examples/generative_poc
 -- Builds the synth graph in Lua (no .sunvox file) with proj:buildGraph.
 
 -- When this folder is the game root, sunvox.lua and libs/ live in the parent directory.

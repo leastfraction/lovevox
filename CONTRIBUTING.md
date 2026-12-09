@@ -2,7 +2,7 @@
 
 lovevox is a Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI), plus a later workbench app. The aim is SunVox and LÖVE tools that non-coders can use. They are tuned for a dream-like point-and-click game and kept general.
 
-The project is described as a library for LÖVE 11.5. Wording does not say that LÖVE endorses, backs, or is affiliated with lovevox.
+lovevox is an independent library for LÖVE 11.5; it is not affiliated with or endorsed by the LÖVE project.
 
 Jason owns the project and approves merges. Beckett reviews pull requests. If this document and the code disagree, Beckett reconciles them before the convention changes.
 

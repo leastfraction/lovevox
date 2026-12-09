@@ -45,7 +45,7 @@ for bar, ch in enumerate(chords):
         sv.sv_set_pattern_event(S, pat, tr, bar * 16, n(nm, octv), 0, pad + 1, 0, 0)
         sv.sv_set_pattern_event(S, pat, tr, bar * 16 + 14, 128, 0, pad + 1, 0, 0)
 sv.sv_unlock_slot(S)
-sv.sv_set_song_name(S, b"love_sunvox demo")
+sv.sv_set_song_name(S, b"lovevox demo")
 os.makedirs(os.path.dirname(out), exist_ok=True)
 assert sv.sv_save(S, out.encode()) == 0
 print("wrote", out, os.path.getsize(out), "bytes; modules: LEAD=%d PAD=%d FILTER=%d DIST=%d VERB=%d" % (lead, pad, filt, dist, verb))
