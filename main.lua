@@ -1,5 +1,5 @@
 io.stdout:setvbuf("no")
--- love_sunvox demo: clickable regions driving a SunVox project through sunvox.lua.
+-- lovevox demo: clickable regions driving a SunVox project through sunvox.lua.
 --   NOTES        click a key  -> one-off note on LEAD (auto track, auto note-off)
 --   DISTORTION   click        -> DIST.Power swells up and falls back (ctlPulse)
 --   FILTER       drag         -> FILTER.Freq follows the mouse, smoothed (ctlRamp)
@@ -146,7 +146,7 @@ local function bar(x, y, w, h, v, col)
 end
 
 function love.draw()
-  love.graphics.setFont(fonts.l); love.graphics.setColor(0.96, 0.96, 0.98); love.graphics.print("love_sunvox", 40, 18)
+  love.graphics.setFont(fonts.l); love.graphics.setColor(0.96, 0.96, 0.98); love.graphics.print("lovevox", 40, 18)
   love.graphics.setFont(fonts.s); love.graphics.setColor(0.6, 0.62, 0.7)
   love.graphics.print("SunVox " .. (sunvox.isInitialized() and sunvox.getVersion() or "?") .. " engine in-process, no MIDI, no OSC.  " ..
     (status ~= "" and status or "real-time audio"), 42, 54)

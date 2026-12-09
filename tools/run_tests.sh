@@ -20,7 +20,7 @@ SUNVOX_TEST_OUT=$OUT run "$LOVE" "$ROOT" --test 2>&1 | filter | tee "$OUT/test_l
 cp "$OUT/results.txt" "$OUT/results_folder.txt" 2>/dev/null; [ "$s" -eq 0 ] || fail=1
 
 echo; echo "== (2) zipped .love: the binary must be copied into the save directory first"
-SAVE=${XDG_DATA_HOME:-$HOME/.local/share}/love/love_sunvox
+SAVE=${XDG_DATA_HOME:-$HOME/.local/share}/love/lovevox
 rm -rf "$SAVE/sunvox_lib"
 T=$(mktemp -d); (cd "$ROOT" && python3 -m zipfile -c "$T/game.love" main.lua conf.lua sunvox.lua assets libs tests examples)
 SUNVOX_EXPECT_COPY=1 SUNVOX_TEST_OUT=$OUT run "$LOVE" "$T/game.love" --test 2>&1 | filter | tee "$OUT/test_log_zip.txt" | grep -E "FAIL|checks,|Error|error:|zipped" ; s=${PIPESTATUS[0]}
@@ -31,7 +31,7 @@ rm -rf "$T"; rm -f "$OUT/results.txt"
 echo; echo "== (3) real-time smoke test (audio device needed)"
 RT=$(mktemp -d); cp "$ROOT/sunvox.lua" "$RT/"; cp -r "$ROOT/libs" "$ROOT/assets" "$RT/"
 cat > "$RT/conf.lua" <<'LUA'
-function love.conf(t) t.window = nil t.modules.window = false t.modules.graphics = false t.modules.audio = false t.modules.sound = false t.identity = "love_sunvox_rt" end
+function love.conf(t) t.window = nil t.modules.window = false t.modules.graphics = false t.modules.audio = false t.modules.sound = false t.identity = "lovevox_rt" end
 LUA
 cat > "$RT/main.lua" <<'LUA'
 local sunvox = require("sunvox")

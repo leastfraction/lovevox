@@ -1,5 +1,5 @@
 function love.conf(t)
-  t.identity = "love_sunvox_generative_poc"
+  t.identity = "lovevox_generative_poc"
   t.version = "11.5"
   t.window.title = "SunVox Interactive Generative Audio PoC"
   t.window.width = 800

@@ -38,7 +38,7 @@ function love.quit()         sunvox.deinit() end
 ```
 sunvox.lua              the library (single file; require("sunvox"))
 libs/<platform>/<arch>/ the official 2.1.4d binaries, 13 platform builds, 15 MB   (libs/README.md)
-licenses/               SunVox Library licence + SunDog/FLAC/Tremor texts (must ship with games) + lib_sunvox MIT + moonvox MIT
+licenses/               SunVox Library licence + SunDog/FLAC/Tremor texts (must ship with games) + devrgn.txt, libogg.txt, libvorbis.txt, dr_mp3.txt + lib_sunvox MIT + moonvox MIT
 main.lua, conf.lua      demo: clickable regions (note, distortion swell, filter drag, and the radio's Tuning dial)
 examples/generative_poc/  interactive generative example (no .sunvox file; built with proj:buildGraph)
 assets/demo.sunvox      tiny project the demo/tests use (built by tools/build_demo_sunvox.py with sv.py)
@@ -62,6 +62,8 @@ In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not 
 
 Zipped `.love` / fused exe: a DLL cannot be loaded from inside a zip, so the matching binary is copied to the save
 directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`, refreshed when the size differs) and loaded from there.
+
+The LÖVE save identity is `lovevox` (`t.identity` in `conf.lua`). The generative example uses `lovevox_generative_poc`. The save directory follows that identity, so a binary copied for an older identity is left behind and the next launch copies it again under the new one.
 
 ## API overview
 

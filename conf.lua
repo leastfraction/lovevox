@@ -1,7 +1,7 @@
 function love.conf(t)
-  t.identity = "love_sunvox"
+  t.identity = "lovevox"
   t.version = "11.5"
-  t.window.title = "love_sunvox demo - SunVox bindings for LOVE"
+  t.window.title = "lovevox demo - SunVox bindings for LOVE"
   t.window.width = 960
   t.window.height = 600
   t.window.msaa = 2
