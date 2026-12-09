@@ -1,4 +1,4 @@
-# lovevox
+<img width="621" height="574" alt="Neon Pixel Lovevox Badge_export" src="https://github.com/user-attachments/assets/632cb595-6b3e-425f-ae57-088284c5a945" />
 
 A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI), in one file. **v0.1** is a pre-release of library version **1.1.0** (`sunvox.VERSION`). lovevox is an independent project for LÖVE 11.5.
 
