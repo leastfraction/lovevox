@@ -1,1 +1,296 @@
 # lovevox
+
+A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI), in one file. **v0.1** is a pre-release of library version **1.1.0** (`sunvox.VERSION`). lovevox is an independent project for LÖVE 11.5.
+
+`sunvox.lua` binds the official **SunVox Library 2.1.4d** (all 96 `sv_*` functions) and adds a small, game-oriented
+layer on top: projects as objects, modules and controllers **by name**, notes with automatic track allocation,
+**controller ramps** (a click can swell instead of jump), a tiny **event registry**, and a **graph builder** so a
+whole synth patch can live as a plain Lua table (or mod data) with no `.sunvox` file.
+
+**No MIDI, no OSC.** The engine runs inside your game's process; the game talks to it with function calls (`sv_send_event`,
+`sv_set_module_ctl_value`): no ports, no drivers, no latency to speak of.
+
+Contributor conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Planned v1.2 work is listed, without dates, in [ROADMAP.md](ROADMAP.md). The test suite runs on Linux x64. The other builds in `libs/` are unmodified upstream binaries and are not executed by those tests.
+
+## Quick start
+
+```lua
+local sunvox = require("sunvox")
+
+function love.load()
+  assert(sunvox.init())                                   -- picks libs/<platform>/<arch>/sunvox.dll|so|dylib
+  song = assert(sunvox.load("assets/demo.sunvox"))
+  song:playFromBeginning()
+
+  song:define("itemClicked", {                            -- name a game event once...
+    { module = "LEAD", note = "C5", vel = 0.9, duration = 0.3 },                              -- a one-off note
+    { module = "DIST", ctl = "Power", to = 28000, ramp = 0.2, back = 1.5, curve = "smooth" }, -- swell up, fall back
+  })
+end
+function love.mousepressed() song:trigger("itemClicked") end  -- ...fire it from anywhere
+function love.update(dt)     sunvox.update(dt) end            -- advances ramps / timers / auto note-offs
+function love.draw()         sunvox.drawCredit(8, 570, 600) end -- "Powered by SunVox" (licence requirement)
+function love.quit()         sunvox.deinit() end
+```
+
+## What is in the box
+
+```
+sunvox.lua              the library (single file; require("sunvox"))
+libs/<platform>/<arch>/ the official 2.1.4d binaries, 13 platform builds, 15 MB   (libs/README.md)
+licenses/               SunVox Library licence + SunDog/FLAC/Tremor texts (must ship with games) + lib_sunvox MIT + moonvox MIT
+main.lua, conf.lua      demo: clickable regions (note, distortion swell, filter drag, and the radio's Tuning dial)
+examples/generative_poc/  interactive generative example (no .sunvox file; built with proj:buildGraph)
+assets/demo.sunvox      tiny project the demo/tests use (built by tools/build_demo_sunvox.py with sv.py)
+assets/radio/wireless_set13_am.sunvox   the 13-station AM radio MetaModule (slot 1 in the demo)
+assets/organ.sunsynth   tiny official instrument, used by loadModule tests
+tests/selftest.lua      the self-test suite;  tools/run_tests.sh runs it (folder, zipped .love, real-time smoke test)
+screens/demo_screenshot.png
+```
+
+Run the demo: `love .` (add `--offline` if you have no audio device: everything still works, silently).
+Keys: click/drag on the regions; `space` toggles the radio power; `d` dumps the project's modules.
+
+The generative example (a mouse-steered hostile, clickable beacons, a 16th-note sequencer, all driving a
+Lua-built synth graph): from this folder, `love examples/generative_poc`.
+
+## Installing in your game
+
+Copy `sunvox.lua`, `libs/` (only the platforms you ship) and `licenses/` into your game. `require("sunvox")` finds
+`libs/` next to it (also when the module lives in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`).
+In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required).
+
+Zipped `.love` / fused exe: a DLL cannot be loaded from inside a zip, so the matching binary is copied to the save
+directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`, refreshed when the size differs) and loaded from there.
+
+## Licence
+
+The bindings (`sunvox.lua`, `main.lua`, the tests and the tools) are under the MIT licence in the root `LICENSE`. That licence does not cover the binaries in `libs/`. The notices that already ship are listed in `licenses/README.txt`.
+
+**TODO (open — not decided in this pre-release):** How this README and the root `LICENSE` describe the terms of the bundled SunVox binaries in `libs/`, beyond the notes already in `LICENSE` and `licenses/`, is still being settled. Do not add new wording for those terms here.
+
+The credit line in [Credits](#credits) is required. Keep it visible in your documentation or credits. `sunvox.drawCredit()` draws it.
+
+## API overview
+
+Everything lives on the module table (`sunvox.*`) or on a **Project** object (`proj:*`, one engine slot each).
+Errors for *programmer mistakes* (unknown module/controller, bad note name, bad arguments) are Lua errors with a message
+that lists the valid choices; *runtime failures* (init, load) return `nil, message`.
+
+### Engine
+
+| call | notes |
+|---|---|
+| `sunvox.init(opts)` → `true` \| `nil, err` | `opts`: `freq`=44100, `channels`=2, `config` (sv_init string, e.g. `"buffer=1024"`), `flags` (list of `"NO_DEBUG_OUTPUT"`, `"OFFLINE"`, `"AUDIO_INT16"`, `"AUDIO_FLOAT32"`, `"ONE_THREAD"` or a number; default `NO_DEBUG_OUTPUT`), `debug=true` (keep the engine's console output), `offline=true` (= OFFLINE + AUDIO_FLOAT32 + ONE_THREAD: no audio device, you pull the audio), `libpath` / `libdir` (where the binary is) |
+| `sunvox.deinit()` | closes every project and the engine. Call it in `love.quit`. Idempotent; `init` may follow. A GC sentinel also calls it when the Lua state closes |
+| `sunvox.update(dt)` | once per frame: advances all projects' ramps, timers and auto note-offs |
+| `sunvox.load(source [, {force=true}])` → `proj` \| `nil, err` | `source`: a path (LÖVE filesystem first, so it works inside a `.love`; otherwise an OS path), the bytes of a `.sunvox` as a string, or a LÖVE `Data`/`FileData`. The engine "loads" any junk without complaint, so the `SVOX` header is checked first (`force` skips that) |
+| `sunvox.new([opts])` | empty project, for `proj:buildGraph` / `addModule` or the raw `sv_*` API. `opts.trackFirst` / `opts.trackLast` set the auto-note track range (default 8..31; pass `0, 31` to use every track) |
+| `sunvox.render(frames)` → `buffer, notSilent` | offline mode: pull `frames` of audio (interleaved stereo `float[]`, or `int16_t[]` with `AUDIO_INT16`); the buffer is reused. `sunvox.audioCallback(buf, frames, latency, ticks)` is the raw form |
+| `sunvox.raw()` | the ffi namespace with every `sv_*` function (`sunvox.raw().sv_get_time_map(...)`); slot = `proj.slot` |
+| `sunvox.getVersion()` `getSampleRate()` `getLog(n)` `getTicks()` `isInitialized()` `libraryPath()` | `libraryPath()` → path, how it was found, list of everything tried |
+| `sunvox.platform()` | `{platform, arch, file, rel}` e.g. `linux/x64/sunvox.so` |
+| `sunvox.credit()` / `sunvox.drawCredit(x, y, width, align)` | the "Powered by SunVox" text / draw it with `love.graphics.printf` |
+| `sunvox.MAX_SLOTS` (16), `MAX_TRACKS` (32), constants `NOTE_OFF`, `ALL_NOTES_OFF`, `CLEAN_SYNTHS`, `SET_PITCH`... | |
+
+### Project: transport and info
+
+`proj:play()`, `playFromBeginning()` (alias `play_from_beginning`), `stop()` (1st call stops, 2nd resets the engine to
+standby), `pause()`, `resume()`, `rewind(line)`, `isPlaying()`, `endOfSong()`, `setAutostop(bool)` / `getAutostop()`,
+`volume([v])` (0..1 where 1 = 100 %; returns the previous value; no argument just reads),
+`currentLine([fine])`, `signalLevel([channel])` (0..1), `name()`, `setName(s)`, `bpm()`, `tpl()`, `lengthLines()`,
+`lengthFrames()`, `lengthSeconds()`, `save(path)`, `saveToString()`, `close()`, `isClosed()`.
+**Locking:** `lock()`, `unlock()`, `withLock(fn, ...)` (unlocks even if `fn` errors).
+
+### Modules and controllers by name
+
+- `proj:module(nameOrNumber)` → module number. Exact name, then case-insensitive; numbers are validated. Cached (a miss
+  rebuilds the cache once before failing; `proj:refresh()` forgets it after you add/remove modules via the raw API).
+- `proj:ctlIndex(module, ctl)` → ctl index, resolved name, module number. Controller names: exact, then
+  case-insensitive, then a **unique** case-insensitive prefix (`"pow"` → `Power`). Errors list what exists:
+  `controller 'Cutoff' not found on module 'FILTER'. Controllers (index 'name'; SunVox's app shows index+1): 0 'Volume', 1 'Freq', ...`
+- `proj:ctl(module, ctl, value, {scaled=})` → the integer sent. Sets a controller **now** (`sv_set_module_ctl_value`) and
+  cancels a ramp running on it. `scaled`: `1` (default; also `"norm"`) = 0..32768 across the whole range; `0` (`"real"`)
+  = the controller's own units; `2` (`"display"`) = the value the SunVox app shows. Enum controllers (Waveform, Type...) take their real number in
+  every mode.
+- `proj:ctlNorm(module, ctl, 0..1)`, `proj:getCtl(module, ctl [, scaled])`, `proj:ctlInfo(module, ctl)` →
+  `{module, index, appNumber, name, type="normal"|"enum", min, max, displayMin, displayMax, offset, group, value, scaled, display}`.
+
+### Notes
+
+Notes go to **generator** modules via `sv_send_event`. A note sounds until its note-off.
+
+- `proj:note(module, note, vel, track, duration)` → track used. `note`: `"C5"`, `"F#3"`, `"Bb4"`, tracker style `"A-4"`, or
+  1..127 (**61 = C5**, 1 = C0). `vel`: 0..1 (nil = the module's default; sent as SunVox's 1..129). `track`: nil = automatic
+  (round-robin over `proj.trackFirst..proj.trackLast`, default **8..31**, steals the longest-held note when all are busy;
+  change with `proj:setTrackRange(first, last)` or `sunvox.new({ trackFirst = 0, trackLast = 31 })`).
+  `duration`: seconds until an automatic note-off (driven by `sunvox.update`).
+- `proj:activeTracks()` → how many tracks currently have a note started by `proj:note()` (sustaining or waiting for auto note-off).
+  `noteOff` / `allNotesOff` / `silence` clear them, including a held note on an explicit track such as `proj:note("Drone", "C2", 0.55, 0)`.
+- `proj:noteOff(module, note, track)`: `(module, note)` releases the notes you started with that name; `(module)` all of that
+  module's; `()` everything `note()` has started; `(module, nil, track)` an explicit track. Returns how many it sent.
+- `proj:allNotesOff()` (NOTECMD_ALL_NOTES_OFF: also stops notes started by the song's own patterns), `proj:silence()`
+  (CLEAN_SYNTHS: cuts reverb/echo tails dead).
+- `proj:noteFreq(module, hz, vel, track, duration)`, `proj:bend(track, hz [, module])` (NOTECMD_SET_PITCH: exact Hz on a playing note).
+- `proj:send(track, note, vel, module, ctl, ctlVal)`: the raw `sv_send_event` (module is 0-based here, +1 is added for you).
+
+### Ramps, pulses, timers
+
+- `proj:ctlRamp(module, ctl, target, seconds, curve, {scaled=, from=, onDone=})`: glide to `target`. Updated from
+  `sunvox.update(dt)` (or `proj:update(dt)` if you do not use the former; never both). `curve`: `nil`/`"linear"`, `"smooth"`
+  (= `"ease"`), `"smoother"`, `"in"`, `"out"`, `"inout"`, `"sine"`, or `function(t) -> 0..1`; add your own to `sunvox.curves`.
+  A new ramp replaces the old one on that controller and starts from where it had got to. `seconds <= 0` = immediate.
+- `proj:ctlPulse(module, ctl, peak, rise, fall, curve, {scaled=, hold=, base=, fallCurve=, onDone=})`: swell up to
+  `peak`, optionally hold, fall back to where it started. Re-triggering mid-swell still returns to the *original* value
+  unless you change it with `setBase`.
+- `proj:setBase(module, ctl, value, {scaled=})` (alias: `proj:ctl(..., { base = true })`): if a pulse is running on that
+  controller, update its *return* target without clobbering the swell in flight (and, mid-fall, retarget the fall);
+  if no pulse is running, set the controller immediately. Use this for continuous game parameters (e.g. danger)
+  that must coexist with one-shot filter swells.
+- `proj:ctlCancel(module, ctl)`, `ctlCancelAll()`, `isRamping([module, ctl])`.
+- `proj:after(seconds, fn)` → id, `proj:cancelTimer(id)`: timers on the project's update clock (`proj.clock`).
+
+### Graph builder
+
+Build a synth patch in Lua, with no `.sunvox` file. `addModule` / `connect` / `disconnect` / `removeModule` /
+`loadModule` all lock the slot automatically (and are safe to nest inside `withLock` or `buildGraph`). `"Output"`
+(any case) always resolves to module 0.
+
+```lua
+local proj = assert(sunvox.new())
+local ids = proj:buildGraph({
+  modules = {
+    { name = "Drone", type = "Analog generator", x = -200, y = -100,
+      ctls = { Volume = 11000, Waveform = { 2, scaled = "real" } } },
+    { name = "MainFilter", type = "Filter", ctls = { Freq = 3500, Resonance = 9000 } },
+    -- { name = "Pad", file = "assets/organ.sunsynth", x = 0, y = 80 },  -- or `sunsynth =`
+  },
+  routes = { { "Drone", "MainFilter" }, { "MainFilter", "Output" } },  -- `connections` is an alias
+  ctls = { Drone = { Attack = 4000 } },   -- optional; also a list of { module=, ctl=, value= }
+})
+-- ids.Drone, ids.MainFilter are module numbers
+proj:note("Drone", "C2", 0.55, 0)
+```
+
+- `proj:addModule(type, name, x, y, z)` → module id. Type names are case-insensitive official SunVox 2.1.4 names
+  (`"Analog generator"`, `"Generator"`, `"FM"`, `"Filter"`, `"Filter Pro"`, `"Echo"`, `"Reverb"`, `"Distortion"`,
+  `"Sampler"`, `"Vorbis player"`, `"MetaModule"`, `"MultiCtl"`, ... — the full list is `sunvox.MODULE_TYPES`).
+  A bad type raises an error that lists them all.
+- `proj:loadModule(pathOrData, x, y, z)` → module id. Path (LÖVE filesystem or OS), raw `.sunsynth` bytes, or a LÖVE `Data`.
+- `proj:connect(src, dst)` / `proj:disconnect(src, dst)` — names or ids, including `"Output"` / `0`.
+- `proj:removeModule(nameOrId)` — refuses to remove Output (module 0).
+- `proj:buildGraph(spec)` — creates every module and wires them inside **one** `withLock`, refreshes the name cache
+  once, then applies controllers. Duplicate names (including a clash with an existing module) fail immediately.
+
+### Events
+
+```lua
+proj:on("name", function(proj, ...) end)     -- free-form; returns the function
+proj:off("name" [, fn])
+proj:define("name", { <action>, <action>, module = "default module" })   -- declarative
+proj:undefine("name")
+proj:trigger("name", ...)                    -- runs the on() handlers, then the actions; returns how many ran
+proj:eventNames()
+```
+
+Action keys (any value may be a `function(proj, ...triggerArgs)` that returns it):
+
+| key | meaning |
+|---|---|
+| `module` | module name/number (or put `module = ...` on the list as a default) |
+| `note` or `freq` (Hz), `vel`, `track`, `duration` | a note (see `proj:note` / `noteFreq`) |
+| `off` | note name to release (or `true` = all of that module's) |
+| `ctl`, plus `value` or `to`, `scaled` | set a controller now |
+| `ramp` (seconds), `curve`, `from` | ...or glide to it |
+| `back` (seconds), `hold` | ...and return to the starting value afterwards (a pulse) |
+| `play` (`true` = from the beginning, `"continue"`), `stop`, `rewind`, `volume` | transport |
+| `fn` | `function(proj, ...)` |
+| `delay` | seconds before this action runs |
+
+`define` validates names and keys immediately, so typos fail at load time, not at the first click.
+
+### Pitch and note helpers
+
+`sunvox.noteNumber("C5")` → 61, `noteName(61)` → `"C5"`, `noteToFreq(n)`, `freqToNote(hz)` (fractional), `pitchToFreq(p)`,
+`freqToPitch(hz)`, `noteToPitch(n)`, `pitchToNote(p)` (SunVox pitch: 0 = highest, 30720 = C0, 256 per semitone),
+`unpackXY(v)` → x, y and `unpackFinetune(v)` → finetune, relativeNote (the packed values `sv_get_module_xy` / `_finetune`
+return; moonvox's versions of these returned nothing).
+
+### Inspector
+
+`proj:getModules()` → list of `{index, name, type, generator, effect, mute, solo, bypass, x, y, color, finetune, relnote,
+ctlCount, inputs, outputs}`; `proj:getCtls(module)` → list of `ctlInfo` tables; `proj:dump([module])` → text (with a module
+name it also lists every controller: index, app number, range, current values); `proj:printModules([module])`.
+Press `d` in the demo, or call `print(proj:dump("FILTER"))`.
+
+## Gotchas
+
+1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored
+   value on any module, so effects (Filter, Distortion, Reverb) are driven with `ctl`/`ctlRamp`, never with notes. A one-off
+   sound is `note`; "distortion goes up" is `ctl`.
+2. **Notes you send never end by themselves.** Patterns inside a `.sunvox` carry their own note-offs; `proj:note` does
+   not, so give it a `duration`, or call `noteOff`. (Generators with *Sustain* ring on until released; *Release* sets the tail.)
+   Stopping the song does not release your notes: `allNotesOff()` or `silence()`.
+3. **Tracks are shared by the whole project, not per module.** A track is one voice: two modules cannot sound on the same
+   track, and a note-off on a track silences whatever plays there, including a pattern's note. Automatic notes use tracks
+   8..31 so they stay clear of the low tracks song patterns use (change with `proj:setTrackRange` or `proj.trackFirst`/`trackLast`). Tracks 32 and above are silently dead.
+4. **0..32768 is a *normalised* range and is quantised.** `ctl` defaults to `scaled=1`: 0..32768 spread over the
+   controller's real range. A controller with 256 real steps (Distortion *Power*) has only 256 distinct values, so what you read back can differ from what you set by up to one
+   real step (128 scaled units; Filter *Freq*, 14000 steps, about 2). Use `{scaled=0}` for exact real numbers (e.g. `Waveform = 5`) and `{scaled=2}` for what the app displays
+   (controllers with an offset, such as *Panning*, show -128..128 while storing 0..256). The MultiCtl "Value" and MetaModule "Tuning" are genuinely 0..32768.
+5. **The app numbers controllers from 1, the API from 0.** The MetaModule's *Tuning* is `ctl 5` here and `06` in the SunVox app;
+   a MultiCtl's *Value* is `0` here, `01` in the app. By name you never need to care (`proj:ctl("WIRELESS SET", "Tuning", x)`);
+   error messages and `dump()` show both numbers.
+6. **Writes are asynchronous.** `ctl`/`note` queue an event that the audio thread applies at the next audio block, so
+   `getCtl` straight after `ctl` can still return the old value (in real-time mode that is a buffer's worth, normally a few
+   ms). Ramps account for this (they start from the value they last wrote). Offline mode applies them at the next `render`.
+7. **Threads and locking.** In real-time mode SunVox runs its own audio thread. Setting/reading controllers and sending events
+   is safe from the main thread without locking. Anything that changes structure (`sv_new_module`, `sv_connect_module`,
+   `sv_remove_module`, new patterns...) must run between `proj:lock()` and `proj:unlock()` (or in `proj:withLock(fn)`), and call
+   `proj:refresh()` afterwards so cached module/controller names are rebuilt. (`addModule` / `connect` / `buildGraph`
+   lock and refresh for you.) `sunvox.update` and all the helpers here
+   are meant for the **main thread**; do not drive one slot from LÖVE threads without locking. `ONE_THREAD` (implied by `offline=true`) means you
+   pull the audio in the same thread that edits the project: then no locking is needed at all.
+8. **Always `sunvox.deinit()` in `love.quit`.** It closes the slots and the audio stream cleanly. (If you forget, a GC
+   sentinel does it when the Lua state closes, and a dropped `Project` closes its own slot when collected, but do not rely on
+   either for timing.) After an error screen the engine keeps playing until the process ends.
+9. **16 slots** is the engine's limit, not ours (moonvox capped itself at 4). `sunvox.load`/`new` forces a GC before giving up
+   and says so when all are busy. Each slot is a complete engine instance with its own modules, mixed together at the output.
+10. **`ffi.load` needs a real file.** Zipped games work because the binary is copied to the save directory; if you ever see
+    "Could not load the SunVox library", `sunvox.libraryPath()` lists every path tried and why it failed.
+    The binary must match the process: a 32-bit LÖVE needs `x86`, a 64-bit one `x64`/`arm64`.
+11. **Load = any bytes succeed.** The engine returns success for junk, so `sunvox.load` checks the `SVOX` header itself.
+12. Modules with duplicate names resolve to the first; use the number for the others. Names are matched exactly, then
+    case-insensitively.
+13. **Credit line.** The SunVox licence requires "Powered by SunVox (modular synth & tracker) Copyright (c) 2008 - 2026, Alexander
+    Zolotov <nightradio@gmail.com>, WarmPlace.ru" in your documentation/credits, and the `licenses/*.txt` files. `sunvox.drawCredit()` draws it.
+14. `volume` is 0..1 here (SunVox's 0..256 divided by 256). `vel` is 0..1 here (SunVox's 1..129).
+15. `proj:update(dt)` and `sunvox.update(dt)` both advance time: call exactly one of them.
+
+## Tests
+
+From the repository root:
+
+```bash
+bash tools/run_tests.sh
+```
+
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `217 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+
+1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
+   scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,
+   the event registry, locking, loading from path/string/Data, the radio MetaModule's Tuning, 16-slot exhaustion, GC slot
+   cleanup, `deinit`/re-`init` (including a stale finalizer from the previous session), a **strict globals** pass
+   (`sunvox.lua` runs in an environment that records any global read/write, and `_G` is diffed), and a second copy of the
+   module loading in the same Lua state;
+2. the same suite from a zipped `.love` (checks the binary was copied into the save directory);
+3. a real-time `sv_init` smoke test (skipped without an audio device).
+
+## Credits
+
+Powered by SunVox (modular synth & tracker). Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru.
+
+That line is required in the documentation or credits of a product that uses the SunVox library. `sunvox.credit()` returns it and `sunvox.drawCredit()` draws it. Ship the texts in `licenses/` with the game (see `licenses/README.txt`).
+
+The platform table, the copy-to-save-directory trick and the GC-based slot cleanup come from
+[moonvox](https://github.com/9912/moonvox) by megagrump (MIT).
