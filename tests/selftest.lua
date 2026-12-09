@@ -756,9 +756,10 @@ function T.run(ctx)
     end
     return out
   end
-  -- One AUDIO_SLICE (64) is the render quantum. Tick rounding and the generator's
-  -- first non-zero sample add a little; the suite's worst miss is inside this bound.
-  local tol = sunvox.AUDIO_SLICE + 32
+  -- The engine commits a timestamp at the start of the next AUDIO_SLICE (16 frames)
+  -- once out_time reaches that tick, and the click is first audible one sample later.
+  -- Lateness is therefore at most one slice plus that sample.
+  local tol = sunvox.AUDIO_SLICE + 1
   local savedVol = proj:volume(0)
   local irregular = { 0.005, 0.033, 0.070 }
 
@@ -884,6 +885,69 @@ function T.run(ctx)
   cf:stop()
   song:stop(); song:stop()
   proj:volume(savedVol)
+
+  local filt = assert(sunvox.new())
+  filt:buildGraph({
+    modules = {{ name = "F", type = "Filter" }},
+    routes = {{ "F", "Output" }},
+  })
+  local cc = assert(clockMod.new(filt, { bpm = 120, lpb = 4, lookahead = 0.05 }))
+  cc:start()
+  cc:at(0, { module = "F", ctl = "Freq", value = 7000, scaled = 0 })
+  runFrames(cc, { 0.02 }, 0.12)
+  cc:stop()
+  local freqReal = filt:getCtl("F", "Freq", 0)
+  check("clock ctl scaled=0 reaches the real Filter Freq", near(freqReal, 7000, 1), freqReal)
+  filt:close()
+
+  local function lateCalls(mode)
+    local p = assert(sunvox.new())
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05, late = mode }))
+    c0:start()
+    c0:update(1.0)
+    local called = false
+    c0:at(0, function() called = true end)
+    c0:update(0.02)
+    c0:stop()
+    p:close()
+    return called
+  end
+  check("late=keep still runs a callback whose time already passed", lateCalls("keep") == true)
+  check("late=drop skips a callback whose time already passed", lateCalls("drop") == false)
+
+  local sim = 0
+  local tps = tonumber(sunvox.getTicksPerSecond())
+  local rtProj = clickProject()
+  local rtc = assert(clockMod.new(rtProj, {
+    bpm = 120, lpb = 4, lookahead = 0.2,
+    ticks = function() return math.floor(sim * tps + 0.5) end,
+  }))
+  rtc:start()
+  rtc:every("beat", { module = "Click", note = "C5", vel = 1, track = 0 })
+  local dts = { 0.005, 0.033, 0.070, 0.011, 0.028, 0.016 }
+  for n = 1, 80 do
+    local dt = dts[(n - 1) % #dts + 1]
+    sim = sim + dt
+    rtc:update(dt)
+  end
+  rtc:stop()
+  local beatTicks = {}
+  for _, s in ipairs(rtc._stamps) do
+    local k = s.time / 0.5
+    if math.abs(k - math.floor(k + 0.5)) < 1e-6 then
+      beatTicks[#beatTicks + 1] = s.tick
+    end
+  end
+  local gapOk, worstGap = #beatTicks >= 4, 0
+  for i = 2, #beatTicks do
+    local gapMs = (beatTicks[i] - beatTicks[i - 1]) / tps * 1000
+    local errMs = math.abs(gapMs - 500)
+    if errMs > worstGap then worstGap = errMs end
+    if errMs > 0.05 then gapOk = false end
+  end
+  check("real-time stamps stay on the beat across uneven dt", gapOk,
+    ("%d beats, worst gap error %.3f ms"):format(#beatTicks, worstGap))
+  rtProj:close()
 
   package.loaded["lib.sunvox"] = sunvox
   local vendored = loadStrict("sunvox/clock.lua", "lib.sunvox.clock")

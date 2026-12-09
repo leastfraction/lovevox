@@ -67,7 +67,7 @@ local lib = {
   LIB_VERSION = "2.1.4d",                -- the SunVox Library build this file and libs/ were made for
   MAX_SLOTS   = 16,                      -- the engine accepts slots 0..15
   MAX_TRACKS  = 32,                      -- sv_send_event tracks 0..31 sound; higher ones are silently dead
-  AUDIO_SLICE = 64,                      -- offline render slice used while a clock owns the timeline
+  AUDIO_SLICE = 16,                      -- offline render slice while a clock owns the timeline
   CREDIT = "Powered by SunVox (modular synth & tracker)\n" ..
            "Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru",
   -- note commands (sv_send_event "note" argument)

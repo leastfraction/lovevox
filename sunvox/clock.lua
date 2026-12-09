@@ -199,20 +199,30 @@ local function validateAction(action, fn)
   end
 end
 
-function Clock:_tickFor(seconds)
-  if self.offline then
-    local sample = math.floor(seconds * self.sr + 1e-9)
-    if sample < 0 then sample = 0 end
-    return u32(self.origin + math.floor(sample * self.tps / self.sr + 1e-9))
+function Clock:_readTicks()
+  if self.tickSource then return self.tickSource() end
+  local raw = sunvox.raw()
+  if not raw then return 0 end
+  return tonumber(raw.sv_get_ticks()) or 0
+end
+
+-- Real-time stamps use the tick counter read after `seconds` advances, so the
+-- tick and the musical time describe the same instant. Pairing the new tick
+-- with the pre-update time lands about one dt late and the gap follows dt.
+function Clock:_tickFor(eventSeconds)
+  if self.tickSource or not self.offline then
+    local ahead = eventSeconds - self.seconds - self.latency
+    return u32(self.frameTicks + math.floor(ahead * self.tps + 0.5))
   end
-  local ahead = seconds - self.frameStart - self.latency
-  if ahead < 0 then ahead = 0 end
-  return u32(self.frameTicks + math.floor(ahead * self.tps + 0.5))
+  local sample = math.floor(eventSeconds * self.sr + 1e-9)
+  if sample < 0 then sample = 0 end
+  return u32(self.origin + math.floor(sample * self.tps / self.sr + 1e-9))
 end
 
 function Clock:_withTimestamp(seconds, fn)
   local raw = sunvox.raw()
   local tick = tickArg(self:_tickFor(seconds))
+  self._stamps[#self._stamps + 1] = { time = seconds, tick = u32(self:_tickFor(seconds)) }
   local rc = raw.sv_set_event_t(self.project.slot, 1, tick)
   if rc ~= 0 then
     raw.sv_set_event_t(self.project.slot, 0, 0)
@@ -224,11 +234,6 @@ function Clock:_withTimestamp(seconds, fn)
     error(a, 0)
   end
   return a, b
-end
-
-local function rawSendCtl(self, moduleIndex, track, ctlIndex, value)
-  local rc = sunvox.raw().sv_send_event(self.project.slot, track, 0, 0, moduleIndex + 1, (ctlIndex + 1) * 256, value)
-  return rc == 0
 end
 
 function Clock:_playAction(ev)
@@ -270,14 +275,10 @@ function Clock:_playAction(ev)
       if type(value) ~= "number" then
         error("clock action controller '" .. tostring(action.ctl) .. "' needs value= or to=", 0)
       end
-      local c, _, m = self.project:ctlIndex(action.module, action.ctl)
-      local v = math.floor(value + 0.5)
-      local scaled = action.scaled
-      if scaled == nil then scaled = 1 end
-      if scaled ~= 0 and scaled ~= "real" then v = math.max(0, math.min(32768, v)) end
-      if not rawSendCtl(self, m, track or ev.firedTrack or 0, c, v) then
-        return nil, "sv_send_event failed for controller '" .. tostring(action.ctl) .. "'"
-      end
+      -- proj:ctl converts scaled=0/1/2 the way the engine does, then sv_send_event
+      -- (which only accepts the 0..32768 pattern value) runs under the timestamp.
+      local sent, cerr = self.project:ctl(action.module, action.ctl, value, { scaled = action.scaled })
+      if sent == nil then return nil, cerr end
     end
     return true
   end
@@ -350,16 +351,36 @@ function Clock:_purge()
   self.events = keep
 end
 
+function Clock:_skipStale(ev)
+  if self.late ~= "drop" then return false end
+  if ev.time >= self.frameStart - 1e-9 then return false end
+  if ev.kind == "every" then
+    local guard = 0
+    while ev.time < self.frameStart - 1e-9 and guard < 100000 do
+      ev.step = ev.step + 1
+      ev.beat = ev.beat + ev.stepBeats
+      ev.time = self:_secondsAt(ev.beat)
+      guard = guard + 1
+    end
+    return false
+  end
+  ev.sent = true
+  return true
+end
+
 function Clock:_dispatch()
-  local n = 0
-  while n < clock.MAX_EVENTS_PER_UPDATE do
+  local n, guard = 0, 0
+  while n < clock.MAX_EVENTS_PER_UPDATE and guard < 100000 do
+    guard = guard + 1
     local ev = self:_nextDue()
     if not ev then break end
-    local ok, err = self:_fire(ev)
-    if not ok then return nil, err end
-    n = n + 1
+    if not self:_skipStale(ev) and self:_due(ev) then
+      local ok, err = self:_fire(ev)
+      if not ok then return nil, err end
+      n = n + 1
+    end
   end
-  if n > 0 then self:_purge() end
+  self:_purge()
   return true
 end
 
@@ -409,7 +430,8 @@ function Clock:every(subdivision, action)
   })
 end
 
---- Drop a handle from at / quantize / every, including a paired note-off.
+--- Drop a handle from at / quantize / every, including a paired note-off that has not been sent yet.
+--- Once the event has been handed to SunVox, cancel cannot pull it back.
 function Clock:cancel(handle)
   if type(handle) ~= "table" or handle.id == nil then
     error("clock:cancel(handle): expected a handle from at, quantize, or every", 2)
@@ -450,7 +472,15 @@ function Clock:start()
     self.frameTicks = tonumber(sunvox.raw().sv_get_ticks()) or 0
     self.frameStart = self.seconds
   end
-  if self.offline and not self.follow then installSource(self) end
+  if self.offline and not self.tickSource then
+    if self.follow then
+      local sec = self:_songSeconds()
+      self.seconds = sec
+      self.audioSamples = math.floor(sec * self.sr + 1e-9)
+      self.schedSamples = self.audioSamples
+    end
+    installSource(self)
+  end
   return true
 end
 
@@ -498,19 +528,20 @@ function Clock:update(dt)
   dt = dt or 0
   if type(dt) ~= "number" then error("clock:update(dt): dt must be a number", 2) end
   if dt ~= dt or dt < 0 then dt = 0 end
+  self.frameStart = self.seconds
   if self.follow then
     self.seconds = self:_songSeconds()
-    self.frameStart = self.seconds
+  elseif self.tickSource or not self.offline then
+    self.seconds = self.seconds + dt
   else
-    self.frameStart = self.seconds
     self.sampleAcc = self.sampleAcc + dt * self.sr
     local frames = math.floor(self.sampleAcc)
     self.sampleAcc = self.sampleAcc - frames
     self.schedSamples = self.schedSamples + frames
     self.seconds = self.schedSamples / self.sr
   end
-  if not self.offline then
-    self.frameTicks = tonumber(sunvox.raw().sv_get_ticks()) or self.frameTicks or 0
+  if self.tickSource or not self.offline then
+    self.frameTicks = self:_readTicks()
   end
   return self:_dispatch()
 end
@@ -519,6 +550,11 @@ end
 --- opts.bpm, opts.lpb (lines per beat), opts.beatsPerBar (default 4),
 --- opts.lookahead (seconds, default 0.1), opts.follow (track the song playhead),
 --- opts.latency (seconds of output buffer to compensate in real time; default 0).
+--- opts.late: "keep" (default) still fires events whose time already passed before this
+--- frame (catch-up). "drop" skips those stale notes and function callbacks. Events that
+--- fall inside the current dt are delivered either way.
+--- opts.ticks: function() -> tick counter, instead of sv_get_ticks. Used for a simulated
+--- real-time clock. When set, stamps use that counter rather than the offline sample map.
 --- bpm and lpb default to the project's bpm and 24/tpl.
 function clock.new(project, opts)
   if type(project) ~= "table" or project.slot == nil then
@@ -554,6 +590,13 @@ function clock.new(project, opts)
   if type(latency) ~= "number" or latency < 0 then
     error(("clock.new: latency must be a number >= 0, got %s"):format(tostring(latency)), 2)
   end
+  local late = opts.late or "keep"
+  if late ~= "keep" and late ~= "drop" then
+    error(("clock.new: late must be \"keep\" or \"drop\", got %s"):format(tostring(late)), 2)
+  end
+  if opts.ticks ~= nil and type(opts.ticks) ~= "function" then
+    error("clock.new: ticks must be a function() -> tick count", 2)
+  end
   if not sunvox.raw() then return nil, "clock.new: sunvox is not initialised" end
   local tps = tonumber(sunvox.raw().sv_get_ticks_per_second())
   if not tps or tps <= 0 then return nil, "clock.new: sv_get_ticks_per_second returned " .. tostring(tps) end
@@ -565,6 +608,8 @@ function clock.new(project, opts)
     lookahead = lookahead,
     follow = opts.follow and true or false,
     latency = latency,
+    late = late,
+    tickSource = opts.ticks,
     offline = sunvox.isOffline(),
     sr = sunvox.getSampleRate() or 44100,
     tps = tps,
@@ -579,6 +624,7 @@ function clock.new(project, opts)
     audioSamples = 0,
     running = false,
     events = {},
+    _stamps = {},
     _id = 0,
     _installed = false,
   }, Clock)
