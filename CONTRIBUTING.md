@@ -6,6 +6,8 @@ lovevox is an independent library for LÖVE 11.5; it is not affiliated with or e
 
 Jason owns the project and approves merges. Beckett reviews pull requests. If this document and the code disagree, Beckett reconciles them before the convention changes.
 
+Developed with Grok Bot and Cursor/Grok Build agents.
+
 ## 1. Purpose and licence
 
 - The library code is MIT. The root `LICENSE` covers `sunvox.lua`, `main.lua`, the tests and the tools. The moonvox (megagrump) MIT notice is in `licenses/moonvox-MIT.txt` and is reproduced in the header of `sunvox.lua`.
