@@ -793,6 +793,22 @@ function T.run(ctx)
   end)())
   click:close()
 
+  -- Unstamped proj:ctl is queued at the live wall tick. Before the fix this
+  -- failed whenever wall ticks were past ORIGIN.
+  local primed = clickProject()
+  local cp = assert(clockMod.new(primed, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+  primed:ctl("Click", "Volume", 32768)
+  cp:start()
+  cp:at(1, { module = "Click", note = "C5", vel = 1, track = 0 })
+  local primedHeard = runFrames(cp, { 0.02 }, 1.0)
+  cp:stop()
+  local primedOn = findOnsets(primedHeard)
+  local primedAt = math.floor(0.5 * 44100)
+  check("unstamped ctl before start: note within " .. tol .. " samples",
+    primedOn[1] ~= nil and math.abs(primedOn[1] - primedAt) <= tol,
+    primedOn[1] and ("err " .. (primedOn[1] - primedAt) .. " samples") or "no onset")
+  primed:close()
+
   local q = clickProject()
   local cq = assert(clockMod.new(q, { bpm = 120, lpb = 4, beatsPerBar = 4, lookahead = 0.1 }))
   cq:start()

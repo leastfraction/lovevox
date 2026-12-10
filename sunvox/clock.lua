@@ -2,13 +2,26 @@
 --- require("sunvox.clock") from the repo root. A vendored copy loaded as
 --- require("lib.sunvox.clock") attaches to require("lib.sunvox") instead.
 --
--- Time source. Offline, the clock does not use sv_get_ticks() (that counter is wall-clock
--- time and barely moves while render() runs). It owns a synthetic tick origin and advances
--- the audio callback's out_time by samples * ticksPerSecond / sampleRate as sunvox.render
--- pulls audio. One musical second is sampleRate samples and ticksPerSecond ticks (50000
--- on the 2.1.4d build here; read at runtime). Real-time mode stamps events with
--- sv_get_ticks() plus the seconds until the event. sv_set_event_t(slot, 1, 0) means
--- "as soon as possible", not tick 0, so the origin is never zero.
+-- Time source. Offline, the clock does not follow sv_get_ticks() while rendering.
+-- That counter is wall time: unix seconds * ticksPerSecond, mod 2^32, so it wraps
+-- about every 23.86 h and barely moves during render(). The clock owns a synthetic
+-- tick origin and advances the audio callback's out_time by
+-- samples * ticksPerSecond / sampleRate as sunvox.render pulls audio. One musical
+-- second is sampleRate samples and ticksPerSecond ticks (50000 on the 2.1.4d
+-- build here; read at runtime). _tickFor and the audio time source both add the
+-- rendered sample position to self.origin.
+--
+-- An event with no timestamp (proj:ctl, including the ctl writes in buildGraph)
+-- is stamped by SunVox with the wall tick at the send. The engine orders its
+-- queue by the signed 32-bit difference of ticks. When the offline origin is
+-- behind that wall tick, the pending event sits in the future and blocks every
+-- later clock event, so no notes play. That is about half of every wrap. An
+-- offline clock without opts.ticks therefore sets its origin in start() to
+-- u32(sv_get_ticks() + 2^30), or 1 if that is 0. 2^30 ticks is about six hours,
+-- which keeps wall-stamped events in the past of the offline timeline. Tick 0
+-- means "as soon as possible", not the start of the timeline. clock.ORIGIN is
+-- only the initial value, used until that start(). Real-time mode stamps events
+-- with sv_get_ticks() plus the seconds until the event.
 --
 -- Ticks are uint32 and wrap. Differences use modular arithmetic.
 --
@@ -37,8 +50,8 @@ local clock = {
   TICKS_PER_BEAT = 24,          -- SunVox: one beat is 24 ticks; tpl is ticks per line
   DEFAULT_LOOKAHEAD = 0.1,
   MAX_EVENTS_PER_UPDATE = 64,
-  -- sv_set_event_t(..., 0) means "unspecified / as soon as possible", so the timeline
-  -- starts well clear of tick 0.
+  -- Initial / fallback origin only. Offline start() without opts.ticks replaces
+  -- this with the live wall tick plus 2^30 (~6 h). See the time-source note above.
   ORIGIN = 100000000,
 }
 local SUBDIVISION_LIST = "'bar', 'beat', 'line', '1/4', '1/8', '1/16', or a positive number of beats"
@@ -478,6 +491,11 @@ function Clock:start()
     self.frameStart = self.seconds
   end
   if self.offline and not self.tickSource then
+    -- Wall-stamped events sit at sv_get_ticks(). Stay 2^30 ticks (~6 h) ahead so
+    -- they are already in the past. Tick 0 means "as soon as possible".
+    local wall = tonumber(sunvox.raw().sv_get_ticks()) or 0
+    self.origin = u32(wall + 2 ^ 30)
+    if self.origin == 0 then self.origin = 1 end
     if self.follow then
       local sec = self:_songSeconds()
       self.seconds = sec
