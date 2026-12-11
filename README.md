@@ -61,7 +61,9 @@ Copy `sunvox.lua`, `libs/` (only the platforms you ship) and `licenses/` into yo
 In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required).
 
 Zipped `.love` / fused exe: a DLL cannot be loaded from inside a zip, so the matching binary is copied to the save
-directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`, refreshed when the size differs) and loaded from there.
+directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`) and loaded from there. The copy is compared by SHA-256 content,
+not size, written to a `.part` file and renamed into place, and checked after writing; a copy that fails is never
+loaded. Any loaded library must export every function lovevox needs, and `init` refuses a runtime older than 2.1.
 
 The LÖVE save identity is `lovevox` (`t.identity` in `conf.lua`). The generative example uses `lovevox_generative_poc`. The save directory follows that identity, so a binary copied for an older identity is left behind and the next launch copies it again under the new one. Builds from before the rename used the identity `love_sunvox`: its save folder (for example `%APPDATA%\LOVE\love_sunvox` on Windows, `~/.local/share/love/love_sunvox` on Linux, `~/Library/Application Support/LOVE/love_sunvox` on macOS) only holds that old copy of the binary and can be deleted.
 
@@ -80,7 +82,7 @@ that lists the valid choices; *runtime failures* (init, load) return `nil, messa
 | `sunvox.update(dt)` | once per frame: advances all projects' ramps, timers and auto note-offs |
 | `sunvox.load(source [, {force=true}])` → `proj` \| `nil, err` | `source`: a path (LÖVE filesystem first, so it works inside a `.love`; otherwise an OS path), the bytes of a `.sunvox` as a string, or a LÖVE `Data`/`FileData`. The engine "loads" any junk without complaint, so the `SVOX` header is checked first (`force` skips that) |
 | `sunvox.new([opts])` | empty project, for `proj:buildGraph` / `addModule` or the raw `sv_*` API. `opts.trackFirst` / `opts.trackLast` set the auto-note track range (default 8..31; pass `0, 31` to use every track) |
-| `sunvox.render(frames)` → `buffer, notSilent` | offline mode: pull `frames` of audio (interleaved stereo `float[]`, or `int16_t[]` with `AUDIO_INT16`); the buffer is reused within a session (a new `init` always gets a new one). Needs an initialised offline engine. `sunvox.audioCallback(buf, frames, latency, ticks)` is the raw form (`nil, err` if the engine is not initialised) |
+| `sunvox.render(frames)` → `buffer, notSilent` | offline mode: pull `frames` of audio (interleaved stereo `float[]`, or `int16_t[]` with `AUDIO_INT16`); the buffer is reused within a session (a new `init` always gets a new one). Needs an initialised offline engine. `frames` must be an integer 0..`sunvox.MAX_RENDER_FRAMES` (2^22). `sunvox.audioCallback(buf, frames, latency, ticks)` is the raw form (`nil, err` if the engine is not initialised) |
 | `sunvox.raw()` | the ffi namespace with every `sv_*` function (`sunvox.raw().sv_get_time_map(...)`); slot = `proj.slot` |
 | `sunvox.getVersion()` `getSampleRate()` `getLog(n)` `getTicks()` `isInitialized()` `libraryPath()` | `libraryPath()` → path, how it was found, list of everything tried |
 | `sunvox.platform()` | `{platform, arch, file, rel}` e.g. `linux/x64/sunvox.so` |
@@ -93,7 +95,7 @@ that lists the valid choices; *runtime failures* (init, load) return `nil, messa
 standby), `pause()`, `resume()`, `rewind(line)`, `isPlaying()`, `endOfSong()`, `setAutostop(bool)` / `getAutostop()`,
 `volume([v])` (0..1 where 1 = 100 %; returns the previous value; no argument just reads),
 `currentLine([fine])`, `signalLevel([channel])` (0..1), `name()`, `setName(s)`, `bpm()`, `tpl()`, `lengthLines()`,
-`lengthFrames()`, `lengthSeconds()`, `save(path)`, `saveToString()`, `close()`, `isClosed()`.
+`lengthFrames()`, `lengthSeconds()`, `save(path)`, `saveToString()`, `close()` (→ `true`, or `nil, err` if the engine refuses; the project then stays open), `isClosed()`.
 **Locking:** `lock()` → `true` | `nil, err`; `unlock()` → `true`, `false` when nothing is locked (no engine call), `nil, err` if the engine refuses; `withLock(fn, ...)` returns all of `fn`'s results (nils included), does not run `fn` if the lock fails (`nil, err`), unlocks even if `fn` errors, and returns `nil, err` if the final unlock fails. `close()` inside `withLock` is allowed. `saveToString()` → string | `nil, err`; on Windows it goes through a temporary file in the save directory (`sunvox_tmp/`, deleted straight away; `init` also sweeps any left there by a crash) so the DLL's memory block never has to be freed across C runtimes.
 
 ### Modules and controllers by name
@@ -122,10 +124,18 @@ Notes go to **generator** modules via `sv_send_event`. A note sounds until its n
 - `proj:activeTracks()` → how many tracks currently have a note started by `proj:note()` (sustaining or waiting for auto note-off).
   `noteOff` / `allNotesOff` / `silence` clear them, including a held note on an explicit track such as `proj:note("Drone", "C2", 0.55, 0)`.
 - `proj:noteOff(module, note, track)`: `(module, note)` releases the notes you started with that name; `(module)` all of that
-  module's; `()` everything `note()` has started; `(module, nil, track)` an explicit track. Returns how many it sent.
+  module's; `()` everything `note()` has started; `(module, nil, track)` an explicit track. Returns how many it sent,
+  or `nil, err` if the engine refused one (those notes stay tracked, so you can retry).
 - `proj:allNotesOff()` (NOTECMD_ALL_NOTES_OFF: also stops notes started by the song's own patterns), `proj:silence()`
-  (CLEAN_SYNTHS: cuts reverb/echo tails dead).
+  (CLEAN_SYNTHS: cuts reverb/echo tails dead). Both return `true`, or `nil, err` (note records kept).
 - `proj:noteFreq(module, hz, vel, track, duration)`, `proj:bend(track, hz [, module])` (NOTECMD_SET_PITCH: exact Hz on a playing note).
+  `bend` returns `true` or `nil, err`; if the bend fails, `noteFreq` returns `nil, err, track` (the note is playing at the nearest semitone).
+
+Numbers that reach the engine are checked first: NaN, infinity, non-positive frequencies, fractional frame counts or
+tracks, and tracks outside 0..31 raise an error naming the function and argument (`render`, `audioCallback`, the
+pitch helpers, `note`, `noteOff`, `bend`, `noteFreq`, `send`, `after`, `ctl`, `setBase`, `ctlRamp`, `ctlPulse`,
+`volume`, `rewind`, `addModule`/`loadModule` coordinates, and the clock). They also raise on negative `volume`, `ctlRamp` seconds, `ctlPulse` rise/fall/hold and `note` duration, and on a `signalLevel` channel above 1. A controller write the engine refuses is not
+remembered, and a ramp only completes (and runs `onDone`) once its final value has been written.
 - `proj:send(track, note, vel, module, ctl, ctlVal)`: the raw `sv_send_event` (module is 0-based here, +1 is added for you).
 
 ### Ramps, pulses, timers
@@ -177,7 +187,10 @@ proj:note("Drone", "C2", 0.55, 0)
 - `proj:connect(src, dst)` / `proj:disconnect(src, dst)` — names or ids, including `"Output"` / `0`.
 - `proj:removeModule(nameOrId)` — refuses to remove Output (module 0). Cancels that module's ramps, pulses, note records, auto note-offs and pulse holds, so a module created later with the same id is not touched by them. Timers you scheduled yourself with `after()` are left alone.
 - `proj:buildGraph(spec)` — creates every module and wires them inside **one** `withLock`, refreshes the name cache
-  once, then applies controllers. Duplicate names (including a clash with an existing module) fail immediately.
+  once, then applies controllers. Duplicate names (including a clash with an existing module), routes to unknown
+  modules, bad coordinates and unreadable files fail before anything is created; files are read before the lock.
+  If construction fails later (the engine refuses a module, a link or a controller), the modules it created and the
+  links it added are removed and the error is raised, so a corrected spec can be retried with the same names.
 
 ### Events
 
@@ -222,7 +235,7 @@ Press `d` in the demo, or call `print(proj:dump("FILTER"))`.
 
 ### Lookahead clock
 
-`sunvox/clock.lua`, loaded with `require("sunvox.clock")`. It queues notes a short window ahead of time and stamps them with `sv_set_event_t`, so they stay on the grid when `love.update` jitters. `sunvox.lua` is unchanged for existing callers. Offline, a running clock (including follow mode) makes `sunvox.render` pull audio in `sunvox.AUDIO_SLICE` (16) sample blocks and drives `out_time` from the samples rendered, not from `sv_get_ticks()` (that counter is wall-clock time). `setAudioTimeSource` holds one function. Every running offline clock shares it: the first to start installs a timeline, later ones join it, and stopping a clock only removes it from that timeline; the last one to stop clears the source, and only if it is still the one the clocks installed (`sunvox.getAudioTimeSource()` returns the current one). Your own render loop should not install a source while offline clocks run. `sunvox.setAudioSlice(n)` sets the slice length (default 16). SunVox applies a timestamp at the start of the next slice once `out_time` reaches that tick, and the click is first audible one sample later, so the tolerance is one slice plus that sample (17 samples at the default, about 0.4 ms at 44100 Hz). A slice of 64 widens that to about 65 samples and makes fewer callbacks. On this machine, 8 seconds of a one-generator clock took 3.2–3.7 ms at slice 16 (about 0.04% of real time) and 1.3–1.6 ms at slice 64 (about 0.02%), so 16 used about 2.4× the wall time. A heavier project on a slower machine was measured at 3.5% of real time versus 2.3% (about half again as long). The ratio depends on how much work sits inside each callback; the default stays 16. One second of music is `sampleRate` samples and `sv_get_ticks_per_second()` ticks. Real-time stamps use `sv_get_ticks()` read at the same instant as the clock's musical time (pass `opts.ticks` to substitute a counter). Pass `opts.latency` (seconds) to compensate for a known output buffer. The default latency is 0.
+`sunvox/clock.lua`, loaded with `require("sunvox.clock")`. It queues notes a short window ahead of time and stamps them with `sv_set_event_t`, so they stay on the grid when `love.update` jitters. `sunvox.lua` is unchanged for existing callers. Offline, a running clock (including follow mode) makes `sunvox.render` pull audio in `sunvox.AUDIO_SLICE` (16) sample blocks and drives `out_time` from the samples rendered, not from `sv_get_ticks()` (that counter is wall-clock time). `setAudioTimeSource` holds one function. Every running offline clock shares it: the first to start installs a timeline, later ones join it, and stopping a clock only removes it from that timeline; the last one to stop clears the source, and only if it is still the one the clocks installed (`sunvox.getAudioTimeSource()` returns the current one). Your own render loop should not install a source while offline clocks run. If the timeline is reset under a running clock (`sunvox.deinit`, or another source installed), that clock's next `update` returns `nil, err` and the clock stops; `start()` puts it on a fresh timeline. `sunvox.setAudioSlice(n)` sets the slice length (default 16). SunVox applies a timestamp at the start of the next slice once `out_time` reaches that tick, and the click is first audible one sample later, so the tolerance is one slice plus that sample (17 samples at the default, about 0.4 ms at 44100 Hz). A slice of 64 widens that to about 65 samples and makes fewer callbacks. On this machine, 8 seconds of a one-generator clock took 3.2–3.7 ms at slice 16 (about 0.04% of real time) and 1.3–1.6 ms at slice 64 (about 0.02%), so 16 used about 2.4× the wall time. A heavier project on a slower machine was measured at 3.5% of real time versus 2.3% (about half again as long). The ratio depends on how much work sits inside each callback; the default stays 16. One second of music is `sampleRate` samples and `sv_get_ticks_per_second()` ticks. Real-time stamps use `sv_get_ticks()` read at the same instant as the clock's musical time (pass `opts.ticks` to substitute a counter). Pass `opts.latency` (seconds) to compensate for a known output buffer. The default latency is 0.
 
 ```lua
 local clock = require("sunvox.clock")
@@ -235,7 +248,7 @@ function love.update(dt)
 end
 ```
 
-`c:at(beat, action)` and `c:quantize(subdivision, action)` take an event table (`module`, `note` or `freq`, `vel`, `track`, `duration`, `ctl`, `value`, `scaled`) or a function. `scaled` matches `proj:ctl` (`0` real, `1` the default 0..32768, `2` the SunVox app's display value). Functions run on the first frame that reaches their time, as `fn(step, time)`. Timestamped notes are sent once they fall inside the lookahead window. `c:every` repeats. `c:cancel(handle)` drops the event only if it has not yet been handed to SunVox; a note already stamped still sounds, and its note-off (from `duration`) is kept so it still ends. A note-off releases only the note it was armed for: if a newer note has taken that track by then, the off does nothing (the older note ends when the newer one starts on the track). A controller action calls `proj:ctl` when it is dispatched, so any ramp on that controller stops then, up to one lookahead before the stamped value is applied. `c:setBpm(bpm)` retimes future beats from now, without moving what already played; pending note-offs keep their note-on time plus `duration` (seconds). A stall catches up (up to 64 events per update). `opts.late = "drop"` skips notes and callbacks whose time already passed before that frame, but never note-offs; the default `"keep"` still fires them. `c:now()`, `c:position()` (bar and beat are 1-based, line is 0-based), `c:barProgress()`, `c:beatProgress()`. `beatsToSeconds`, `linesToSeconds`, and `secondsToBeats` are methods and plain functions (`clock.beatsToSeconds(beats, bpm)` needs no project).
+`c:at(beat, action)` and `c:quantize(subdivision, action)` take an event table (`module`, `note` or `freq`, `vel`, `track`, `duration`, `ctl`, `value`, `scaled`) or a function. `scaled` matches `proj:ctl` (`0` real, `1` the default 0..32768, `2` the SunVox app's display value). Functions run on the first frame that reaches their time, as `fn(step, time)`. Timestamped notes are sent once they fall inside the lookahead window. `c:every` repeats. `c:cancel(handle)` drops the event only if it has not yet been handed to SunVox; a note already stamped still sounds, and its note-off (from `duration`) is kept so it still ends. A note-off releases only the note it was armed for. When a later clock event is about to reuse or release that track, a pending note-off due at or before it is sent first, so the older note still ends on time and the newer one is untouched. A one-shot event with `off=` is a release too: `cancel` keeps it (and returns `false`), and `late = "drop"` never skips it; cancelling an `every` with `off=` stops the repeat. A controller action calls `proj:ctl` when it is dispatched, so any ramp on that controller stops then, up to one lookahead before the stamped value is applied. `c:setBpm(bpm)` retimes future beats from now, without moving what already played; pending note-offs keep their note-on time plus `duration` (seconds). A stall catches up (up to 64 events per update). `opts.late = "drop"` skips notes and callbacks whose time already passed before that frame, but never note-offs or `off=` actions (a stale repeating `off=` fires once, late); the default `"keep"` still fires them. `c:now()`, `c:position()` (bar and beat are 1-based, line is 0-based), `c:barProgress()`, `c:beatProgress()`. `beatsToSeconds`, `linesToSeconds`, and `secondsToBeats` are methods and plain functions (`clock.beatsToSeconds(beats, bpm)` needs no project).
 
 Vendored layout: `lib/sunvox.lua` plus `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. The clock requires whichever module name it was loaded under. See `examples/clock_metronome` (`love examples/clock_metronome`, or `--offline`).
 
@@ -291,7 +304,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `299 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `358 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

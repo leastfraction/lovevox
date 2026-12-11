@@ -1120,6 +1120,83 @@ function T.run(ctx)
       ("%d onsets: %s (expect %d, %d)"):format(#ons2, table.concat(ons2, ","), eB, eA))
     pA:close(); pB:close()
   end
+
+  -- R3 clock carry-overs: explicit off= is protected, pending offs are flushed before track reuse, timeline reset
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05, late = "drop" }))
+    c0:start()
+    c0:at(0, { module = "Click", note = "C5", vel = 1, track = 4 })
+    c0:at(0.02, { module = "Click", off = true, track = 4 })           -- 0.01 s
+    for _ = 1, clockMod.MAX_EVENTS_PER_UPDATE + 6 do c0:at(0.01, function() end) end
+    c0:update(0.02)
+    local onSent = p._tracks[4] ~= nil
+    c0:update(0.02); c0:update(0.02)
+    c0:stop()
+    check("late=drop never drops an overdue explicit off= action", onSent and p._tracks[4] == nil,
+      onSent and "track 4 still held" or "note-on was not sent")
+    p:close()
+  end
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05 }))
+    c0:start()
+    c0:at(0, { module = "Click", note = "C5", vel = 1, track = 5 })
+    local h = c0:at(1, { module = "Click", off = true, track = 5 })    -- 0.5 s
+    runFrames(c0, { 0.02 }, 0.1)
+    local r = c0:cancel(h)
+    runFrames(c0, { 0.02 }, 0.6)
+    c0:stop()
+    check("cancel() keeps a scheduled explicit off= (returns false) and the note is released",
+      r == false and p._tracks[5] == nil, ("cancel returned %s, track 5 %s"):format(tostring(r), p._tracks[5] and "held" or "free"))
+    p:close()
+  end
+  local function stampAt(c0, t)
+    for _, st in ipairs(c0._stamps or {}) do if math.abs(st.time - t) < 1e-6 then return true end end
+    return false
+  end
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.1, debugStamps = true }))
+    c0:start()
+    c0:at(0, { module = "Click", note = "C5", vel = 1, track = 7, duration = 0.45 })
+    c0:at(1, { module = "Click", note = "E5", vel = 1, track = 7 })   -- 0.5 s, queued at about 0.4 s
+    runFrames(c0, { 0.02 }, 0.8)
+    c0:stop()
+    local rec = p._tracks[7]
+    check("a note queued on a track flushes the older note's earlier off first (stamped at 0.45 s)",
+      stampAt(c0, 0.45) and rec ~= nil and rec.note == sunvox.noteNumber("E5"), rec and ("track 7 note " .. rec.note) or "track 7 free")
+    p:close()
+  end
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.1, debugStamps = true }))
+    c0:start()
+    c0:every("beat", { module = "Click", off = true, note = "C5", vel = 1, track = 6, duration = 0.45 })
+    runFrames(c0, { 0.02 }, 0.8)
+    c0:stop()
+    check("off= plus a note: the next occurrence does not make the previous note's duration-off skip",
+      stampAt(c0, 0.45))
+    p:close()
+  end
+  do
+    local pA, pB = clickProject(), clickProject()
+    local cA = assert(clockMod.new(pA, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+    local cB = assert(clockMod.new(pB, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+    cA:start()
+    cA:update(0.02); sunvox.render(882)
+    sunvox.setAudioTimeSource(nil)                         -- what sunvox.deinit does to a running timeline
+    local okA, errA = cA:update(0.02)
+    check("a clock whose timeline was reset reports it and stops", okA == nil and tostring(errA):find("reset") ~= nil
+      and cA.running == false, tostring(errA))
+    cB:start()
+    local srcB = sunvox.getAudioTimeSource()
+    cA:stop()
+    check("...a new clock gets a fresh timeline, and stopping the old clock leaves it alone",
+      srcB ~= nil and sunvox.getAudioTimeSource() == srcB)
+    cB:stop()
+    pA:close(); pB:close()
+  end
   proj:volume(volBefore)
 
   local sim = 0
@@ -1177,6 +1254,168 @@ function T.run(ctx)
   check("vendored require('lib.sunvox.clock') uses the parent module",
     vendored.beatsToSeconds(1, 60) == 1 and #violations == 0, table.concat(violations, "; "))
   package.loaded["lib.sunvox"] = nil
+
+  section("numeric validation at the FFI boundary (M5)")
+  do
+    local function rejects(label, pattern, fn, ...)
+      local e = errmsg(fn, ...)
+      check(label, e ~= nil and e:find(pattern, 1, true) ~= nil, e or "no error")
+    end
+    local inf, nan = math.huge, 0 / 0
+    rejects("render: fractional frames", "frames", sunvox.render, 10.5)
+    rejects("render: NaN frames", "frames", sunvox.render, nan)
+    rejects("render: absurd buffer size", "frames", sunvox.render, (sunvox.MAX_RENDER_FRAMES or 4194304) + 1)
+    rejects("audioCallback: zero frames", "frames", sunvox.audioCallback, ffi.new("float[4]"), 0)
+    rejects("freqToPitch: zero Hz", "freq", sunvox.freqToPitch, 0)
+    rejects("freqToPitch: negative Hz", "freq", sunvox.freqToPitch, -440)
+    rejects("freqToNote: infinite Hz", "freq", sunvox.freqToNote, inf)
+    rejects("pitchToFreq: NaN", "pitch", sunvox.pitchToFreq, nan)
+    rejects("noteNumber: NaN note", "bad note", sunvox.noteNumber, nan)
+    local v = assert(sunvox.new())
+    v:addModule("Generator", "G")
+    rejects("bend: track 32", "track", v.bend, v, 32, 440)
+    rejects("bend: fractional track", "track", v.bend, v, 1.5, 440)
+    rejects("bend: 0 Hz", "hz", v.bend, v, 0, 0)
+    rejects("noteFreq: NaN Hz", "hz", v.noteFreq, v, "G", nan)
+    rejects("after: NaN seconds", "seconds", v.after, v, nan, function() end)
+    rejects("after: negative seconds", "seconds", v.after, v, -1, function() end)
+    rejects("after: fn not a function", "fn", v.after, v, 1, "later")
+    rejects("ctlRamp: NaN target", "target", v.ctlRamp, v, "G", "Volume", nan, 1)
+    rejects("ctlRamp: infinite seconds", "seconds", v.ctlRamp, v, "G", "Volume", 100, inf)
+    rejects("ctlPulse: NaN rise", "rise", v.ctlPulse, v, "G", "Volume", 100, nan, 1)
+    rejects("ctl: infinite value", "value", v.ctl, v, "G", "Volume", inf)
+    rejects("noteOff: track 40", "track", v.noteOff, v, "G", nil, 40)
+    rejects("note: NaN duration", "duration", v.note, v, "G", "C5", nil, nil, nan)
+    rejects("note: NaN velocity", "vel", v.note, v, "G", "C5", nan)
+    rejects("note: NaN track", "track", v.note, v, "G", "C5", nil, nan)
+    rejects("send: track 99", "track", v.send, v, 99, 61)
+    rejects("volume: NaN", "volume", v.volume, v, nan)
+    rejects("addModule: NaN x", "x", v.addModule, v, "Generator", "H", nan)
+    check("...and nothing was half-done by the rejected calls", next(v._tracks) == nil and #v._timers == 0 and not v:isRamping())
+    local vc = assert(clockMod.new(v, { bpm = 120, lpb = 4 }))
+    rejects("clock:at: infinite beat", "beat", vc.at, vc, inf, function() end)
+    rejects("clock:setBpm: infinite bpm", "bpm", vc.setBpm, vc, inf)
+    rejects("clock.new: infinite bpm", "bpm", clockMod.new, v, { bpm = inf, lpb = 4 })
+    rejects("clock action: infinite duration", "duration", vc.at, vc, 0, { module = "G", note = "C5", duration = inf })
+    rejects("clock action: 0 Hz", "freq", vc.at, vc, 0, { module = "G", freq = 0 })
+    rejects("clock action: NaN velocity", "vel", vc.at, vc, 0, { module = "G", note = "C5", vel = nan })
+    v:close()
+  end
+
+  section("native failures do not desync Lua state (M4)")
+  if not sunvox._swapNative then
+    check("native failure injection is available (sunvox._swapNative)", false)
+  else
+    local real = sunvox.raw()
+    local function failing(overrides) return setmetatable(overrides, { __index = function(_, k) return real[k] end }) end
+    local function fail() return -1 end
+    local f = assert(sunvox.new())
+    f:addModule("Generator", "G")
+    sunvox._swapNative(failing({ sv_set_module_ctl_value = fail }))
+    local cr, cerr = f:ctl("G", "Volume", 100, { scaled = 0 })
+    sunvox._swapNative(real)
+    check("a refused controller write returns nil, err and is not cached", cr == nil and cerr ~= nil and next(f._last) == nil, cerr)
+    local done = false
+    f:ctlRamp("G", "Volume", 50, 0.1, nil, { scaled = 0, onDone = function() done = true end })
+    sunvox._swapNative(failing({ sv_set_module_ctl_value = fail }))
+    f:update(0.2)
+    sunvox._swapNative(real)
+    check("a ramp whose writes fail does not complete (no onDone)", done == false and f:isRamping("G", "Volume"))
+    f:update(0.01); sunvox.render(256)
+    check("...and completes once a write lands", done == true and not f:isRamping() and f:getCtl("G", "Volume", 0) == 50,
+      f:getCtl("G", "Volume", 0))
+    f:note("G", "C5", nil, 3); f:note("G", "E5", nil, 4)
+    sunvox._swapNative(failing({ sv_send_event = fail }))
+    local o1, oe1 = f:noteOff("G", nil, 3)
+    local o2 = f:noteOff("G")
+    local o3 = f:allNotesOff()
+    local o4 = f:silence()
+    sunvox._swapNative(real)
+    check("refused note-offs keep their note records (noteOff track / module, allNotesOff, silence)",
+      o1 == nil and oe1 ~= nil and o2 == nil and o3 == nil and o4 == nil and f._tracks[3] ~= nil and f._tracks[4] ~= nil, oe1)
+    check("...and a later successful allNotesOff clears them", f:allNotesOff() == true and next(f._tracks) == nil)
+    sunvox._swapNative(failing({ sv_send_event = function(slot, track, note, ...)
+      if note == sunvox.SET_PITCH then return -1 end
+      return real.sv_send_event(slot, track, note, ...)
+    end }))
+    local nt, nerr, ntrack = f:noteFreq("G", 450)
+    local bk, berr = f:bend(5, 450, "G")
+    sunvox._swapNative(real)
+    check("noteFreq reports a failed pitch bend (nil, err, track)", nt == nil and nerr ~= nil and type(ntrack) == "number", nerr)
+    check("bend returns nil, err when the engine refuses", bk == nil and berr ~= nil, berr)
+    f:allNotesOff()
+    sunvox._swapNative(failing({ sv_close_slot = fail }))
+    local cl, clerr = f:close()
+    sunvox._swapNative(real)
+    check("close() reports a refused native close and stays open", cl == nil and clerr ~= nil and not f:isClosed(), clerr)
+    check("...and closes on the next try", f:close() == true and f:isClosed())
+  end
+
+  section("buildGraph validates first and rolls back on failure (M3)")
+  do
+    local g = assert(sunvox.new())
+    local base = #g:getModules()
+    local function six(lastType)
+      local mods = {}
+      for i = 1, 5 do mods[i] = { name = "M" .. i, type = "Generator" } end
+      mods[6] = { name = "M6", type = lastType }
+      return { modules = mods, routes = { { "M1", "Output" } } }
+    end
+    local e1 = errmsg(g.buildGraph, g, six("No Such Module Type"))
+    check("a failure at the 6th module raises and removes the 5 it created", e1 ~= nil and #g:getModules() == base
+      and e1:find("rolled back 5", 1, true) ~= nil, e1)
+    local okRetry, ids = pcall(g.buildGraph, g, six("Filter"))
+    check("...so the corrected spec can be retried with the same names", okRetry and ids and ids.M6 ~= nil and #g:getModules() == base + 6,
+      not okRetry and ids or nil)
+    local h = assert(sunvox.new())
+    local hb = #h:getModules()
+    local e2 = errmsg(h.buildGraph, h, { modules = { { name = "A", type = "Generator" } }, routes = { { "A", "Nowhere" } } })
+    check("a route to an unknown module is rejected before anything is created", e2 ~= nil and e2:find("Nowhere", 1, true) ~= nil
+      and #h:getModules() == hb, e2)
+    h:addModule("Generator", "X"); h:addModule("Filter", "Y")
+    local hb2 = #h:getModules()
+    local e3 = errmsg(h.buildGraph, h, { modules = { { name = "Z", type = "Generator", ctls = { NoSuchCtl = 1 } } },
+      routes = { { "X", "Y" }, { "Z", "Output" } } })
+    local xOut = 0
+    for _, m in ipairs(h:getModules()) do if m.name == "X" then xOut = #m.outputs end end
+    check("a controller-init failure rolls back the module and the link it added between existing modules",
+      e3 ~= nil and #h:getModules() == hb2 and xOut == 0, e3)
+    check("...and the retry without the bad controller works", pcall(h.buildGraph, h, { modules = { { name = "Z", type = "Generator" } },
+      routes = { { "X", "Y" }, { "Z", "Output" } } }))
+    if sunvox._swapNative then
+      local real = sunvox.raw()
+      local k = assert(sunvox.new())
+      local kb = #k:getModules()
+      sunvox._swapNative(setmetatable({ sv_set_module_ctl_value = function() return -1 end }, { __index = function(_, n) return real[n] end }))
+      local e4 = errmsg(k.buildGraph, k, { modules = { { name = "V", type = "Generator", ctls = { Volume = 100 } } } })
+      sunvox._swapNative(real)
+      check("a refused controller write in buildGraph propagates and rolls back", e4 ~= nil and #k:getModules() == kb, e4)
+      k:close()
+    end
+    g:close(); h:close()
+  end
+
+  section("loader hardening")
+  check("the loaded library passes the required-symbol check", sunvox._checkLibrary ~= nil and sunvox._checkLibrary(sunvox.raw()) == true)
+  check("a library missing required symbols is refused, naming them", sunvox._checkLibrary ~= nil and (function()
+    local okc, msg = sunvox._checkLibrary({ sv_init = function() end, sv_set_module_ctl_value = function() end })
+    return okc == nil and msg:find("sv_deinit", 1, true) ~= nil and msg:find("sv_set_event_t", 1, true) ~= nil, msg
+  end)())
+  check("a runtime version older than 2.1 is refused; 2.1.4 passes", sunvox._checkLibrary ~= nil
+    and sunvox._checkLibrary(sunvox.raw(), 0x020004) == nil and sunvox._checkLibrary(sunvox.raw(), 0x020104) == true)
+  check("extraction detects a stale copy of the same size by content and rewrites it atomically", sunvox._extractBinary ~= nil and (function()
+    local fsx = love.filesystem
+    local src, dst = "assets/demo.sunvox", "lovevox_extract_test/demo.bin"
+    local want = fsx.read(src)
+    local ok1 = sunvox._extractBinary(src, dst)
+    local same1 = fsx.read(dst) == want
+    fsx.write(dst, string.rep("x", #want))                -- same size, wrong bytes: a size check would keep it
+    local ok2 = sunvox._extractBinary(src, dst)
+    local same2 = fsx.read(dst) == want
+    local leftover = fsx.getInfo(dst .. ".part") ~= nil
+    fsx.remove(dst); fsx.remove("lovevox_extract_test")
+    return ok1 and same1 and ok2 and same2 and not leftover, ("%s %s %s %s part=%s"):format(tostring(ok1), tostring(same1), tostring(ok2), tostring(same2), tostring(leftover))
+  end)())
 
   section("close() from inside a callback (H5)")
   do
