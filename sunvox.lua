@@ -248,6 +248,24 @@ end
 
 local function osPath(p) if ffi.os == "Windows" then return (p:gsub("/", "\\")) end return p end
 
+-- Best effort, run by init: delete saveToString temp files (sunvox_tmp/lovevox_save_*.sunvox in the LOVE save
+-- directory) that a crash or a kill left behind. Only our own file names are touched; the folder goes if empty.
+local function sweepSaveTemp()
+  local l = L()
+  local fs = l and l.filesystem
+  if not (fs and fs.getDirectoryItems and fs.remove and fs.getInfo) then return 0 end
+  local ok, n = pcall(function()
+    if not fs.getInfo("sunvox_tmp", "directory") then return 0 end
+    local removed = 0
+    for _, name in ipairs(fs.getDirectoryItems("sunvox_tmp")) do
+      if name:match("^lovevox_save_.*%.sunvox$") and fs.remove("sunvox_tmp/" .. name) then removed = removed + 1 end
+    end
+    fs.remove("sunvox_tmp")                                      -- only succeeds if the folder is now empty
+    return removed
+  end)
+  return ok and n or 0
+end
+
 -- Candidate library paths, in order. Each is { path, how }.
 local function candidates(opts, plat)
   local list = {}
@@ -348,7 +366,8 @@ end
 --- Load the library and start the engine.
 --- opts: freq (44100) channels (2, the only supported value) config (sv_init config string, e.g. "buffer=1024")
 ---       flags ({"NO_DEBUG_OUTPUT", ...} or a number; default NO_DEBUG_OUTPUT)  debug=true (don't add NO_DEBUG_OUTPUT)
----       offline=true (no audio device: you pull audio with lib.render / lib.audioCallback; implies OFFLINE+AUDIO_FLOAT32+ONE_THREAD)
+---       offline=true (no audio device: you pull audio with lib.render / lib.audioCallback; implies OFFLINE+AUDIO_FLOAT32+ONE_THREAD,
+---                     except that AUDIO_INT16 in flags keeps 16-bit samples and AUDIO_FLOAT32 is then not added)
 ---       libpath, libdir (where to look for the binary; see README)
 --- Returns true, or nil + message.
 function lib.init(opts)
@@ -374,6 +393,7 @@ function lib.init(opts)
   S.sampleRate = sv.sv_get_sample_rate()
   S.frame = 0
   resetRenderBuffer()                                 -- a new session never reuses the last session's buffer
+  sweepSaveTemp()                                     -- stale saveToString temp files from an earlier crash
   if not lib._sentinel then                           -- safety net: engine shut down when the Lua state closes
     lib._sentinel = ffi.gc(ffi.new("int[1]"), function() pcall(lib.deinit) end)
   end
@@ -417,9 +437,13 @@ end
 --- Optional out-time source for offline rendering. `fn(frames) -> ticks` is the sv_audio_callback
 --- out_time of the next slice (system ticks). Used by sunvox.clock so event timestamps and the
 --- rendered buffer share one timeline. Pass nil to clear. Real-time playback does not call this.
+--- Several offline clocks share one source (sunvox.clock keeps a shared timeline and only clears it when the
+--- last running clock stops). Code that installs its own source should check getAudioTimeSource first.
 function lib.setAudioTimeSource(fn)
   S.audioTime = fn
 end
+--- The installed audio-time source function, or nil.
+function lib.getAudioTimeSource() return S.audioTime end
 --- How many frames render() pulls at a time while a clock owns the timeline.
 --- Smaller slices place timestamped events more tightly (the engine commits a stamp
 --- at the next slice) and cost more calls. 16 is the default: about one slice of
@@ -717,6 +741,7 @@ local function tempSavePath()
   return os.tmpname()
 end
 
+-- Internal: the Windows path of saveToString (also called directly by the tests). Not part of the public API.
 function Project:_saveToStringFile()
   local slot = live(self)
   local path, rel = tempSavePath()
@@ -790,10 +815,13 @@ function Project:withLock(fn, ...)
   return unpack(r, 2, r.n)
 end
 -- withLock for the graph helpers: they raise on engine failures, so a failed lock raises too.
+-- fn's result rides behind a private sentinel, so a lock or unlock failure is never confused with fn
+-- itself returning nil, "message".
+local LOCK_OK = {}
 local function locked(self, fn, level)
-  local r = packN(self:withLock(fn))
-  if r[1] == nil and r.n >= 2 and type(r[2]) == "string" then error(r[2], level + 1) end
-  return r[1]
+  local r = packN(self:withLock(function() return LOCK_OK, fn() end))
+  if r[1] ~= LOCK_OK then error(tostring(r[2] or "withLock failed"), level + 1) end
+  return r[2]
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -937,7 +965,7 @@ function Project:ctl(module, ctl, value, opts)
   local v = math.floor(value + 0.5)
   if scaled == 1 then v = math.max(0, math.min(32768, v)) end
   local key = ckey(m, c)
-  self._ramps[key] = nil; self._pulse[key] = nil
+  self._ramps[key] = nil; self:_cancelPulse(key)
   local rc = self:_write(m, c, v, scaled)
   if rc ~= 0 then return nil, "sv_set_module_ctl_value failed (" .. rc .. ")" end
   return v
@@ -945,6 +973,19 @@ end
 
 --- Set a controller from 0..1 of its range.
 function Project:ctlNorm(module, ctl, x) return self:ctl(module, ctl, x * 32768, { scaled = 1 }) end
+
+-- Convert a controller value between scaling modes (0 real, 1 0..32768, 2 display) with the engine's own ranges.
+local function convertCtl(self, m, c, v, from, to)
+  if from == to then return v end
+  local s = self.slot
+  local fmin, fmax = sv.sv_get_module_ctl_min(s, m, c, from), sv.sv_get_module_ctl_max(s, m, c, from)
+  local tmin, tmax = sv.sv_get_module_ctl_min(s, m, c, to), sv.sv_get_module_ctl_max(s, m, c, to)
+  if fmax == fmin then return tmin end
+  local out = tmin + (v - fmin) * (tmax - tmin) / (fmax - fmin)
+  out = math.floor(out + 0.5)
+  if to == 1 then out = math.max(0, math.min(32768, out)) end
+  return out
+end
 
 --- Update the return-to value of an active ctlPulse, or set the controller immediately if no pulse is running.
 --- Continuous game parameters (e.g. "danger") can call this every frame without clobbering a swell in flight:
@@ -961,9 +1002,10 @@ function Project:setBase(module, ctl, value, opts)
   local key = ckey(m, c)
   local pulse = self._pulse[key]
   if pulse then
-    pulse.base = v
+    local pv = convertCtl(self, m, c, v, scaled, pulse.scaled)   -- the pulse keeps its own units
+    pulse.base = pv
     local r = self._ramps[key]
-    if r and r.pulseReturn then r.to = v end
+    if r and r.pulseReturn then r.to = pv end
     return v
   end
   self._ramps[key] = nil
@@ -1015,10 +1057,27 @@ local function curveFn(curve)
   return f
 end
 
+-- The ramp engine without the pulse bookkeeping: ctlRamp and ctlPulse both start ramps through it.
+-- A zero or missing duration writes the target and runs onDone before it returns.
+local function startRamp(self, m, c, scaled, from, target, seconds, fn, onDone)
+  local key = ckey(m, c)
+  from = from or self:_current(m, c, scaled)
+  if scaled == 1 then target = math.max(0, math.min(32768, target)) end
+  if not seconds or seconds <= 0 then
+    self._ramps[key] = nil
+    self:_write(m, c, math.floor(target + 0.5), scaled)
+    if onDone then onDone(self) end
+    return
+  end
+  self._ramps[key] = { m = m, c = c, scaled = scaled, from = from, to = target, dur = seconds, t = 0, fn = fn,
+    cur = from, sent = nil, onDone = onDone }
+end
+
 --- Glide a controller to `target` over `seconds` (driven by sunvox.update(dt) / proj:update(dt)).
 --- curve: nil/"linear", "smooth", "in", "out", "inout", "sine", ... or a function(t)->0..1.
 --- opts: scaled (as in ctl), from (start value; default the current one), onDone(proj).
---- A new ramp on the same controller replaces the old one, starting from where it had got to.
+--- A new ramp on the same controller replaces the old one, starting from where it had got to. It also cancels a
+--- ctlPulse running on that controller (hold included): one controller has one automation owner at a time.
 function Project:ctlRamp(module, ctl, target, seconds, curve, opts)
   live(self)
   opts = opts or {}
@@ -1027,16 +1086,8 @@ function Project:ctlRamp(module, ctl, target, seconds, curve, opts)
   if type(target) ~= "number" then error("ramp target must be a number", 2) end
   local fn = curveFn(curve)
   local key = ckey(m, c)
-  local from = opts.from or self:_current(m, c, scaled)
-  if scaled == 1 then target = math.max(0, math.min(32768, target)) end
-  if not seconds or seconds <= 0 then
-    self._ramps[key] = nil
-    self:_write(m, c, math.floor(target + 0.5), scaled)
-    if opts.onDone then opts.onDone(self) end
-    return
-  end
-  self._ramps[key] = { m = m, c = c, scaled = scaled, from = from, to = target, dur = seconds, t = 0, fn = fn,
-    cur = from, sent = nil, onDone = opts.onDone }
+  self:_cancelPulse(key)                                -- an old pulse (or its hold timer) can never come back over this ramp
+  startRamp(self, m, c, scaled, opts.from, target, seconds, fn, opts.onDone)
 end
 
 --- Swell and return: ramp up to `peak` in `rise` s, optionally hold, then ramp back to where it started in `fall` s.
@@ -1047,36 +1098,50 @@ function Project:ctlPulse(module, ctl, peak, rise, fall, curve, opts)
   opts = opts or {}
   local c, _, m = self:ctlIndex(module, ctl)
   local scaled = scaledArg(opts.scaled)
+  if type(peak) ~= "number" then error("pulse peak must be a number", 2) end
+  local riseFn, fallFn = curveFn(curve), curveFn(opts.fallCurve or curve)
   local key = ckey(m, c)
   local st = self._pulse[key]
-  local base = opts.base or (st and st.base) or self:_current(m, c, scaled)
+  local base = opts.base
+  if base == nil and st then base = convertCtl(self, m, c, st.base, st.scaled, scaled) end
+  if base == nil then base = self:_current(m, c, scaled) end
+  if st and st.hold then self:cancelTimer(st.hold) end
   self._pulseId = self._pulseId + 1
-  local myid = self._pulseId
-  st = { base = base, id = myid }
-  local cur = st
-  local function mine() return self._pulse[key] == cur and cur.id == myid end
+  local cur = { base = base, scaled = scaled, id = self._pulseId }
+  -- Install the pulse before any ramp starts: a zero-length ramp runs its onDone synchronously, and that
+  -- callback must already find this pulse as the owner (M1).
+  self._pulse[key] = cur
+  local function mine() return self._pulse[key] == cur end
   local function back()
+    cur.hold = nil
     if not mine() then return end
-    self:ctlRamp(m, c, cur.base, fall or rise, opts.fallCurve or curve, { scaled = scaled, onDone = function()
+    startRamp(self, m, c, scaled, nil, cur.base, fall or rise, fallFn, function()
       if mine() then self._pulse[key] = nil end
       if opts.onDone then opts.onDone(self) end
-    end })
-    self._pulse[key] = cur                                -- ctlRamp replaced the ramp but this pulse is still ours
+    end)
     local r = self._ramps[key]
-    if r then r.pulseReturn = true end                    -- setBase can retarget the fall while it is in flight
+    if r and mine() then r.pulseReturn = true end         -- setBase can retarget the fall while it is in flight
   end
-  self:ctlRamp(m, c, peak, rise, curve, { scaled = scaled, from = opts.from, onDone = function()
+  startRamp(self, m, c, scaled, opts.from, peak, rise, riseFn, function()
     if not mine() then return end
-    if opts.hold and opts.hold > 0 then afterFor(self, m, opts.hold, back) else back() end
-  end })
-  self._pulse[key] = cur
+    if opts.hold and opts.hold > 0 then cur.hold = afterFor(self, m, opts.hold, back) else back() end
+  end)
+end
+
+function Project:_cancelPulse(key)
+  local st = self._pulse[key]
+  if st and st.hold then self:cancelTimer(st.hold) end
+  self._pulse[key] = nil
 end
 
 function Project:ctlCancel(module, ctl)
   local c, _, m = self:ctlIndex(module, ctl)
-  self._ramps[ckey(m, c)] = nil; self._pulse[ckey(m, c)] = nil
+  self._ramps[ckey(m, c)] = nil; self:_cancelPulse(ckey(m, c))
 end
-function Project:ctlCancelAll() self._ramps = {}; self._pulse = {} end
+function Project:ctlCancelAll()
+  for key in pairs(self._pulse) do self:_cancelPulse(key) end
+  self._ramps = {}; self._pulse = {}
+end
 function Project:isRamping(module, ctl)
   if module == nil then return next(self._ramps) ~= nil end
   local c, _, m = self:ctlIndex(module, ctl)

@@ -23,6 +23,16 @@
 -- only the initial value, used until that start(). Real-time mode stamps events
 -- with sv_get_ticks() plus the seconds until the event.
 --
+-- Several offline clocks share one timeline (one setAudioTimeSource function). The first clock to start
+-- installs it with the origin above; a clock that starts while it runs joins with a sample offset, so its
+-- stamps land on the same out_time line. Stopping a clock only leaves the timeline; the last one to stop
+-- clears the source, and only if nobody replaced it meanwhile.
+--
+-- Note-offs. A note event with a duration arms a note-off when its note-on is sent. That off belongs to the
+-- note instance (the Project:note record) it was armed for: cancel() does not drop it, late="drop" does not
+-- skip it, setBpm does not move it, and if a newer note has taken the track by the time it is due, it does
+-- nothing rather than cut the newer note.
+--
 -- Ticks are uint32 and wrap. Differences use modular arithmetic.
 --
 -- Latency. opts.latency (seconds, default 0) is subtracted from real-time stamps so a
@@ -231,7 +241,7 @@ function Clock:_tickFor(eventSeconds)
   end
   local sample = math.floor(eventSeconds * self.sr + 1e-9)
   if sample < 0 then sample = 0 end
-  return u32(self.origin + math.floor(sample * self.tps / self.sr + 1e-9))
+  return u32(self.origin + math.floor((sample + self.sampleOffset) * self.tps / self.sr + 1e-9))
 end
 
 function Clock:_withTimestamp(seconds, fn)
@@ -260,8 +270,11 @@ function Clock:_playAction(ev)
     return true
   end
   if ev.kind == "off" then
+    -- Only release the note instance this off belongs to. If a newer note has taken the track since
+    -- (voice reuse), or the note was already released, the off is spent without touching the track.
+    if ev.rec and self.project._tracks[ev.track] ~= ev.rec then return true end
     return self:_withTimestamp(ev.time, function()
-      self.project:noteOff(ev.module, ev.note, ev.track)
+      self.project:noteOff(ev.module, nil, ev.track)
       return true
     end)
   end
@@ -277,12 +290,14 @@ function Clock:_playAction(ev)
       local n = math.max(1, math.min(127, math.floor(sunvox.freqToNote(hz) + 0.5)))
       local used, err = self.project:note(action.module, n, action.vel, track)
       if used == nil then return nil, err end
+      ev.firedRec = self.project._tracks[used]
       self.project:bend(used, hz, action.module)
       ev.firedTrack = used
       ev.firedNote = n
     elseif action.note ~= nil then
       local used, err = self.project:note(action.module, action.note, action.vel, track)
       if used == nil then return nil, err end
+      ev.firedRec = self.project._tracks[used]
       ev.firedTrack = used
       ev.firedNote = sunvox.noteNumber(action.note)
     end
@@ -315,6 +330,7 @@ function Clock:_armOff(ev)
     module = action.module,
     note = ev.firedNote,
     track = ev.firedTrack,
+    rec = ev.firedRec,                    -- the note instance (Project:note's record) this off may release
     parent = ev.id,
     cancelled = false,
     sent = false,
@@ -346,6 +362,7 @@ function Clock:_fire(ev)
   if type(ev.action) == "function" then
     ev.action(ev.step, ev.time)
   else
+    ev.firedTrack, ev.firedNote, ev.firedRec = nil, nil, nil   -- a repeat's earlier occurrence must not arm this one
     local ok, err = self:_playAction(ev)
     if not ok then return nil, err end
     self:_armOff(ev)
@@ -371,6 +388,7 @@ end
 
 function Clock:_skipStale(ev)
   if self.late ~= "drop" then return false end
+  if ev.kind == "off" then return false end      -- a dropped note-off would leave its note stuck on
   if ev.time >= self.frameStart - 1e-9 then return false end
   if ev.kind == "every" then
     local guard = 0
@@ -448,36 +466,62 @@ function Clock:every(subdivision, action)
   })
 end
 
---- Drop a handle from at / quantize / every, including a paired note-off that has not been sent yet.
---- Once the event has been handed to SunVox, cancel cannot pull it back.
+--- Drop a handle from at / quantize / every. Once a note-on has been handed to SunVox, cancel cannot pull it
+--- back, so its pending note-off is kept and still releases that note; only occurrences not yet sent are dropped.
 function Clock:cancel(handle)
   if type(handle) ~= "table" or handle.id == nil then
     error("clock:cancel(handle): expected a handle from at, quantize, or every", 2)
   end
   for i = 1, #self.events do
     local ev = self.events[i]
-    if ev.id == handle.id or ev.parent == handle.id then ev.cancelled = true end
+    if ev.id == handle.id and ev.kind ~= "off" then ev.cancelled = true end
   end
   handle.cancelled = true
   return true
 end
 
-local function installSource(self)
-  if not self.offline then return end
-  sunvox.setAudioTimeSource(function(n)
-    local sample = self.audioSamples
-    self.audioSamples = self.audioSamples + n
-    local tick = self.origin + math.floor(sample * self.tps / self.sr + 1e-12)
-    return tickArg(tick)
-  end)
-  self._installed = true
-end
+-- Offline audio timeline shared by every running offline clock of this sunvox module. sunvox.setAudioTimeSource
+-- holds one function; the first clock to start installs it, later clocks join it (each keeps a sample offset
+-- from where it joined), and it is cleared only when the last of them stops, and only if it is still ours.
+local timeline
 
 local function removeSource(self)
-  if self._installed then
-    sunvox.setAudioTimeSource(nil)
-    self._installed = false
+  if not self._installed then return end
+  local tl = self._tl
+  self._installed, self._tl = false, nil
+  if not tl then return end
+  tl.users[self] = nil
+  if next(tl.users) == nil then
+    if sunvox.getAudioTimeSource() == tl.fn then sunvox.setAudioTimeSource(nil) end
+    if timeline == tl then timeline = nil end
   end
+end
+
+local function installSource(self)
+  if not self.offline then return end
+  removeSource(self)
+  local tl = timeline
+  if not tl or sunvox.getAudioTimeSource() ~= tl.fn then
+    -- Wall-stamped events sit at sv_get_ticks(). Stay 2^30 ticks (~6 h) ahead so
+    -- they are already in the past. Tick 0 means "as soon as possible".
+    local wall = tonumber(sunvox.raw().sv_get_ticks()) or 0
+    local origin = u32(wall + 2 ^ 30)
+    if origin == 0 then origin = 1 end
+    tl = { origin = origin, samples = self.audioSamples, tps = self.tps, sr = self.sr, users = {} }
+    tl.fn = function(n)
+      local tick = tl.origin + math.floor(tl.samples * tl.tps / tl.sr + 1e-12)
+      tl.samples = tl.samples + n
+      for c in pairs(tl.users) do c.audioSamples = c.audioSamples + n end
+      return tickArg(tick)
+    end
+    timeline = tl
+    sunvox.setAudioTimeSource(tl.fn)
+  end
+  tl.users[self] = true
+  self._tl = tl
+  self.origin = tl.origin
+  self.sampleOffset = tl.samples - self.audioSamples
+  self._installed = true
 end
 
 --- Begin scheduling. A stopped clock resumes from the same musical time; it does not jump back to 0.
@@ -491,11 +535,6 @@ function Clock:start()
     self.frameStart = self.seconds
   end
   if self.offline and not self.tickSource then
-    -- Wall-stamped events sit at sv_get_ticks(). Stay 2^30 ticks (~6 h) ahead so
-    -- they are already in the past. Tick 0 means "as soon as possible".
-    local wall = tonumber(sunvox.raw().sv_get_ticks()) or 0
-    self.origin = u32(wall + 2 ^ 30)
-    if self.origin == 0 then self.origin = 1 end
     if self.follow then
       local sec = self:_songSeconds()
       self.seconds = sec
@@ -507,7 +546,8 @@ function Clock:start()
   return true
 end
 
---- Pause. Pending events stay queued. The offline render timeline is released.
+--- Pause. Pending events stay queued. This clock leaves the offline render timeline; the timeline itself is
+--- released when no other running clock uses it.
 function Clock:stop()
   self.running = false
   removeSource(self)
@@ -529,17 +569,8 @@ function Clock:setBpm(bpm)
       ev.time = self:_secondsAt(ev.beat)
     end
   end
-  for i = 1, #self.events do
-    local ev = self.events[i]
-    if ev.kind == "off" and not ev.sent and not ev.cancelled then
-      for j = 1, #self.events do
-        local parent = self.events[j]
-        if parent.id == ev.parent and parent.action and parent.action.duration then
-          ev.time = parent.time + parent.action.duration
-        end
-      end
-    end
-  end
+  -- Pending note-offs keep their own time: note-on time + duration (seconds). A repeating parent has already
+  -- moved on to its next occurrence, so it is not the reference.
   return bpm
 end
 
@@ -638,6 +669,7 @@ function clock.new(project, opts)
     sr = sunvox.getSampleRate() or 44100,
     tps = tps,
     origin = clock.ORIGIN,
+    sampleOffset = 0,
     seconds = 0,
     anchorSeconds = 0,
     anchorBeats = 0,

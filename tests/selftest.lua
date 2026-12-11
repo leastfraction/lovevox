@@ -354,6 +354,69 @@ function T.run(ctx)
     imm == 4000 and near(proj:getCtl("DIST", "Power", 1), 4000, 130), proj:getCtl("DIST", "Power", 1))
   proj:ctl("DIST", "Power", 0); settle(0.05)
 
+  section("pulse lifecycle: zero-length phases and one owner per controller (M1, M2)")
+  proj:ctl("FILTER", "Freq", 4000); settle(0.05)
+  proj:ctlPulse("Filter", "Freq", 28000, 0, 1.5, "smooth")
+  settle(0.05)
+  check("attack 0: the pulse jumps to the peak at once", near(proj:getCtl("FILTER", "Freq", 1), 28000, 6), proj:getCtl("FILTER", "Freq", 1))
+  check("attack 0: ...and the smooth return is already running", proj:isRamping("FILTER", "Freq") and next(proj._pulse) ~= nil)
+  step(proj, 1.6)
+  check("attack 0: ...then lands back on the base", near(proj:getCtl("FILTER", "Freq", 1), 4000, 6) and next(proj._pulse) == nil,
+    proj:getCtl("FILTER", "Freq", 1))
+  proj:ctlPulse("FILTER", "Freq", 28000, 0.2, 0)
+  step(proj, 0.3)
+  -- the base is read back from the engine, and each scaled round trip can lose one real step (2.34 units)
+  check("release 0: back on the base and no pulse state left over", near(proj:getCtl("FILTER", "Freq", 1), 4000, 12)
+    and next(proj._pulse) == nil and not proj:isRamping(), proj:getCtl("FILTER", "Freq", 1))
+  proj:setBase("FILTER", "Freq", 9000); settle(0.05)
+  check("release 0: ...so a later setBase writes straight away", near(proj:getCtl("FILTER", "Freq", 1), 9000, 6), proj:getCtl("FILTER", "Freq", 1))
+  local zeroDone = 0
+  proj:ctlPulse("FILTER", "Freq", 28000, 0, 0, nil, { onDone = function() zeroDone = zeroDone + 1 end })
+  settle(0.05)
+  check("attack 0 and release 0: lands on the base at once, onDone once, nothing left running",
+    near(proj:getCtl("FILTER", "Freq", 1), 9000, 6) and zeroDone == 1 and next(proj._pulse) == nil and not proj:isRamping(),
+    ("value %d, onDone %d"):format(proj:getCtl("FILTER", "Freq", 1), zeroDone))
+  proj:ctl("FILTER", "Freq", 32768); settle(0.05)
+
+  proj:ctl("DIST", "Power", 0); settle(0.05)
+  proj:ctlPulse("DIST", "Power", 30000, 0.4, 0.4)
+  step(proj, 0.2)
+  proj:ctlRamp("DIST", "Power", 10000, 0.2)
+  step(proj, 1.0)
+  check("a ramp during the attack replaces the pulse", near(proj:getCtl("DIST", "Power", 1), 10000, 130) and next(proj._pulse) == nil,
+    proj:getCtl("DIST", "Power", 1))
+  proj:ctl("DIST", "Power", 0); settle(0.05)
+  proj:ctlPulse("DIST", "Power", 30000, 0.1, 0.2, nil, { hold = 0.5 })
+  step(proj, 0.3)
+  proj:ctlRamp("DIST", "Power", 10000, 0.1)
+  step(proj, 1.0)
+  check("a ramp during the hold: the old hold timer cannot start the return", near(proj:getCtl("DIST", "Power", 1), 10000, 130)
+    and next(proj._pulse) == nil and #proj._timers == 0, proj:getCtl("DIST", "Power", 1))
+  proj:ctl("DIST", "Power", 0); settle(0.05)
+  proj:ctlPulse("DIST", "Power", 30000, 0.1, 1.0)
+  step(proj, 0.4)
+  proj:ctlRamp("DIST", "Power", 10000, 0.1)
+  step(proj, 1.5)
+  check("a ramp during the release replaces the pulse", near(proj:getCtl("DIST", "Power", 1), 10000, 130) and next(proj._pulse) == nil,
+    proj:getCtl("DIST", "Power", 1))
+  proj:setBase("DIST", "Power", 20000); settle(0.05)
+  check("...so setBase afterwards is a plain write", near(proj:getCtl("DIST", "Power", 1), 20000, 130), proj:getCtl("DIST", "Power", 1))
+
+  proj:ctl("DIST", "Power", 0); settle(0.05)
+  proj:ctlPulse("DIST", "Power", 200, 0.2, 0.2, nil, { scaled = 0 })   -- a pulse in real units (0..256)
+  step(proj, 0.1)
+  local mixedRet = proj:setBase("DIST", "Power", 16384)                -- default units: half the range = real 128
+  step(proj, 0.6)
+  check("setBase in 0..32768 units retargets a real-unit pulse to the same value (real 128)",
+    mixedRet == 16384 and near(proj:getCtl("DIST", "Power", 0), 128, 1) and next(proj._pulse) == nil, proj:getCtl("DIST", "Power", 0))
+  proj:ctlPulse("DIST", "Power", 32768, 0.2, 0.2)                      -- a pulse in 0..32768 units
+  step(proj, 0.1)
+  proj:setBase("DIST", "Power", 64, { scaled = 0 })                     -- real 64 = a quarter of the range
+  step(proj, 0.6)
+  check("setBase in real units retargets a 0..32768 pulse (lands on real 64)", near(proj:getCtl("DIST", "Power", 0), 64, 1),
+    proj:getCtl("DIST", "Power", 0))
+  proj:ctl("DIST", "Power", 0); settle(0.05)
+
   section("events registry")
   local seen = {}
   local fnToken = proj:on("clicked", function(p, a, b) seen[#seen + 1] = { p == proj, a, b } end)
@@ -964,6 +1027,101 @@ function T.run(ctx)
   check("late=keep still runs a callback whose time already passed", lateCalls("keep") == true)
   check("late=drop skips a callback whose time already passed", lateCalls("drop") == false)
 
+  -- note-off ownership (cancel, late="drop", voice reuse), tempo changes and shared offline timelines
+  local volBefore = proj:volume(0)
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05 }))
+    c0:start()
+    local h = c0:at(0, { module = "Click", note = "C5", vel = 1, track = 3, duration = 0.3 })
+    runFrames(c0, { 0.02 }, 0.1)
+    local onSent = p._tracks[3] ~= nil
+    c0:cancel(h)
+    runFrames(c0, { 0.02 }, 0.4)
+    c0:stop()
+    check("cancel between note-on and note-off keeps the note-off (no stuck note)", onSent and p._tracks[3] == nil,
+      onSent and "track 3 still held" or "note-on was not sent")
+    p:close()
+  end
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05, late = "drop" }))
+    c0:start()
+    c0:at(0, { module = "Click", note = "C5", vel = 1, track = 4, duration = 0.01 })
+    for _ = 1, clockMod.MAX_EVENTS_PER_UPDATE + 6 do c0:at(0.01, function() end) end   -- a backlog that hits the per-update cap
+    c0:update(0.02)
+    local onSent = p._tracks[4] ~= nil
+    c0:update(0.02)                                         -- the note-off is now overdue (before this frame)
+    c0:update(0.02)
+    c0:stop()
+    check("late=drop never drops an overdue note-off", onSent and p._tracks[4] == nil,
+      onSent and "track 4 still held" or "note-on was not sent")
+    p:close()
+  end
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+    c0:start()
+    c0:at(0, { module = "Click", note = "C5", vel = 1, track = 5, duration = 0.5 })
+    c0:at(0.5, { module = "Click", note = "E5", vel = 1, track = 5 })   -- 0.25 s: reuses track 5 while C5 is held
+    runFrames(c0, { 0.02 }, 0.8)
+    c0:stop()
+    local rec = p._tracks[5]
+    check("voice reuse: the older note's off does not release the newer note on that track",
+      rec ~= nil and rec.note == sunvox.noteNumber("E5"), rec and ("note " .. rec.note) or "track 5 released")
+    p:close()
+  end
+  do
+    local p = clickProject()
+    local c0 = assert(clockMod.new(p, { bpm = 120, lpb = 4, lookahead = 0.05 }))
+    c0:start()
+    c0:every("beat", { module = "Click", note = "C5", vel = 1, track = 6, duration = 0.4 })
+    for _ = 1, 5 do c0:update(0.02) end                     -- first note-on at 0 s, its off due at 0.4 s
+    local onSent = p._tracks[6] ~= nil
+    c0:setBpm(60)                                           -- next beat moves to 0.9 s
+    for _ = 1, 18 do c0:update(0.02) end                    -- to 0.46 s
+    c0:stop()
+    check("setBpm during a sustained repeat: its note-off keeps its own duration (released at 0.4 s)",
+      onSent and p._tracks[6] == nil, onSent and "track 6 still held" or "note-on was not sent")
+    p:close()
+  end
+  do
+    local pA, pB = clickProject(), clickProject()
+    local cA = assert(clockMod.new(pA, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+    local cB = assert(clockMod.new(pB, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+    local sr0 = sunvox.getSampleRate()
+    local out, acc = {}, 0
+    local function adv(seconds, clocks)
+      for _ = 1, math.floor(seconds / 0.02 + 0.5) do
+        for _, c0 in ipairs(clocks) do c0:update(0.02) end
+        acc = acc + 0.02 * sr0
+        local n = math.floor(acc); acc = acc - n
+        local buf = sunvox.render(n)
+        for s = 0, n - 1 do out[#out + 1] = buf[s * 2] end
+      end
+    end
+    cA:start()
+    local srcA = sunvox.getAudioTimeSource()
+    adv(0.3, { cA })
+    cB:start()                                              -- B starts 0.3 s later on the same render
+    check("a second offline clock joins the running timeline instead of replacing it", sunvox.getAudioTimeSource() == srcA and srcA ~= nil)
+    cB:at(1, { module = "Click", note = "C5", vel = 1, track = 0 })   -- B's beat 1 = 0.8 s of audio
+    cA:at(3, { module = "Click", note = "C5", vel = 1, track = 0 })   -- A's beat 3 = 1.5 s of audio
+    adv(0.6, { cA, cB })
+    cB:stop()
+    check("stopping one clock leaves the other's time source installed", sunvox.getAudioTimeSource() == srcA)
+    adv(0.9, { cA })
+    cA:stop()
+    check("...and the last clock to stop clears it", sunvox.getAudioTimeSource() == nil)
+    local ons2 = findOnsets(out)
+    local eB, eA = math.floor(0.8 * sr0), math.floor(1.5 * sr0)
+    check("two offline clocks: both notes on time (B joined late, B stopped first)",
+      #ons2 == 2 and math.abs(ons2[1] - eB) <= tol and math.abs(ons2[2] - eA) <= tol,
+      ("%d onsets: %s (expect %d, %d)"):format(#ons2, table.concat(ons2, ","), eB, eA))
+    pA:close(); pB:close()
+  end
+  proj:volume(volBefore)
+
   local sim = 0
   local tps = tonumber(sunvox.getTicksPerSecond())
   local rtProj = clickProject()
@@ -1145,6 +1303,28 @@ function T.run(ctx)
   check("...gets an int16 buffer again, even for a smaller block", (k3:find("short") or k3:find("int16")) ~= nil and pk3 > 50, k3 .. " peak " .. pk3)
   sunvox.deinit()
   sunvox.init{ offline = true }
+
+  section("R1 follow-ups: stale save temp files, locked() results")
+  local fsys = love.filesystem
+  fsys.createDirectory("sunvox_tmp")
+  fsys.write("sunvox_tmp/lovevox_save_1_2_3.sunvox", "stale")
+  fsys.write("sunvox_tmp/someone_else.txt", "keep")
+  sunvox.deinit()
+  sunvox.init{ offline = true }
+  check("init sweeps stale saveToString temp files from sunvox_tmp/",
+    fsys.getInfo("sunvox_tmp/lovevox_save_1_2_3.sunvox") == nil)
+  check("...and leaves files it did not create", fsys.getInfo("sunvox_tmp/someone_else.txt") ~= nil)
+  fsys.remove("sunvox_tmp/someone_else.txt"); fsys.remove("sunvox_tmp")
+  do
+    local lp = assert(sunvox.new())
+    local id = lp:addModule("Generator", "G")
+    check("graph helpers return the engine result through locked()", type(id) == "number" and id > 0, id)
+    lp.withLock = function() return nil, "simulated lock failure" end
+    local le = errmsg(lp.addModule, lp, "Generator", "H")
+    check("...and a failed withLock still raises in them", le ~= nil and le:find("simulated lock failure") ~= nil, le)
+    lp.withLock = nil
+    lp:close()
+  end
 
   section("globals")
   check("no global reads of undeclared names, no global writes (strict env)", #violations == 0, table.concat(violations, "; "))
