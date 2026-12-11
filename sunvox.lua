@@ -319,6 +319,11 @@ end
 -- ---------------------------------------------------------------------------------------------------------
 -- 3. init / deinit
 -- ---------------------------------------------------------------------------------------------------------
+-- offline render buffer, owned by lib.render(). rfmt is the C type it was allocated as, so a session with a
+-- different sample format (INT16 vs FLOAT32) gets a new buffer instead of overrunning the old one.
+local rbuf, rcap, rfmt
+local function resetRenderBuffer() rbuf, rcap, rfmt = nil, nil, nil end
+
 local function parseFlags(f)
   if f == nil then return 0 end
   if type(f) == "number" then return f end
@@ -353,15 +358,22 @@ function lib.init(opts)
   local lsv, lerr = loadLibrary(opts); if not lsv then return nil, lerr end
   local flags = parseFlags(opts.flags)
   if opts.flags == nil and not opts.debug then flags = bit.bor(flags, lib.FLAGS.NO_DEBUG_OUTPUT) end
-  if opts.offline then flags = bit.bor(flags, lib.FLAGS.OFFLINE, lib.FLAGS.AUDIO_FLOAT32, lib.FLAGS.ONE_THREAD) end
+  if opts.offline then                                -- offline: float samples unless AUDIO_INT16 was asked for
+    flags = bit.bor(flags, lib.FLAGS.OFFLINE, lib.FLAGS.ONE_THREAD)
+    if bit.band(flags, lib.FLAGS.AUDIO_INT16) == 0 then flags = bit.bor(flags, lib.FLAGS.AUDIO_FLOAT32) end
+  end
+  if bit.band(flags, lib.FLAGS.AUDIO_INT16) ~= 0 and bit.band(flags, lib.FLAGS.AUDIO_FLOAT32) ~= 0 then
+    error("sunvox.init: AUDIO_INT16 and AUDIO_FLOAT32 cannot be combined; pick one sample format", 2)
+  end
   local ret = sv.sv_init(opts.config, opts.freq or 44100, opts.channels or 2, flags)
   if ret < 0 then return nil, "sv_init failed (code " .. ret .. "): " .. lib.getLog(512) end
   S.initialized = true; S.flags = flags; S.version = ret
   S.offline = bit.band(flags, lib.FLAGS.OFFLINE) ~= 0
-  S.int16 = bit.band(flags, lib.FLAGS.AUDIO_INT16) ~= 0 and bit.band(flags, lib.FLAGS.AUDIO_FLOAT32) == 0
+  S.int16 = bit.band(flags, lib.FLAGS.AUDIO_INT16) ~= 0
   S.generation = S.generation + 1
   S.sampleRate = sv.sv_get_sample_rate()
   S.frame = 0
+  resetRenderBuffer()                                 -- a new session never reuses the last session's buffer
   if not lib._sentinel then                           -- safety net: engine shut down when the Lua state closes
     lib._sentinel = ffi.gc(ffi.new("int[1]"), function() pcall(lib.deinit) end)
   end
@@ -394,6 +406,8 @@ function lib.deinit()
   S.audioTime = nil
   local r = sv.sv_deinit()
   S.initialized = false
+  S.offline, S.int16, S.flags, S.sampleRate = false, false, nil, nil   -- session state ends with the session
+  resetRenderBuffer()
   S.generation = S.generation + 1                                -- pending GC finalizers become no-ops
   return r == 0
 end
@@ -411,31 +425,32 @@ end
 --- at the next slice) and cost more calls. 16 is the default: about one slice of
 --- lateness. 64 is cheaper and about four times as loose.
 function lib.setAudioSlice(n)
-  if type(n) ~= "number" or n ~= math.floor(n) or n < 1 then
+  if type(n) ~= "number" or n ~= n or n == math.huge or n ~= math.floor(n) or n < 1 then
     error("sunvox.setAudioSlice: n must be a positive integer, got " .. tostring(n), 2)
   end
   lib.AUDIO_SLICE = n
   return n
 end
-function lib.isOffline() return S.offline and true or false end
+function lib.isOffline() return (S.initialized and S.offline) and true or false end
 
+--- Raw sv_audio_callback. Returns true (sound) / false (silence), or nil, err if the engine is not initialised.
 function lib.audioCallback(buf, frames, latency, ticks)
+  if not S.initialized then return nil, "sunvox is not initialised: call sunvox.init() first" end
   if ticks == nil and S.audioTime then ticks = S.audioTime(frames) end
   return sv.sv_audio_callback(buf, frames, latency or 0, ticks or sv.sv_get_ticks()) ~= 0
 end
-local rbuf, rcap
 --- Offline convenience: renders `frames` frames into a reusable buffer and returns it (interleaved stereo,
 --- float[] or int16[] to match the init flags), plus the "not silent" boolean. The buffer is reused by the next call.
 --- While an audio-time source is installed (a running offline clock), the block is pulled in AUDIO_SLICE
 --- chunks so sv_set_event_t can land inside the buffer instead of on a coarse engine quantum.
 function lib.render(frames)
-  if not S.offline then error("sunvox.render needs sunvox.init{offline=true}", 2) end
+  if not (S.initialized and S.offline) then error("sunvox.render needs sunvox.init{offline=true}", 2) end
   if frames == nil or frames < 0 then error("sunvox.render: frames must be >= 0", 2) end
-  if frames == 0 then
-    if not rbuf then rbuf = ffi.new(S.int16 and "int16_t[?]" or "float[?]", 2); rcap = 1 end
-    return rbuf, false
+  local fmt = S.int16 and "int16_t[?]" or "float[?]"
+  if not rbuf or rfmt ~= fmt or rcap < math.max(frames, 1) then
+    rcap = math.max(frames, 1); rbuf = ffi.new(fmt, rcap * 2); rfmt = fmt
   end
-  if not rbuf or rcap < frames then rbuf = ffi.new(S.int16 and "int16_t[?]" or "float[?]", frames * 2); rcap = frames end
+  if frames == 0 then return rbuf, false end
   if not S.audioTime or frames <= lib.AUDIO_SLICE then
     return rbuf, lib.audioCallback(rbuf, frames)
   end
@@ -636,6 +651,10 @@ lib.loadFile, lib.loadString = lib.load, lib.load
 function Project:close()
   if not self._h then return true end
   ffi.gc(self._h, nil)
+  -- drop every piece of scheduled work, so a close() from inside a callback stops the rest of this update
+  self._ramps, self._pulse, self._timers, self._tracks, self._last = {}, {}, {}, {}, {}
+  if S.initialized and (self._lockDepth or 0) > 0 then sv.sv_unlock_slot(self.slot) end   -- closed inside withLock
+  self._lockDepth = 0
   if S.initialized then sv.sv_close_slot(self.slot) end
   slotUsed[self.slot] = nil
   if projects[self.slot] == self then projects[self.slot] = nil end
@@ -678,43 +697,103 @@ function Project:lengthLines() return sv.sv_get_song_length_lines(live(self)) en
 function Project:lengthFrames() return sv.sv_get_song_length_frames(live(self)) end
 function Project:lengthSeconds() return sv.sv_get_song_length_frames(live(self)) / (S.sampleRate or 44100) end
 function Project:save(path) return sv.sv_save(live(self), path) == 0 end
+
+-- Windows path for saveToString. sv_save_to_memory returns a block from the DLL's own malloc(); the DLL's CRT is
+-- not necessarily the one ffi.C.free resolves to in LOVE's process, and freeing through the wrong CRT can corrupt
+-- the heap. Never freeing it leaks the whole song on every call. So on Windows we let SunVox write a temporary
+-- file instead (sv_save), read the bytes back and delete the file: no native block crosses the CRT boundary.
+local saveSeq = 0
+local function tempSavePath()
+  saveSeq = saveSeq + 1
+  local name = ("lovevox_save_%d_%d_%d.sunvox"):format(os.time(), math.floor(os.clock() * 1000), saveSeq)
+  local l = L()
+  local fs = l and l.filesystem
+  if fs and fs.getSaveDirectory and fs.createDirectory and fs.createDirectory("sunvox_tmp") then
+    -- the save directory is always writable; read and remove it through love.filesystem (UTF-8 safe)
+    return osPath(fs.getSaveDirectory() .. "/sunvox_tmp/" .. name), "sunvox_tmp/" .. name
+  end
+  local dir = os.getenv("TEMP") or os.getenv("TMP") or os.getenv("TMPDIR")
+  if dir then return osPath(dir .. "/" .. name) end
+  return os.tmpname()
+end
+
+function Project:_saveToStringFile()
+  local slot = live(self)
+  local path, rel = tempSavePath()
+  local rc = sv.sv_save(slot, path)
+  local data, err
+  if rc ~= 0 then
+    err = "sv_save to a temporary file failed (code " .. tostring(rc) .. "): " .. path
+  elseif rel then
+    data, err = L().filesystem.read(rel)
+  else
+    local f, ferr = io.open(path, "rb")
+    if f then data = f:read("*a"); f:close() else err = ferr end
+  end
+  if rel then
+    pcall(L().filesystem.remove, rel); pcall(L().filesystem.remove, "sunvox_tmp")   -- the folder only goes if empty
+  else
+    os.remove(path)
+  end
+  if not data then return nil, "saveToString: " .. tostring(err) end
+  return data
+end
+
+--- The project as a .sunvox file in a Lua string, or nil, err.
 function Project:saveToString()
+  if ffi.os == "Windows" then return self:_saveToStringFile() end
   local size = ffi.new("size_t[1]")
   local p = sv.sv_save_to_memory(live(self), size)
-  if p == nil then return nil end
+  if p == nil then return nil, "sv_save_to_memory failed" end
   local s = ffi.string(p, size[0])
-  if ffi.os ~= "Windows" then ffi.C.free(p) end         -- (on Windows the DLL's CRT differs from ours: leave the block)
+  ffi.C.free(p)                                          -- same libc as the .so/.dylib on Linux, macOS, Android
   return s
 end
 
 -- locking (only needed when you touch the slot from another thread, or use the structure-editing sv_* calls).
 -- Re-entrant: addModule/connect/buildGraph can nest inside withLock without a second sv_lock_slot.
+--- lock() -> true, or nil, err if sv_lock_slot failed.
 function Project:lock()
   local slot = live(self)
-  self._lockDepth = self._lockDepth or 0
-  if self._lockDepth == 0 then
-    if sv.sv_lock_slot(slot) ~= 0 then return false end
+  local d = self._lockDepth or 0
+  if d == 0 then
+    local rc = sv.sv_lock_slot(slot)
+    if rc ~= 0 then return nil, "sv_lock_slot failed (code " .. tostring(rc) .. ")" end
   end
-  self._lockDepth = self._lockDepth + 1
+  self._lockDepth = d + 1
   return true
 end
+--- unlock() -> true; false, msg if the project is not locked (no native call); nil, err if sv_unlock_slot failed.
 function Project:unlock()
   local slot = live(self)
   local d = self._lockDepth or 0
-  if d > 1 then
-    self._lockDepth = d - 1
-    return true
-  end
-  self._lockDepth = 0
-  return sv.sv_unlock_slot(slot) == 0
+  if d <= 0 then return false, "unlock() without a matching lock()" end
+  self._lockDepth = d - 1
+  if d > 1 then return true end
+  local rc = sv.sv_unlock_slot(slot)
+  if rc ~= 0 then return nil, "sv_unlock_slot failed (code " .. tostring(rc) .. ")" end
+  return true
 end
---- Run fn(...) between lock and unlock; unlocks even if fn errors (the error is re-raised). Re-entrant.
+local function packN(...) return { n = select("#", ...), ... } end
+--- Run fn(...) between lock and unlock and return all of fn's results (nils included). Re-entrant.
+--- If the lock cannot be taken, fn does not run: returns nil, err. If fn errors, it still unlocks and re-raises.
+--- If the final unlock fails, returns nil, err. Closing the project inside fn is allowed (close releases the lock).
 function Project:withLock(fn, ...)
-  self:lock()
-  local r = { pcall(fn, ...) }
-  self:unlock()
+  if type(fn) ~= "function" then error("withLock(fn, ...): fn must be a function", 2) end
+  local ok, err = self:lock()
+  if not ok then return nil, err end
+  local r = packN(pcall(fn, ...))
+  local uok, uerr = true, nil
+  if self._h then uok, uerr = self:unlock() end
   if not r[1] then error(r[2], 0) end
-  return unpack(r, 2, #r)
+  if not uok then return nil, uerr end
+  return unpack(r, 2, r.n)
+end
+-- withLock for the graph helpers: they raise on engine failures, so a failed lock raises too.
+local function locked(self, fn, level)
+  local r = packN(self:withLock(fn))
+  if r[1] == nil and r.n >= 2 and type(r[2]) == "string" then error(r[2], level + 1) end
+  return r[1]
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -833,8 +912,15 @@ end
 
 local function ckey(m, c) return m * 65536 + c end
 
+-- after() for internal work that belongs to module m (auto note-offs, pulse holds): removeModule drops it.
+local function afterFor(self, m, seconds, fn)
+  local id = self:after(seconds, fn)
+  self._timers[#self._timers].module = m
+  return id
+end
+
 function Project:_write(m, c, v, scaled)                 -- the raw write used by ctl() and the ramp engine
-  local rc = sv.sv_set_module_ctl_value(self.slot, m, c, v, scaled)
+  local rc = sv.sv_set_module_ctl_value(live(self), m, c, v, scaled)
   self._last[ckey(m, c)] = { v = v, scaled = scaled, frame = S.frame }
   return rc
 end
@@ -981,7 +1067,7 @@ function Project:ctlPulse(module, ctl, peak, rise, fall, curve, opts)
   end
   self:ctlRamp(m, c, peak, rise, curve, { scaled = scaled, from = opts.from, onDone = function()
     if not mine() then return end
-    if opts.hold and opts.hold > 0 then self:after(opts.hold, back) else back() end
+    if opts.hold and opts.hold > 0 then afterFor(self, m, opts.hold, back) else back() end
   end })
   self._pulse[key] = cur
 end
@@ -1032,7 +1118,10 @@ function Project:update(dt)
         if v ~= r.sent then r.sent = v; self:_write(r.m, r.c, v, r.scaled) end
         if f >= 1 and self._ramps[k] == r then
           self._ramps[k] = nil
-          if r.onDone then r.onDone(self) end
+          if r.onDone then
+            r.onDone(self)
+            if not self._h then return end                        -- the callback closed the project
+          end
         end
       end
     end
@@ -1044,7 +1133,10 @@ function Project:update(dt)
       if t.due <= self.clock then due[#due + 1] = t; table.remove(self._timers, i) end
     end
     table.sort(due, function(a, b) if a.due ~= b.due then return a.due < b.due end return a.id < b.id end)
-    for _, t in ipairs(due) do t.fn(self) end
+    for _, t in ipairs(due) do
+      if not self._h then return end                              -- an earlier callback closed the project
+      t.fn(self)
+    end
   end
 end
 
@@ -1079,8 +1171,9 @@ function Project:_allocTrack()
 end
 
 function Project:_off(track)
+  local slot = live(self)
   local rec = self._tracks[track]
-  sv.sv_send_event(self.slot, track, lib.NOTE_OFF, 0, rec and (rec.module + 1) or 0, 0, 0)
+  sv.sv_send_event(slot, track, lib.NOTE_OFF, 0, rec and (rec.module + 1) or 0, 0, 0)
   self._tracks[track] = nil
 end
 
@@ -1099,7 +1192,7 @@ function Project:note(module, note, vel, track, duration)
   local rec = { module = m, note = n, t = self.clock }
   self._tracks[track] = rec
   if duration then
-    self:after(duration, function() if self._tracks[track] == rec then self:_off(track) end end)
+    afterFor(self, m, duration, function() if self._tracks[track] == rec then self:_off(track) end end)
   end
   return track
 end
@@ -1444,9 +1537,9 @@ function Project:addModule(modType, name, x, y, z)
   local typ = resolveModuleType(modType)
   name = name or typ
   x, y, z = x or 0, y or 0, z or 0
-  local id = self:withLock(function()
+  local id = locked(self, function()
     return sv.sv_new_module(self.slot, typ, name, x, y, z)
-  end)
+  end, 2)
   if not id or id < 0 then error(newModuleError(modType, name, id), 2) end
   self:refresh()
   return id
@@ -1464,13 +1557,13 @@ function Project:loadModule(pathOrData, x, y, z)
     error("loadModule: could not read " .. tostring(pathOrData) .. ": " .. tostring(size), 2)
   end
   local label = (type(pathOrData) == "string" and #pathOrData < 300 and kind ~= "memory") and pathOrData or "<data>"
-  local id = self:withLock(function()
+  local id = locked(self, function()
     if data then
       local ptr = type(data) == "string" and ffi.cast("void*", data) or ffi.cast("void*", data:getPointer())
       return sv.sv_load_module_from_memory(self.slot, ptr, size, x, y, z)
     end
     return sv.sv_load_module(self.slot, pathOrData, x, y, z)
-  end)
+  end, 2)
   if not id or id < 0 then
     error(("loadModule: could not load '%s' (code %s). %s"):format(label, tostring(id), lib.getLog(300)), 2)
   end
@@ -1478,7 +1571,22 @@ function Project:loadModule(pathOrData, x, y, z)
   return id
 end
 
---- Remove a module by name or id. Refuses to remove Output (module 0).
+-- Forget every piece of Lua-side state that points at module m: ramps, pulses, cached controller writes and
+-- names, note records, and delayed work tagged with m (auto note-offs, pulse holds). SunVox reuses freed module
+-- numbers, so anything left behind would land on the next module created with that id.
+local function invalidateModule(self, m)
+  for _, t in ipairs({ self._ramps, self._pulse, self._last }) do
+    local drop = {}
+    for k in pairs(t) do if math.floor(k / 65536) == m then drop[#drop + 1] = k end end
+    for _, k in ipairs(drop) do t[k] = nil end
+  end
+  self._ctls[m] = nil
+  for track, rec in pairs(self._tracks) do if rec.module == m then self._tracks[track] = nil end end
+  for i = #self._timers, 1, -1 do if self._timers[i].module == m then table.remove(self._timers, i) end end
+end
+
+--- Remove a module by name or id. Refuses to remove Output (module 0). Cancels its ramps, pulses, note records and
+--- internal delayed work (auto note-offs, pulse holds); timers you scheduled yourself with after() are left alone.
 function Project:removeModule(mod)
   live(self)
   if (type(mod) == "number" and mod == 0) or (type(mod) == "string" and mod:lower() == "output") then
@@ -1486,10 +1594,11 @@ function Project:removeModule(mod)
   end
   local m = self:module(mod)
   if m == 0 then error("cannot remove the Output module (0)", 2) end
-  local rc = self:withLock(function()
+  local rc = locked(self, function()
     return sv.sv_remove_module(self.slot, m)
-  end)
+  end, 2)
   if rc ~= 0 then error(("sv_remove_module failed (code %s) for module %s"):format(tostring(rc), tostring(mod)), 2) end
+  invalidateModule(self, m)
   self:refresh()
   return true
 end
@@ -1498,9 +1607,9 @@ end
 function Project:connect(src, dst)
   live(self)
   local s, d = self:module(src), self:module(dst)
-  local rc = self:withLock(function()
+  local rc = locked(self, function()
     return sv.sv_connect_module(self.slot, s, d)
-  end)
+  end, 2)
   if rc ~= 0 then
     error(("sv_connect_module failed (code %s) %s -> %s"):format(tostring(rc), tostring(src), tostring(dst)), 2)
   end
@@ -1511,9 +1620,9 @@ end
 function Project:disconnect(src, dst)
   live(self)
   local s, d = self:module(src), self:module(dst)
-  local rc = self:withLock(function()
+  local rc = locked(self, function()
     return sv.sv_disconnect_module(self.slot, s, d)
-  end)
+  end, 2)
   if rc ~= 0 then
     error(("sv_disconnect_module failed (code %s) %s -> %s"):format(tostring(rc), tostring(src), tostring(dst)), 2)
   end
@@ -1587,7 +1696,7 @@ function Project:buildGraph(spec)
   end
 
   local ids = {}
-  self:withLock(function()
+  locked(self, function()
     for _, m in ipairs(mods) do
       local id
       local file = m.file or m.sunsynth
@@ -1607,7 +1716,7 @@ function Project:buildGraph(spec)
       local src, dst = routeEnds(r)
       self:connect(src, dst)
     end
-  end)
+  end, 2)
   self:refresh()
 
   for _, m in ipairs(mods) do
