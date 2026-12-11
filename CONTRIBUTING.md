@@ -61,7 +61,8 @@ The code uses both `error()` and `return nil, err`, and each has a pattern:
 - **`return nil, err` for failures outside the programmer's control**: engine or OS failures, files, setup order.
   - Examples: `sunvox.init()` (library not found, `sv_init` failed), `sunvox.load()` (not initialised, unreadable, no `SVOX` header, engine load failed), `new()` (all 16 slots busy).
   - Users write `assert(sunvox.init())`.
-- **`error(msg, level)` for bad arguments or programmer mistakes**: unknown module or controller name, wrong type, unknown curve or flag, track out of range, unknown event-action key, a closed project.
+  - Calls that talk to the engine report a refusal with `nil, err` and leave Lua state unchanged, so a retry is safe: `noteOff` (notes whose off failed stay tracked), `allNotesOff`, `silence`, `bend`, `close` (the project stays open), `noteFreq` (`nil, err, track`: the note is playing at the nearest semitone) and a failed controller write inside `buildGraph` (which rolls back first).
+- **`error(msg, level)` for bad arguments or programmer mistakes**: unknown module or controller name, wrong type, unknown curve or flag, track out of range, a non-finite or out-of-range number (NaN, inf, a fractional frame count or track, Hz <= 0), unknown event-action key, a closed project. Use the `finiteArg`, `rangeArg`, `positiveArg`, `intArg` and `trackArg` helpers in `sunvox.lua` for every number that reaches native code.
   - Pass a level so the message points at the caller (usually 2, 3 from deeper helpers).
 - **Messages help the user fix the problem.** They name the function, quote the bad value, and list the valid options:
   `"controller 'Cutof' not found on module 'FILTER'. Controllers (index 'name'; SunVox's app shows index+1): ..."`
@@ -83,11 +84,11 @@ bash tools/run_tests.sh
 
 It needs LÖVE 11.5, `xvfb-run` and python3.
 
-A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **299 checks, 0 failed**; (2) a zipped `.love`: **299 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
+A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **358 checks, 0 failed**; (2) a zipped `.love`: **358 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
 
 The Fail Better proof of concept has its own runner, and its README reports 59/59 autoplay checks. That suite is not part of this repository.
 
-**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 299 checks green, and document new API in the README.
+**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 358 checks green, and document new API in the README.
 
 ## 6. Workflow
 
@@ -100,7 +101,7 @@ The Fail Better proof of concept has its own runner, and its README reports 59/5
 
 ## 7. Gotchas
 
-- **Loading the binary:** `ffi.load` needs a real file. From a zipped `.love` or a fused exe, the binary is copied to the save directory (`sunvox_lib/<LIB_VERSION>-<platform>-<arch>/`). `sunvox.libraryPath()` lists every path tried. The loader looks for `libs/` next to the module, so `require("lib.sunvox")` finds `lib/libs/`.
+- **Loading the binary:** `ffi.load` needs a real file. From a zipped `.love` or a fused exe, the binary is copied to the save directory (`sunvox_lib/<LIB_VERSION>-<platform>-<arch>/`). `sunvox.libraryPath()` lists every path tried. The loader looks for `libs/` next to the module, so `require("lib.sunvox")` finds `lib/libs/`. Each extracted copy is compared by SHA-256 content, written to a `.part` file, renamed into place (the old file is removed first, because Windows will not rename over an existing file), and verified after writing; a copy that fails or does not match is never loaded. Any loaded library must export every function in `REQUIRED_SYMBOLS`, and `init` refuses a runtime older than 2.1.
 - **Platforms:** the layout is `libs/<platform>/<arch>/sunvox.dll|so|dylib` (`libsunvox.so` on Android). Only linux/x64 is tested here. The cdef uses `__stdcall` on 32-bit Windows. On Windows, path separators are converted to `\`.
 - **Asynchronous writes:** `ctl`/`note` are applied by the audio thread at the next block. `getCtl` straight after `ctl` may return the old value. The ramp engine therefore starts from the value it last wrote (`self._last`). Respect this for F6 snapshots.
 - **Time sources:** `sv_get_ticks()`, the `ticks` argument of `sv_audio_callback`, `sv_set_event_t` (declared but not yet wrapped), and `sv_get_time_map`. F1 must say which one it uses, and behave the same offline and in real time.

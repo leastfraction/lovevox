@@ -292,7 +292,8 @@ function Clock:_playAction(ev)
     -- (voice reuse), or the note was already released, the off is spent without touching the track.
     if ev.rec and self.project._tracks[ev.track] ~= ev.rec then return true end
     return self:_withTimestamp(ev.time, function()
-      self.project:noteOff(ev.module, nil, ev.track)
+      local n, e = self.project:noteOff(ev.module, nil, ev.track)
+      if n == nil then return nil, e end
       return true
     end)
   end
@@ -316,7 +317,8 @@ function Clock:_playAction(ev)
     if action.fn then action.fn(ev.step, ev.time) end
     if action.off ~= nil then
       local o = action.off
-      self.project:noteOff(action.module, o ~= true and o or nil, track)
+      local n, e = self.project:noteOff(action.module, o ~= true and o or nil, track)
+      if n == nil then return nil, e end
     end
     if action.freq ~= nil then
       local hz = action.freq

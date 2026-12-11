@@ -86,6 +86,7 @@ function love.update(dt)
     sampleAcc = sampleAcc + dt * (sunvox.getSampleRate() or 44100)
     local n = math.floor(sampleAcc)
     sampleAcc = sampleAcc - n
+    n = math.min(n, 44100 * 10)               -- after a long stall (sleep, debugger) skip ahead, don't render minutes
     if n > 0 then sunvox.render(n) end
   end
 end

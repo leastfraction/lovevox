@@ -134,7 +134,7 @@ Notes go to **generator** modules via `sv_send_event`. A note sounds until its n
 Numbers that reach the engine are checked first: NaN, infinity, non-positive frequencies, fractional frame counts or
 tracks, and tracks outside 0..31 raise an error naming the function and argument (`render`, `audioCallback`, the
 pitch helpers, `note`, `noteOff`, `bend`, `noteFreq`, `send`, `after`, `ctl`, `setBase`, `ctlRamp`, `ctlPulse`,
-`volume`, `rewind`, `addModule`/`loadModule` coordinates, and the clock). A controller write the engine refuses is not
+`volume`, `rewind`, `addModule`/`loadModule` coordinates, and the clock). They also raise on negative `volume`, `ctlRamp` seconds, `ctlPulse` rise/fall/hold and `note` duration, and on a `signalLevel` channel above 1. A controller write the engine refuses is not
 remembered, and a ramp only completes (and runs `onDone`) once its final value has been written.
 - `proj:send(track, note, vel, module, ctl, ctlVal)`: the raw `sv_send_event` (module is 0-based here, +1 is added for you).
 
@@ -304,7 +304,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `299 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `358 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,
