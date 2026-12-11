@@ -63,7 +63,7 @@ In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not 
 Zipped `.love` / fused exe: a DLL cannot be loaded from inside a zip, so the matching binary is copied to the save
 directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`, refreshed when the size differs) and loaded from there.
 
-The LÖVE save identity is `lovevox` (`t.identity` in `conf.lua`). The generative example uses `lovevox_generative_poc`. The save directory follows that identity, so a binary copied for an older identity is left behind and the next launch copies it again under the new one.
+The LÖVE save identity is `lovevox` (`t.identity` in `conf.lua`). The generative example uses `lovevox_generative_poc`. The save directory follows that identity, so a binary copied for an older identity is left behind and the next launch copies it again under the new one. Builds from before the rename used the identity `love_sunvox`: its save folder (for example `%APPDATA%\LOVE\love_sunvox` on Windows, `~/.local/share/love/love_sunvox` on Linux, `~/Library/Application Support/LOVE/love_sunvox` on macOS) only holds that old copy of the binary and can be deleted.
 
 ## API overview
 
@@ -75,12 +75,12 @@ that lists the valid choices; *runtime failures* (init, load) return `nil, messa
 
 | call | notes |
 |---|---|
-| `sunvox.init(opts)` → `true` \| `nil, err` | `opts`: `freq`=44100, `channels`=2, `config` (sv_init string, e.g. `"buffer=1024"`), `flags` (list of `"NO_DEBUG_OUTPUT"`, `"OFFLINE"`, `"AUDIO_INT16"`, `"AUDIO_FLOAT32"`, `"ONE_THREAD"` or a number; default `NO_DEBUG_OUTPUT`), `debug=true` (keep the engine's console output), `offline=true` (= OFFLINE + AUDIO_FLOAT32 + ONE_THREAD: no audio device, you pull the audio), `libpath` / `libdir` (where the binary is) |
+| `sunvox.init(opts)` → `true` \| `nil, err` | `opts`: `freq`=44100, `channels`=2, `config` (sv_init string, e.g. `"buffer=1024"`), `flags` (list of `"NO_DEBUG_OUTPUT"`, `"OFFLINE"`, `"AUDIO_INT16"`, `"AUDIO_FLOAT32"`, `"ONE_THREAD"` or a number; default `NO_DEBUG_OUTPUT`), `debug=true` (keep the engine's console output), `offline=true` (= OFFLINE + AUDIO_FLOAT32 + ONE_THREAD: no audio device, you pull the audio; add `flags = {"AUDIO_INT16"}` for 16-bit samples instead). Passing both `AUDIO_INT16` and `AUDIO_FLOAT32` is an error, `libpath` / `libdir` (where the binary is) |
 | `sunvox.deinit()` | closes every project and the engine. Call it in `love.quit`. Idempotent; `init` may follow. A GC sentinel also calls it when the Lua state closes |
 | `sunvox.update(dt)` | once per frame: advances all projects' ramps, timers and auto note-offs |
 | `sunvox.load(source [, {force=true}])` → `proj` \| `nil, err` | `source`: a path (LÖVE filesystem first, so it works inside a `.love`; otherwise an OS path), the bytes of a `.sunvox` as a string, or a LÖVE `Data`/`FileData`. The engine "loads" any junk without complaint, so the `SVOX` header is checked first (`force` skips that) |
 | `sunvox.new([opts])` | empty project, for `proj:buildGraph` / `addModule` or the raw `sv_*` API. `opts.trackFirst` / `opts.trackLast` set the auto-note track range (default 8..31; pass `0, 31` to use every track) |
-| `sunvox.render(frames)` → `buffer, notSilent` | offline mode: pull `frames` of audio (interleaved stereo `float[]`, or `int16_t[]` with `AUDIO_INT16`); the buffer is reused. `sunvox.audioCallback(buf, frames, latency, ticks)` is the raw form |
+| `sunvox.render(frames)` → `buffer, notSilent` | offline mode: pull `frames` of audio (interleaved stereo `float[]`, or `int16_t[]` with `AUDIO_INT16`); the buffer is reused within a session (a new `init` always gets a new one). Needs an initialised offline engine. `sunvox.audioCallback(buf, frames, latency, ticks)` is the raw form (`nil, err` if the engine is not initialised) |
 | `sunvox.raw()` | the ffi namespace with every `sv_*` function (`sunvox.raw().sv_get_time_map(...)`); slot = `proj.slot` |
 | `sunvox.getVersion()` `getSampleRate()` `getLog(n)` `getTicks()` `isInitialized()` `libraryPath()` | `libraryPath()` → path, how it was found, list of everything tried |
 | `sunvox.platform()` | `{platform, arch, file, rel}` e.g. `linux/x64/sunvox.so` |
@@ -94,7 +94,7 @@ standby), `pause()`, `resume()`, `rewind(line)`, `isPlaying()`, `endOfSong()`, `
 `volume([v])` (0..1 where 1 = 100 %; returns the previous value; no argument just reads),
 `currentLine([fine])`, `signalLevel([channel])` (0..1), `name()`, `setName(s)`, `bpm()`, `tpl()`, `lengthLines()`,
 `lengthFrames()`, `lengthSeconds()`, `save(path)`, `saveToString()`, `close()`, `isClosed()`.
-**Locking:** `lock()`, `unlock()`, `withLock(fn, ...)` (unlocks even if `fn` errors).
+**Locking:** `lock()` → `true` | `nil, err`; `unlock()` → `true`, `false` when nothing is locked (no engine call), `nil, err` if the engine refuses; `withLock(fn, ...)` returns all of `fn`'s results (nils included), does not run `fn` if the lock fails (`nil, err`), unlocks even if `fn` errors, and returns `nil, err` if the final unlock fails. `close()` inside `withLock` is allowed. `saveToString()` → string | `nil, err`; on Windows it goes through a temporary file in the save directory (`sunvox_tmp/`, deleted straight away) so the DLL's memory block never has to be freed across C runtimes.
 
 ### Modules and controllers by name
 
@@ -142,7 +142,7 @@ Notes go to **generator** modules via `sv_send_event`. A note sounds until its n
   if no pulse is running, set the controller immediately. Use this for continuous game parameters (e.g. danger)
   that must coexist with one-shot filter swells.
 - `proj:ctlCancel(module, ctl)`, `ctlCancelAll()`, `isRamping([module, ctl])`.
-- `proj:after(seconds, fn)` → id, `proj:cancelTimer(id)`: timers on the project's update clock (`proj.clock`).
+- `proj:after(seconds, fn)` → id, `proj:cancelTimer(id)`: timers on the project's update clock (`proj.clock`). Calling `proj:close()` from a timer, ramp `onDone` or other callback is safe: the project's remaining timers, ramps, pulses and note records are dropped and the rest of that update stops.
 
 ### Graph builder
 
@@ -172,7 +172,7 @@ proj:note("Drone", "C2", 0.55, 0)
   A bad type raises an error that lists them all.
 - `proj:loadModule(pathOrData, x, y, z)` → module id. Path (LÖVE filesystem or OS), raw `.sunsynth` bytes, or a LÖVE `Data`.
 - `proj:connect(src, dst)` / `proj:disconnect(src, dst)` — names or ids, including `"Output"` / `0`.
-- `proj:removeModule(nameOrId)` — refuses to remove Output (module 0).
+- `proj:removeModule(nameOrId)` — refuses to remove Output (module 0). Cancels that module's ramps, pulses, note records, auto note-offs and pulse holds, so a module created later with the same id is not touched by them. Timers you scheduled yourself with `after()` are left alone.
 - `proj:buildGraph(spec)` — creates every module and wires them inside **one** `withLock`, refreshes the name cache
   once, then applies controllers. Duplicate names (including a clash with an existing module) fail immediately.
 

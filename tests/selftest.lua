@@ -422,6 +422,18 @@ function T.run(ctx)
   local p3 = assert(sunvox.load(fdata))
   check("load from a LOVE FileData", p3:lengthLines() == 64)
   p2:close(); p3:close()
+  -- H2: the Windows serialisation path (temp file via sv_save) runs on every platform here
+  local fb, ferr = proj:_saveToStringFile()
+  check("saveToString temp-file path (used on Windows) gives a .sunvox", type(fb) == "string" and fb:sub(1, 4) == "SVOX", ferr or (fb and #fb))
+  local p4 = fb and sunvox.load(fb)
+  check("...and it round-trips through load from memory", p4 and p4:name() == "lovevox demo" and p4:module("dist") == 4 and p4:lengthLines() == 64)
+  if p4 then p4:close() end
+  check("...and the temporary file is deleted", #love.filesystem.getDirectoryItems("sunvox_tmp") == 0)
+  local rt = bytes and sunvox.load(bytes)
+  local bytes2 = rt and rt:saveToString()
+  check("saveToString of a reloaded project round-trips again", type(bytes2) == "string" and bytes2:sub(1, 4) == "SVOX" and sunvox.load(bytes2) ~= nil)
+  if rt then rt:close() end
+  collectgarbage(); collectgarbage()
   local nf, nerr = sunvox.load("assets/does_not_exist.sunvox")
   check("load of a missing file returns nil + message", nf == nil and nerr:find("could not load") ~= nil, nerr and nerr:sub(1, 100))
   local ng, gerr = sunvox.load("this is not a song at all, just text")
@@ -436,6 +448,27 @@ function T.run(ctx)
   check("withLock returns fn's values", select("#", proj:withLock(function(a, b) return a + b, "x" end, 1, 2)) == 2 and (proj:withLock(function(a, b) return a + b, "x" end, 1, 2)) == 3 and proj:withLock(function(a) return a end, 9) == 9)
   local le = errmsg(proj.withLock, proj, function() error("boom") end)
   check("withLock re-raises and still unlocks", le and le:find("boom") and proj:withLock(function() return true end))
+  local function pack(...) return { n = select("#", ...), ... } end
+  local wr = pack(proj:withLock(function() return 1, nil, 3, nil end))
+  check("withLock keeps embedded and trailing nils (exact return count)", wr.n == 4 and wr[1] == 1 and wr[2] == nil and wr[3] == 3 and wr[4] == nil, wr.n)
+  check("withLock with no results returns nothing", select("#", proj:withLock(function() end)) == 0)
+  local u1, u2 = proj:unlock()
+  check("unmatched unlock() returns false without calling sv_unlock_slot", u1 == false and type(u2) == "string" and proj._lockDepth == 0, u2)
+  check("...and lock/unlock still pair up afterwards", proj:lock() == true and proj:unlock() == true and proj:unlock() == false)
+  local ranLocked = false
+  proj.lock = function() return nil, "simulated lock failure" end
+  local lr, lerr = proj:withLock(function() ranLocked = true; return 1 end)
+  local ge = errmsg(proj.addModule, proj, "Generator", "NeverMade")
+  proj.lock = nil
+  check("withLock: a failed lock does not run fn and returns nil, err", lr == nil and lerr == "simulated lock failure" and not ranLocked, lerr)
+  check("graph helpers raise when the lock fails", ge ~= nil and ge:find("simulated lock failure") ~= nil, ge)
+  proj.unlock = function(self) sunvox.Project.unlock(self); return nil, "simulated unlock failure" end
+  local ur, uerr = proj:withLock(function() return 5 end)
+  proj.unlock = nil
+  check("withLock surfaces an unlock failure as nil, err", ur == nil and uerr == "simulated unlock failure" and proj._lockDepth == 0, uerr)
+  local cl = assert(sunvox.new())
+  local okc = pcall(cl.withLock, cl, function() cl:close() end)
+  check("close() inside withLock is allowed and releases the lock", okc and cl:isClosed() and cl._lockDepth == 0)
 
   section("update() dt guard (no silent clamp of positive dt)")
   local clock0 = proj.clock
@@ -975,6 +1008,8 @@ function T.run(ctx)
   check("a running clock does not store stamps by default", plain._stamps == nil)
   quiet:close()
   check("setAudioSlice rejects a bad size", (errmsg(sunvox.setAudioSlice, 1.5) or ""):find("positive integer") ~= nil)
+  check("setAudioSlice rejects inf and nan", (errmsg(sunvox.setAudioSlice, math.huge) or ""):find("positive integer") ~= nil
+    and (errmsg(sunvox.setAudioSlice, 0/0) or ""):find("positive integer") ~= nil and sunvox.AUDIO_SLICE == 16)
   sunvox.setAudioSlice(64)
   check("setAudioSlice changes the render slice", sunvox.AUDIO_SLICE == 64)
   sunvox.setAudioSlice(16)
@@ -984,6 +1019,58 @@ function T.run(ctx)
   check("vendored require('lib.sunvox.clock') uses the parent module",
     vendored.beatsToSeconds(1, 60) == 1 and #violations == 0, table.concat(violations, "; "))
   package.loaded["lib.sunvox"] = nil
+
+  section("close() from inside a callback (H5)")
+  do
+    local c = assert(sunvox.new())
+    c:addModule("Generator", "G"); c:connect("G", "Output")
+    c:ctlRamp("G", "Volume", 0, 5, nil, { scaled = 0 })            -- still running when the project closes
+    c:note("G", "C5", nil, nil, 0)                                   -- auto note-off due in the same update
+    local later, newp = false, nil
+    c:after(0, function(p)
+      p:close()
+      newp = assert(sunvox.new())                                    -- may take the slot that was just freed
+      newp:addModule("Generator", "G")
+    end)
+    c:after(0, function() later = true end)
+    local ok, err = pcall(sunvox.update, 0.1)
+    check("close() inside a timer: the update finishes cleanly", ok, err)
+    check("...later timers of the closed project do not run", later == false and c:isClosed())
+    local v0 = newp:getCtl("G", "Volume", 0)
+    sunvox.update(1); sunvox.render(256); sunvox.update(1); sunvox.render(256)
+    check("...and its ramps do not reach a project opened in the freed slot", newp:getCtl("G", "Volume", 0) == v0,
+      ("slot %d -> %d, volume %d"):format(c.slot, newp.slot, newp:getCtl("G", "Volume", 0)))
+    newp:close()
+    local d = assert(sunvox.new())
+    d:addModule("Generator", "G")
+    d:ctlRamp("G", "Volume", 0, 0.01, nil, { scaled = 0, onDone = function(p) p:close() end })
+    d:ctlRamp("G", "Panning", 0, 5, nil, { scaled = 0 })
+    later = false
+    d:after(0, function() later = true end)
+    ok, err = pcall(sunvox.update, 0.1)
+    check("close() inside a ramp's onDone: other ramps and timers stop", ok and later == false and d:isClosed(), err)
+  end
+
+  section("removeModule invalidates the module's automation (H4)")
+  do
+    local h = assert(sunvox.new())
+    h:addModule("Generator", "Keep")
+    local a = h:addModule("Generator", "A")
+    h:ctlRamp("A", "Volume", 0, 10, nil, { scaled = 0 })
+    h:ctlPulse("A", "Panning", 0, 1, 1, nil, { scaled = 0, hold = 2 })
+    h:note("A", "C5", nil, nil, 5)
+    h:update(0.1); sunvox.render(256)
+    h:removeModule("A")
+    check("removeModule cancels the module's ramps and pulses", h:isRamping() == false)
+    check("...and drops its note records", h:activeTracks() == 0)
+    local b = h:addModule("Generator", "B")
+    local v0, p0 = h:getCtl("B", "Volume", 0), h:getCtl("B", "Panning", 0)
+    for _ = 1, 4 do h:update(2); sunvox.render(256) end
+    check("a module created afterwards is untouched by the old automation",
+      h:getCtl("B", "Volume", 0) == v0 and h:getCtl("B", "Panning", 0) == p0 and #h._timers == 0,
+      ("id %d -> %d, volume %d/%d"):format(a, b, h:getCtl("B", "Volume", 0), v0))
+    h:close()
+  end
 
   section("slots, GC cleanup, deinit")
   local held = {}
@@ -1025,6 +1112,39 @@ function T.run(ctx)
   check("stale finalizer did not close the new session's slot", fresh:lengthLines() == 64 and fresh:module("lead") == 1)
   fresh:note("LEAD", "C5"); check("...and it still plays", rms(8) > 0.005)
   fresh:close(); fresh0:close()
+
+  section("engine lifecycle: render buffer and session state (H1, M6)")
+  check("isOffline true during an offline session", sunvox.isOffline() == true)
+  sunvox.deinit()
+  check("deinit clears isOffline", sunvox.isOffline() == false)
+  check("render after deinit raises", (errmsg(sunvox.render, 64) or ""):find("offline") ~= nil)
+  local acOk, acErr = sunvox.audioCallback(ffi.new("float[?]", 128), 64)
+  check("audioCallback after deinit: nil + message", acOk == nil and tostring(acErr):find("not initialised") ~= nil, acErr)
+  local fe = errmsg(sunvox.init, { flags = { "OFFLINE", "AUDIO_INT16", "AUDIO_FLOAT32", "ONE_THREAD" } })
+  check("init rejects AUDIO_INT16 together with AUDIO_FLOAT32", fe ~= nil and fe:find("cannot be combined") ~= nil and not sunvox.isInitialized(), fe)
+  local function renderPeak(frames)
+    local q = assert(sunvox.load(DEMO)); q:note("LEAD", "C5", 1)
+    local buf, peak, sound = nil, 0, false
+    for _ = 1, 8 do
+      local s; buf, s = sunvox.render(frames); sound = sound or s
+      for i = 0, frames * 2 - 1 do peak = math.max(peak, math.abs(buf[i])) end
+    end
+    q:close()
+    return tostring(ffi.typeof(buf)), peak, sound
+  end
+  check("offline init with AUDIO_INT16", sunvox.init{ offline = true, flags = { "AUDIO_INT16", "NO_DEBUG_OUTPUT" } } == true)
+  local k1, pk1 = renderPeak(1024)
+  check("INT16 session renders int16 samples", (k1:find("short") or k1:find("int16")) ~= nil and pk1 > 50, k1 .. " peak " .. pk1)
+  sunvox.deinit()
+  check("FLOAT32 session after INT16", sunvox.init{ offline = true } == true)
+  local k2, pk2 = renderPeak(1024)
+  check("...gets a new float buffer (no reuse of the int16 one)", k2:find("float") ~= nil and pk2 > 0.001 and pk2 < 4, k2 .. " peak " .. pk2)
+  sunvox.deinit()
+  check("INT16 again after FLOAT32", sunvox.init{ offline = true, flags = { "AUDIO_INT16", "NO_DEBUG_OUTPUT" } } == true)
+  local k3, pk3 = renderPeak(512)
+  check("...gets an int16 buffer again, even for a smaller block", (k3:find("short") or k3:find("int16")) ~= nil and pk3 > 50, k3 .. " peak " .. pk3)
+  sunvox.deinit()
+  sunvox.init{ offline = true }
 
   section("globals")
   check("no global reads of undeclared names, no global writes (strict env)", #violations == 0, table.concat(violations, "; "))
