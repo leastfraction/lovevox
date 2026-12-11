@@ -75,6 +75,9 @@ local function u32(n)
   return n
 end
 
+local HUGE = math.huge
+local function isFinite(v) return type(v) == "number" and v == v and v ~= HUGE and v ~= -HUGE end
+
 local function tickArg(n)
   n = u32(n)
   if n >= 2147483648 then n = n - 4294967296 end
@@ -84,7 +87,7 @@ end
 local function velRaw(v)
   if v == nil then return 0 end
   if type(v) ~= "number" then error("vel must be a number 0..1, got " .. type(v), 3) end
-  if v < 0 or v > 1 then error(("vel must be 0..1, got %s"):format(tostring(v)), 3) end
+  if not isFinite(v) or v < 0 or v > 1 then error(("vel must be 0..1, got %s"):format(tostring(v)), 3) end
   return 1 + math.floor(v * 128 + 0.5)
 end
 
@@ -217,8 +220,23 @@ local function validateAction(action, fn)
   if needsModule and action.module == nil then
     error(fn .. ": action needs a module", 3)
   end
-  if action.duration ~= nil and (type(action.duration) ~= "number" or action.duration < 0) then
-    error(("duration must be a number >= 0, got %s"):format(tostring(action.duration)), 3)
+  if action.duration ~= nil and (not isFinite(action.duration) or action.duration < 0) then
+    error(("%s: duration must be a finite number >= 0, got %s"):format(fn, tostring(action.duration)), 3)
+  end
+  if action.freq ~= nil and (not isFinite(action.freq) or action.freq <= 0) then
+    error(("%s: freq must be a finite number > 0 (Hz), got %s"):format(fn, tostring(action.freq)), 3)
+  end
+  if action.vel ~= nil and (not isFinite(action.vel) or action.vel < 0 or action.vel > 1) then
+    error(("%s: vel must be a number 0..1, got %s"):format(fn, tostring(action.vel)), 3)
+  end
+  for _, k in ipairs({ "value", "to" }) do
+    if action[k] ~= nil and not isFinite(action[k]) then
+      error(("%s: %s must be a finite number, got %s"):format(fn, k, tostring(action[k])), 3)
+    end
+  end
+  if action.track ~= nil and not (isFinite(action.track) and action.track == math.floor(action.track)
+      and action.track >= 0 and action.track < sunvox.MAX_TRACKS) then
+    error(("%s: track must be an integer 0..%d, got %s"):format(fn, sunvox.MAX_TRACKS - 1, tostring(action.track)), 3)
   end
 end
 
@@ -278,8 +296,23 @@ function Clock:_playAction(ev)
       return true
     end)
   end
+  -- Pick the note's track now (as proj:note would) so pending note-offs on it can be flushed first.
+  local track = action.track
+  if track == nil and (action.note ~= nil or action.freq ~= nil) and action.off == nil then
+    track = self.project:_allocTrack()
+  end
+  -- A clock note-off due at or before this event, on a track this event is about to reuse or release, is sent
+  -- now, ahead of it, while its note still owns the track. Otherwise the new note's record would make that
+  -- off skip (and the older note would ring on until this event), and an off queued after this event's
+  -- note-on would reach the engine after it.
+  local offModule
+  if action.off ~= nil and track == nil then offModule = self.project:module(action.module) end
+  local fok, ferr = self:_flushOffs(function(o)
+    if track ~= nil then return o.track == track end
+    return offModule ~= nil and o.rec ~= nil and o.rec.module == offModule
+  end, ev.time)
+  if not fok then return nil, ferr end
   local function go()
-    local track = action.track
     if action.fn then action.fn(ev.step, ev.time) end
     if action.off ~= nil then
       local o = action.off
@@ -291,9 +324,10 @@ function Clock:_playAction(ev)
       local used, err = self.project:note(action.module, n, action.vel, track)
       if used == nil then return nil, err end
       ev.firedRec = self.project._tracks[used]
-      self.project:bend(used, hz, action.module)
       ev.firedTrack = used
       ev.firedNote = n
+      local bok, berr = self.project:bend(used, hz, action.module)
+      if not bok then return nil, berr end
     elseif action.note ~= nil then
       local used, err = self.project:note(action.module, action.note, action.vel, track)
       if used == nil then return nil, err end
@@ -316,6 +350,24 @@ function Clock:_playAction(ev)
     return true
   end
   return self:_withTimestamp(ev.time, go)
+end
+
+function Clock:_flushOffs(match, before)
+  local list = {}
+  for i = 1, #self.events do
+    local o = self.events[i]
+    if o.kind == "off" and not o.sent and not o.cancelled and o.time <= before + 1e-12 and match(o) then
+      list[#list + 1] = o
+    end
+  end
+  if #list == 0 then return true end
+  table.sort(list, function(a, b) if a.time ~= b.time then return a.time < b.time end return a.id < b.id end)
+  for _, o in ipairs(list) do
+    local ok, err = self:_playAction(o)
+    if not ok then return nil, err end
+    o.sent = true
+  end
+  return true
 end
 
 function Clock:_armOff(ev)
@@ -364,8 +416,8 @@ function Clock:_fire(ev)
   else
     ev.firedTrack, ev.firedNote, ev.firedRec = nil, nil, nil   -- a repeat's earlier occurrence must not arm this one
     local ok, err = self:_playAction(ev)
+    self:_armOff(ev)                       -- a note that did start still gets its off, even if a later step failed
     if not ok then return nil, err end
-    self:_armOff(ev)
   end
   if ev.kind == "every" then
     ev.step = ev.step + 1
@@ -390,8 +442,19 @@ function Clock:_skipStale(ev)
   if self.late ~= "drop" then return false end
   if ev.kind == "off" then return false end      -- a dropped note-off would leave its note stuck on
   if ev.time >= self.frameStart - 1e-9 then return false end
+  if ev.releases and ev.kind ~= "every" then return false end   -- an explicit off= is never dropped either
   if ev.kind == "every" then
     local guard = 0
+    if ev.releases then
+      -- skip to the last stale occurrence and fire that one late, so its off= still goes out once
+      while self:_secondsAt(ev.beat + ev.stepBeats) < self.frameStart - 1e-9 and guard < 100000 do
+        ev.step = ev.step + 1
+        ev.beat = ev.beat + ev.stepBeats
+        ev.time = self:_secondsAt(ev.beat)
+        guard = guard + 1
+      end
+      return false
+    end
     while ev.time < self.frameStart - 1e-9 and guard < 100000 do
       ev.step = ev.step + 1
       ev.beat = ev.beat + ev.stepBeats
@@ -429,12 +492,13 @@ end
 --- Returns a handle for cancel. The action is a function(step, time) or an event table
 --- (module, note|freq, vel, track, duration, ctl, value|to, off, fn).
 function Clock:at(beat, action)
-  if type(beat) ~= "number" then error("clock:at(beat, action): beat must be a number", 2) end
+  if not isFinite(beat) then error("clock:at(beat, action): beat must be a finite number, got " .. tostring(beat), 2) end
   validateAction(action, "clock:at")
   self._id = self._id + 1
   return push(self, {
     id = self._id, kind = "once", beat = beat, time = self:_secondsAt(beat),
     action = action, step = 1, cancelled = false, sent = false,
+    releases = type(action) == "table" and action.off ~= nil,   -- explicit off=: protected like a duration off
   })
 end
 
@@ -463,19 +527,26 @@ function Clock:every(subdivision, action)
   return push(self, {
     id = self._id, kind = "every", beat = boundary, stepBeats = step, time = self:_secondsAt(boundary),
     action = action, step = 1, cancelled = false, sent = false,
+    releases = type(action) == "table" and action.off ~= nil,
   })
 end
 
 --- Drop a handle from at / quantize / every. Once a note-on has been handed to SunVox, cancel cannot pull it
 --- back, so its pending note-off is kept and still releases that note; only occurrences not yet sent are dropped.
+--- A one-shot event with off= is a release too: cancel keeps it and returns false. Cancelling an every() that
+--- has off= stops the repeat (true).
 function Clock:cancel(handle)
   if type(handle) ~= "table" or handle.id == nil then
     error("clock:cancel(handle): expected a handle from at, quantize, or every", 2)
   end
+  local kept = false
   for i = 1, #self.events do
     local ev = self.events[i]
-    if ev.id == handle.id and ev.kind ~= "off" then ev.cancelled = true end
+    if ev.id == handle.id and ev.kind ~= "off" then
+      if ev.releases and ev.kind ~= "every" then kept = true else ev.cancelled = true end
+    end
   end
+  if kept then return false end
   handle.cancelled = true
   return true
 end
@@ -502,6 +573,11 @@ local function installSource(self)
   removeSource(self)
   local tl = timeline
   if not tl or sunvox.getAudioTimeSource() ~= tl.fn then
+    -- The old timeline is gone (sunvox.deinit cleared it, or someone installed another source): its clocks drop
+    -- out. They stop, and start() puts them on the new timeline.
+    if tl then
+      for c in pairs(tl.users) do c._installed, c._tl, c.running = false, nil, false end
+    end
     -- Wall-stamped events sit at sv_get_ticks(). Stay 2^30 ticks (~6 h) ahead so
     -- they are already in the past. Tick 0 means "as soon as possible".
     local wall = tonumber(sunvox.raw().sv_get_ticks()) or 0
@@ -556,8 +632,8 @@ end
 
 --- Change tempo from the next event onward. Beats already played stay where they were.
 function Clock:setBpm(bpm)
-  if type(bpm) ~= "number" or bpm <= 0 or bpm ~= bpm then
-    error(("clock:setBpm: bpm must be a number > 0, got %s"):format(tostring(bpm)), 2)
+  if not isFinite(bpm) or bpm <= 0 then
+    error(("clock:setBpm: bpm must be a finite number > 0, got %s"):format(tostring(bpm)), 2)
   end
   local beatsNow = self:_beatsAt(self.seconds)
   self.anchorSeconds = self.seconds
@@ -579,6 +655,12 @@ end
 --- (the fraction carries to the next frame). Returns true, or nil, err if a send fails.
 function Clock:update(dt)
   if not self.running then return true end
+  if self._installed and (not self._tl or sunvox.getAudioTimeSource() ~= self._tl.fn) then
+    local tl = self._tl
+    if tl then tl.users[self] = nil end
+    self._installed, self._tl, self.running = false, nil, false
+    return nil, "clock: the offline timeline was reset (sunvox.deinit or another audio-time source); call start() again"
+  end
   dt = dt or 0
   if type(dt) ~= "number" then error("clock:update(dt): dt must be a number", 2) end
   if dt ~= dt or dt < 0 then dt = 0 end
@@ -626,24 +708,24 @@ function clock.new(project, opts)
     end
     lpb = clock.TICKS_PER_BEAT / tpl
   end
-  if type(bpm) ~= "number" or bpm <= 0 then
-    error(("clock.new: bpm must be > 0, got %s"):format(tostring(bpm)), 2)
+  if not isFinite(bpm) or bpm <= 0 then
+    error(("clock.new: bpm must be a finite number > 0, got %s"):format(tostring(bpm)), 2)
   end
-  if type(lpb) ~= "number" or lpb <= 0 then
-    error(("clock.new: lpb must be > 0, got %s"):format(tostring(lpb)), 2)
+  if not isFinite(lpb) or lpb <= 0 then
+    error(("clock.new: lpb must be a finite number > 0, got %s"):format(tostring(lpb)), 2)
   end
   local beatsPerBar = opts.beatsPerBar or 4
-  if type(beatsPerBar) ~= "number" or beatsPerBar <= 0 then
-    error(("clock.new: beatsPerBar must be > 0, got %s"):format(tostring(beatsPerBar)), 2)
+  if not isFinite(beatsPerBar) or beatsPerBar <= 0 then
+    error(("clock.new: beatsPerBar must be a finite number > 0, got %s"):format(tostring(beatsPerBar)), 2)
   end
   local lookahead = opts.lookahead
   if lookahead == nil then lookahead = clock.DEFAULT_LOOKAHEAD end
-  if type(lookahead) ~= "number" or lookahead < 0 then
-    error(("clock.new: lookahead must be a number >= 0, got %s"):format(tostring(lookahead)), 2)
+  if not isFinite(lookahead) or lookahead < 0 then
+    error(("clock.new: lookahead must be a finite number >= 0, got %s"):format(tostring(lookahead)), 2)
   end
   local latency = opts.latency or 0
-  if type(latency) ~= "number" or latency < 0 then
-    error(("clock.new: latency must be a number >= 0, got %s"):format(tostring(latency)), 2)
+  if not isFinite(latency) or latency < 0 then
+    error(("clock.new: latency must be a finite number >= 0, got %s"):format(tostring(latency)), 2)
   end
   local late = opts.late or "keep"
   if late ~= "keep" and late ~= "drop" then
