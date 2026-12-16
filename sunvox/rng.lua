@@ -138,10 +138,14 @@ end
 
 --- Integer a..b inclusive; int(n) = 1..n.
 function Stream:int(a, b)
-  if b == nil then a, b = 1, a end
+  local single = b == nil
+  if single then a, b = 1, a end
   intArg(a, "stream:int", "a")
   intArg(b, "stream:int", "b")
-  if a > b then error(("stream:int: a must be <= b, got %s and %s"):format(tostring(a), tostring(b)), 2) end
+  if a > b then
+    if single then error(("stream:int(n): n must be an integer >= 1, got %s"):format(tostring(b)), 2) end
+    error(("stream:int: a must be <= b, got %s and %s"):format(tostring(a), tostring(b)), 2)
+  end
   return a + math.floor(self:float() * (b - a + 1))
 end
 

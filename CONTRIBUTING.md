@@ -90,11 +90,11 @@ bash tools/run_tests.sh
 
 It needs LÖVE 11.5, `xvfb-run` and python3.
 
-A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **751 checks, 0 failed**; (2) a zipped `.love`: **751 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
+A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **815 checks, 0 failed**; (2) a zipped `.love`: **815 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
 
 The Fail Better proof of concept has its own runner, and its README reports 59/59 autoplay checks. That suite is not part of this repository.
 
-**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 751 checks green, and document new API in the README.
+**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 815 checks green, and document new API in the README.
 
 ## 6. Workflow
 

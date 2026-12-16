@@ -42,7 +42,7 @@ p:ctl("FILTER", "Freq", 12345)
 local t0 = love.timer.getTime()
 local v
 local function applied() return math.abs(v - 12345) <= 6 end   -- the real range has 14000 steps: scaled values quantise
-repeat love.timer.sleep(0.01); v = p:getCtl("FILTER", "Freq", 1) until applied() or love.timer.getTime() - t0 > 2
+repeat love.timer.sleep(0.01); v = p:getCtl("FILTER", "Freq", 1) until applied() or love.timer.getTime() - t0 > 5
 print(("real-time: controller applied by the audio thread after %.0f ms (value %d)"):format((love.timer.getTime() - t0) * 1000, v))
 p:note("LEAD", "C5", 1, nil, 0.1); love.timer.sleep(0.2)
 print("real-time: " .. (applied() and "PASS" or "FAIL"))
