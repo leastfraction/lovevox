@@ -16,8 +16,9 @@
 -- A step whose note the engine refuses is reported through onError / getError(); nothing a voice does inside
 -- a clock callback raises, and the voice keeps scheduling.
 --
--- Error levels: error() in a public function body uses level 2; helpers raise at level 3; the shared
--- sunvox._args helpers get level 3 from a public body and level 4 from a helper. No tail calls into helpers.
+-- Error levels: error() in a public function body uses level 2; a helper called from a public body raises at
+-- level 3 and passes level + 1 to the helpers it calls; the shared sunvox._args helpers get level 3 from a public
+-- body and one more per helper frame. No tail calls into helpers.
 
 local loadedAs = ...
 local parentName = "sunvox"
@@ -58,7 +59,7 @@ end
 local function checkClock(clock, fn)
   if type(clock) ~= "table" or type(clock.at) ~= "function" or type(clock.cancel) ~= "function"
       or type(clock.project) ~= "table" or type(clock._subdivisionBeats) ~= "function" then
-    error(fn .. ": clock must be a sunvox.clock Clock", 2)
+    error(fn .. ": clock must be a sunvox.clock Clock", 3)
   end
 end
 
@@ -116,7 +117,7 @@ end
 
 -- Normalise one step item (helper; level = error level for its own error() calls).
 local function normStep(item, i, fn, level)
-  local al = level + 3                                   -- shared helpers add frames: land on the caller of the public function
+  local al = level + 1                                   -- rangeArg adds two frames (rangeArg, badArg) and blames one up: lands on the same caller
   local where = ("%s: step %d"):format(fn, i)
   if item == false or item == 0 or item == "." or item == "-" or item == " " then
     return { hit = false, chance = 1 }
@@ -173,7 +174,7 @@ local function normList(list, fn, level)
     error(fn .. ": pattern must be a non-empty array of steps", level)
   end
   local out = {}
-  for i = 1, #list do out[i] = normStep(list[i], i, fn, level) end
+  for i = 1, #list do out[i] = normStep(list[i], i, fn, level + 1) end
   return out
 end
 
@@ -199,22 +200,22 @@ end
 -- Any accepted pattern form -> normalised steps (helper).
 local function toSteps(pattern, fn, level)
   if type(pattern) == "string" then
-    local out = parseText(pattern, fn, level)
+    local out = parseText(pattern, fn, level + 1)
     return out
   end
-  local out = normList(pattern, fn, level)
+  local out = normList(pattern, fn, level + 1)
   return out
 end
 
 --- Normalised copy of a step list: rests, hits, or tables { hit, vel, chance, note, freq, duration, accent }.
 function rhythm.steps(list)
-  local out = normList(list, "rhythm.steps", 2)
+  local out = normList(list, "rhythm.steps", 3)
   return out
 end
 
 --- Steps from text: 'x' hit, 'X' accent (vel 1), '.', '-' or ' ' rest.
 function rhythm.parseSteps(text)
-  local out = parseText(text, "rhythm.parseSteps", 2)
+  local out = parseText(text, "rhythm.parseSteps", 3)
   return out
 end
 
@@ -279,7 +280,7 @@ function rhythm.newVoice(clock, spec)
   if spec.pattern == nil then error(fn .. ": spec.pattern is required", 2) end
   local steps = toSteps(spec.pattern, fn, 3)
   local stepSub = spec.step == nil and "1/8" or spec.step
-  local stepBeats = subdivisionBeats(clock, stepSub, fn, 2)
+  local stepBeats = subdivisionBeats(clock, stepSub, fn, 3)
   if spec.note ~= nil and spec.freq ~= nil then error(fn .. ": give spec.note or spec.freq, not both", 2) end
   if spec.note ~= nil and not noteValueOk(spec.note) then
     error(fn .. ": note must be a note name, a number 1..127 or a function, got " .. show(spec.note), 2)
@@ -418,7 +419,7 @@ end
 function Voice:start(subdivision)
   if self.playing then return self.stepHandle end
   local beats = self.stepBeats
-  if subdivision ~= nil then beats = subdivisionBeats(self.clock, subdivision, "voice:start", 2) end
+  if subdivision ~= nil then beats = subdivisionBeats(self.clock, subdivision, "voice:start", 3) end
   local now = self.clock:_beatsAt(self.clock:now())
   local q = math.floor(now / beats + 1e-9)
   local boundary = q * beats
