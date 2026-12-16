@@ -284,11 +284,13 @@ Microtonal playback needs a module that obeys `SET_PITCH` (the Generator does); 
 - `rhythm.newVoice(clock, spec)` → voice. `spec.pattern` is a boolean array, a steps array or a parseSteps string; it is copied, so later edits by the caller do not change the voice. `spec.module` is required for voices with hits. `spec.step` is the step length as a clock subdivision (default `"1/8"`). `spec.note` or `spec.freq` is the default pitch: a name, a number, or `function(stepIndex, loopCount)` (`stepIndex` is the 1-based pattern position, `loopCount` starts at 0), called when the step is scheduled. A step's own `note` or `freq` wins. `spec.vel` (default: the module's default velocity), `spec.accentVel` (default 1), `spec.duration` in seconds (default 90% of the step at the tempo when the step is scheduled), `spec.swing` 0..1, `spec.rotate` (integer steps), `spec.rng`, `spec.offset` (beats before the first step, relative to the next boundary), `spec.onStep(voice, stepIndex, beat, played)`, `spec.onError(voice, err)`. Unknown keys raise an error listing the valid ones.
 - Voice methods: `voice:start([subdivision])` starts on the next boundary of `subdivision` (default the step length) and returns the pending handle; starting a running voice does nothing. `voice:stop()` stops scheduling; notes already sounding end at their own note-off. `voice:isPlaying()`. `voice:setSteps(pattern)`, `voice:setSwing(swing)` and `voice:setChance(chance)` take effect from the next step not yet scheduled (a voice schedules one step ahead). `setChance` multiplies every step's chance by a global 0..1 factor. `voice:getError()` returns the last error reported by the voice.
 
+Scheduling: each step is one clock table action (`{ module, note|freq, vel, duration, fn }` for a hit, `{ fn }` for a rest or skipped step), queued one step ahead. The clock hands it over inside its lookahead window and stamps the note; the action's `fn` queues the next step. A voice uses only public clock API plus `clock:getBeat()`. A clock created with `late = "drop"` is refused by `rhythm.newVoice`, because a skipped step would end the chain. `stop()` cannot pull back a step already handed over inside the lookahead window (at most 0.1 s by default, which can be more than one step when steps are shorter than the lookahead); those steps still play and ends at its own note-off.
+
 Timing: step k (0-based since start) falls at `startBeat + k * stepBeats`, and odd steps are delayed by `swing * stepBeats / 3` beats. Swing 0 is straight, 1 is triplet feel, about 0.66 is a classic shuffle. Swing moves the note-on only. Each note is stamped by the clock at its step and gets a clock note-off after its duration, like a clock action with `duration`.
 
-Chance: when a step is scheduled, if `chance * globalChance < 1` the voice draws `rng()` once and plays the step if the draw is below that value. Chance 1 never draws; chance 0 never plays. The decision is made once per step, so a stall never re-rolls. `rng` is injectable and defaults to `math.random`; seeded, replayable streams are F4.
+Chance: when a step is scheduled, if `chance * globalChance < 1` the voice draws `rng()` once and plays the step if the draw is below that value. Chance 1 never draws; chance 0 never plays. The decision is made once per step, so a stall never re-rolls. `rng` is injectable and defaults to `math.random`; for replayable chance pass `stream:toFunction()` from `sunvox.rng`.
 
-Engine failures (a refused note) are reported through `onError`, or stored for `getError()`; they never raise out of `clock:update`, and the voice keeps going.
+An engine refusal of a voice note is reported like every clock action, as `nil, err` from `clock:update`; the voice keeps going. `onError`, or `getError()`, receives pitch-function, rng and `onStep` failures.
 
 ```lua
 local rhythm = require("sunvox.rhythm")
@@ -298,62 +300,31 @@ v:start("bar")
 
 Try `love examples/rhythm_garden` (the Rhythm bench).
 
-### Units: human units for controllers
+### Seeded streams
 
-`sunvox/units.lua`, loaded with `require("sunvox.units")`. Controller values in percent, Hz, dB or semitones instead of raw numbers.
+`sunvox/rng.lua`, loaded with `require("sunvox.rng")` (vendored: `require("lib.sunvox.rng")`). SplitMix64 streams ported from Fail Better. The same seed gives the same sequence on every platform. Nothing here calls `math.random`.
 
-```lua
-local units = require("sunvox.units")
-units.setCtl(proj, "Filter", "Freq", 500, "hz")        -- true | nil, err
-units.setCtl(proj, "Amp", "Volume", -6, "db")
-units.getCtl(proj, "Amp", "Volume", "db")              -- reads the last written value when lovevox wrote it
-units.rampCtl(proj, "Amp", "Volume", -12, 1, "db", "db") -- curve "db": moves evenly in dB
-units.toReal(proj, m, c, value, unit); units.fromReal(proj, m, c, real, unit)
-units.getUnits(proj, m, c)                             -- e.g. { "pct", "real", "display", "db" }
-units.define("MyModule", "Gain", { db = 256 })         -- add a mapping: { hz = true } | { db = unityReal } | { semitones = perSemitone }
-```
+- `rng.newStream(seed)` → stream. `seed` is an integer 0..4294967295 or a seed string like `"A3F0-9C21"` (hex digits, separators ignored).
+- `stream:child(name)` → stream. A child depends only on its parent's original seed and the name, never on draws made so far.
+- `stream:float()` → [0,1); `stream:range(a, b)` → [a,b); `stream:int(a[, b])` → integer a..b (`int(n)` = 1..n); `stream:chance(p)` → boolean (always draws once, even for p 0 or 1).
+- `stream:pick(list)`, `stream:shuffle(list)` (in place), `stream:weighted(list[, key])` (numeric field `key`, default `"weight"`, missing = 1; all zero → nil).
+- `stream:reset()` starts again from the seed. `stream:getState()` / `stream:setState(state)` save and resume the 64-bit state as 16 hex digits. `stream:getSeed()`; a child also has `stream.name`. `stream:toFunction()` → `function() return stream:float() end`, for rhythm `spec.rng`.
+- `rng.formatSeed(n)` → `"A3F0-9C21"`; `rng.parseSeed(s)` → integer or `nil, err`; `rng.freshSeed()` → a new seed from the clock, only for picking a seed.
+- Walks: `rng.newWalk(stream, opts)` with `opts.min`/`opts.max` (required), `opts.start` (default 1), `opts.moves` (weights by integer step, default `{ [-2]=1, [-1]=3, [0]=1, [1]=3, [2]=1 }`), `opts.edge` `"reflect"` (default), `"clamp"` or `"wrap"`. `walk:next()` moves and returns the new value, `walk:get()`, `walk:reset()` (start value, and the stream back to its start; a stream shared with something else is rewound for it too, so give each walk its own child stream), `walk:makeNoteFunction(scale)` → `function(stepIndex, loopCount)` returning `scale:getNote(walk:next())`, for rhythm `spec.note`. `rng.pickDegree(stream, scale[, from, to])`.
 
-Units: `pct` (0..100 across the controller's whole real range; 50 is the centre of a bipolar controller such as Panning), `real`, `display`, and `hz`, `db`, `semitones` only where the table below knows the controller. Values are converted to a real integer (rounded to the nearest step) and written with `scaled = 0`. A value outside the controller's range raises an error naming the range in that unit; nothing is clamped silently. Enum controllers accept only `real` and `display`. Reads come back rounded to the real step.
-
-The verified table (checked against lib 2.1.4d):
-
-| Unit | Controllers |
-|---|---|
-| hz (real = Hz) | Filter `Freq`, Filter Pro `Freq`, Analog generator `F.freq`, Echo `F.freq`, Distortion `Freq` |
-| db (0 dB = real) | Amplifier `Volume` (256), Filter Pro `Volume` (32768), EQ `Low`/`Middle`/`High` (256), Delay `Dry`/`Wet` (256), Echo `Dry` (256), Reverb `Dry` (256) |
-| semitones | Pitch shifter `Pitch` (10 display units per semitone, range -60..60) |
-
-The Pitch shifter is granular, so its tuning is approximate. Measured offline (sine, lib 2.1.4d): +5 st is 3 cents flat and +12 st is 6 cents sharp, but downward shifts run flat: -5 st is about 21 cents flat and -12 st about 44 cents flat. The scale (10 per semitone) is right; the error is the engine. For exact pitch, play the note at the pitch you want.
-
-Not in the table: Filter `Volume` is not unity at 0 dB by the sound check (about -0.3 dB, and it depends on the filter), Echo and Reverb `Wet` are not unity gains, and LFO `Transpose` is an enum controller (enums take only real/display). `units.define` adds any of these if you want them.
-
-dB: `real = unity * 10^(dB/20)`. Reading 0 gives `-inf`; writing `-inf` or a dB value below the smallest step gives real 0. `units.rampCtl` with curve `"db"` ramps linearly in dB (even loudness change); any other curve ramps linearly in real gain. If the start or the target is silence, the dB curve falls back to linear gain.
-
-Two additive `Project` methods support this: `proj:getLastWritten(module, ctl)` returns `v, scaled` of the last write that landed, or `nil`; `proj:getModuleType(module)` returns the type string.
-
-### Snapshots: capture and restore controllers
-
-`sunvox/snapshot.lua`, loaded with `require("sunvox.snapshot")`.
+Rule for replay: give each voice and each walk its own child stream, so adding a voice does not shift the others.
 
 ```lua
-local snapshot = require("sunvox.snapshot")
-local s = snapshot.capture(proj)                       -- every module except Output; or capture(proj, { "Amp", "Filter" })
-snapshot.restore(proj, s)                              -- true, skipped | nil, err
-snapshot.restore(proj, s, { seconds = 2, curve = "smooth", modules = { "Amp" } })
-local mid = snapshot.blend(a, b, 0.5)
-love.filesystem.write("slot1.txt", snapshot.toString(s))
-local back = snapshot.fromString(love.filesystem.read("slot1.txt"))
+local rng = require("sunvox.rng")
+local root = rng.newStream("A3F0-9C21")
+local walk = rng.newWalk(root:child("walk"), { min = 1, max = 8 })
+local v = rhythm.newVoice(clock, { module = "Pluck", pattern = rhythm.euclid(5, 16), step = "1/16",
+  note = walk:makeNoteFunction(music.newScale("C4", "minorPentatonic")), rng = root:child("chance"):toFunction() })
+v:setChance(0.8)
+-- replay: reset the streams and the walk, then start the voice again on the next bar
 ```
 
-A snapshot is plain data: `{ version = 1, modules = { [moduleName] = { { index, name, type, v, scaled, min, max, offset }, ... } } }`. Each controller stores the last value lovevox wrote, exactly and in the scaled mode it was written in; a controller lovevox never wrote stores its real readback. Controllers are matched by index and name, so modules with duplicate controller names (Echo has two `Right channel offset`) restore correctly. If the project has two modules with the same name, `capture` returns `nil, err`.
-
-`restore` writes normal controllers with `proj:ctl`, or ramps them with `proj:ctlRamp` when `opts.seconds` is above 0; enum controllers switch at the start. A missing module, or a controller whose index or name no longer matches, is listed in `skipped` (`"Module"` or `"Module/Ctl"`) and is not an error. If the engine refuses writes, restore keeps going and returns `nil, err` listing every refused controller.
-
-`blend(a, b, t)` interpolates normal controllers in real units (using each stored min/max/offset, so mixed scaled modes blend correctly) and stores the result as real; enums take `a` below 0.5 and `b` from 0.5; controllers present in only one snapshot are kept.
-
-Text format, for `love.filesystem.write`: a header line `lovevox-snapshot 1`, then one line per controller: module, index, name, type, v, scaled, min, max, offset, separated by tabs. `%`, tabs, newlines and other control characters in names are escaped as `%XX`. The round trip is lossless. `fromString` returns `nil, err` for text that is not a snapshot. Snapshots do not store rng stream state. `fromString` reads numbers with `tonumber` only (it never runs the text), accepts CRLF line ends and blank lines, and returns `nil, err` for a wrong header, a wrong field count, a non-finite number, a `scaled` other than 0, 1 or 2, or a negative or fractional index.
-
-Example: `love examples/dial_bench` (Dial bench).
+Try `love examples/seed_garden` (the Seed bench).
 
 ## Gotchas
 
@@ -407,7 +378,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `627 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `629 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

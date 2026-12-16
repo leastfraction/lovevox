@@ -402,7 +402,16 @@ function music.playChord(proj, module, notes, vel, duration)
     local t, err, started = playOne(proj, module, ns[i], vel, nil, duration)
     if not t then
       if started then tracks[#tracks + 1] = started end
-      for _, tr in ipairs(tracks) do pcall(proj.noteOff, proj, module, nil, tr) end
+      -- (h) report rollback note-offs that were refused, so a note left sounding is not silent
+      local refused, which = 0, {}
+      for _, tr in ipairs(tracks) do
+        local okOff, nOff = pcall(proj.noteOff, proj, module, nil, tr)
+        if not okOff or nOff == nil then refused = refused + 1; which[#which + 1] = "track " .. tostring(tr) end
+      end
+      if refused > 0 then
+        err = ("%s (rollback: %d of %d note-offs refused; %s may still sound)"):format(
+          tostring(err), refused, #tracks, table.concat(which, ", "))
+      end
       return nil, err
     end
     tracks[#tracks + 1] = t
