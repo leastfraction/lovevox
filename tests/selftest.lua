@@ -1133,6 +1133,8 @@ function T.unitsSnapshotTests(proj)
     check("units.rampCtl errors point at the caller's line", callerLine(function() local r = units.rampCtl(p, "Flt", "Volume", 101, 1, nil, "pct") end))
     check("units.define errors point at the caller's line", callerLine(function() local r = units.define("X", "Y", {}) end))
     check("snapshot.blend errors point at the caller's line", callerLine(function() local r = snapshot.blend({}, {}, 0) end))
+    check("a bad proj errors at the caller's line (units, snapshot)", callerLine(function() local r = units.setCtl(nil, "Amp", "Volume", 0, "db") end)
+      and callerLine(function() local r = snapshot.capture(5) end) and callerLine(function() local r = snapshot.restore({}, { modules = {} }) end))
   end
   rejects("pct -1 errors at the caller's line naming 0..100", "0..100", units.setCtl, p, "Flt", "Volume", -1, "pct")
   units.setCtl(p, "AGen", "Panning", 50, "pct")
@@ -1141,7 +1143,9 @@ function T.unitsSnapshotTests(proj)
   units.setCtl(p, "FP", "Freq", 1000, "hz")
   check("hz: Filter Pro Freq 1000 Hz writes real 1000", p:getLastWritten("FP", "Freq") == 1000, p:getLastWritten("FP", "Freq"))
   rejects("hz above 22000 errors naming the range", "0..22000 hz", units.setCtl, p, "FP", "Freq", 22001, "hz")
-  rejects("'hz' on Reverb Wet errors listing its valid units", "'pct', 'real', 'display', 'db'", units.setCtl, p, "Vrb", "Wet", 100, "hz")
+  rejects("'hz' on Reverb Dry errors listing its valid units", "'pct', 'real', 'display', 'db'", units.setCtl, p, "Vrb", "Dry", 100, "hz")
+  check("Reverb Wet has no db unit (not a unity gain)", table.concat(units.getUnits(p, "Vrb", "Wet"), ",") == "pct,real,display",
+    table.concat(units.getUnits(p, "Vrb", "Wet"), ","))
   check("getUnits lists pct, real, display, hz for Filter Pro Freq",
     table.concat(units.getUnits(p, "FP", "Freq"), ",") == "pct,real,display,hz", table.concat(units.getUnits(p, "FP", "Freq"), ","))
 
@@ -1417,7 +1421,11 @@ function T.unitsSnapshotTests(proj)
     end
     check("toString / fromString round trip is lossless, including tab, % and newline in a name", okAll, err)
     check("the text starts with the header", text:sub(1, 18) == "lovevox-snapshot 1")
-    for _, g in ipairs({ "", "hello", "lovevox-snapshot 2\n", "lovevox-snapshot 1\na\tb\n", "lovevox-snapshot 1\nA\tx\tB\tnormal\t1\t0\t0\t1\t0\n" }) do
+    local crlf = snapshot.fromString((text:gsub("\n", "\r\n")) .. "\r\n")
+    check("CRLF text and a trailing blank line load the same snapshot", crlf ~= nil and snapshot.toString(crlf) == text)
+    for _, g in ipairs({ "", "hello", "lovevox-snapshot 2\n", "lovevox-snapshot 1\na\tb\n", "lovevox-snapshot 1\nA\tx\tB\tnormal\t1\t0\t0\t1\t0\n",
+        "lovevox-snapshot 1\nA\t0\tB\tnormal\tinf\t0\t0\t1\t0\n", "lovevox-snapshot 1\nA\t0\tB\tnormal\tnan\t0\t0\t1\t0\n",
+        "lovevox-snapshot 1\nA\t0\tB\tnormal\t1\t7\t0\t1\t0\n", "lovevox-snapshot 1\nA\t-1\tB\tnormal\t1\t0\t0\t1\t0\n" }) do
       local r, e2 = snapshot.fromString(g)
       check("garbage text -> nil, err: " .. ("%q"):format(g), r == nil and type(e2) == "string", tostring(e2))
     end

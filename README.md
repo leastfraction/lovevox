@@ -323,6 +323,8 @@ The verified table (checked against lib 2.1.4d):
 | db (0 dB = real) | Amplifier `Volume` (256), Filter Pro `Volume` (32768), EQ `Low`/`Middle`/`High` (256), Delay `Dry`/`Wet` (256), Echo `Dry` (256), Reverb `Dry` (256) |
 | semitones | Pitch shifter `Pitch` (10 display units per semitone, range -60..60) |
 
+The Pitch shifter is granular, so its tuning is approximate. Measured offline (sine, lib 2.1.4d): +5 st is 3 cents flat and +12 st is 6 cents sharp, but downward shifts run flat: -5 st is about 21 cents flat and -12 st about 44 cents flat. The scale (10 per semitone) is right; the error is the engine. For exact pitch, play the note at the pitch you want.
+
 Not in the table: Filter `Volume` is not unity at 0 dB by the sound check (about -0.3 dB, and it depends on the filter), Echo and Reverb `Wet` are not unity gains, and LFO `Transpose` is an enum controller (enums take only real/display). `units.define` adds any of these if you want them.
 
 dB: `real = unity * 10^(dB/20)`. Reading 0 gives `-inf`; writing `-inf` or a dB value below the smallest step gives real 0. `units.rampCtl` with curve `"db"` ramps linearly in dB (even loudness change); any other curve ramps linearly in real gain. If the start or the target is silence, the dB curve falls back to linear gain.
@@ -349,7 +351,7 @@ A snapshot is plain data: `{ version = 1, modules = { [moduleName] = { { index, 
 
 `blend(a, b, t)` interpolates normal controllers in real units (using each stored min/max/offset, so mixed scaled modes blend correctly) and stores the result as real; enums take `a` below 0.5 and `b` from 0.5; controllers present in only one snapshot are kept.
 
-Text format, for `love.filesystem.write`: a header line `lovevox-snapshot 1`, then one line per controller: module, index, name, type, v, scaled, min, max, offset, separated by tabs. `%`, tabs, newlines and other control characters in names are escaped as `%XX`. The round trip is lossless. `fromString` returns `nil, err` for text that is not a snapshot. Snapshots do not store rng stream state.
+Text format, for `love.filesystem.write`: a header line `lovevox-snapshot 1`, then one line per controller: module, index, name, type, v, scaled, min, max, offset, separated by tabs. `%`, tabs, newlines and other control characters in names are escaped as `%XX`. The round trip is lossless. `fromString` returns `nil, err` for text that is not a snapshot. Snapshots do not store rng stream state. `fromString` reads numbers with `tonumber` only (it never runs the text), accepts CRLF line ends and blank lines, and returns `nil, err` for a wrong header, a wrong field count, a non-finite number, a `scaled` other than 0, 1 or 2, or a negative or fractional index.
 
 Example: `love examples/dial_bench` (Dial bench).
 
@@ -405,7 +407,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `620 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `627 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

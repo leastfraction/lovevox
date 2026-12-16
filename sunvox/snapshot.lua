@@ -24,7 +24,7 @@ local HUGE = math.huge
 local function isFinite(v) return type(v) == "number" and v == v and v ~= HUGE and v ~= -HUGE end
 
 local function checkProj(proj, fn)
-  if type(proj) ~= "table" or type(proj.getModules) ~= "function" then error(fn .. ": proj must be a sunvox Project", 2) end
+  if type(proj) ~= "table" or type(proj.getModules) ~= "function" then error(fn .. ": proj must be a sunvox Project", 3) end
 end
 
 local function moduleList(proj)
@@ -229,8 +229,11 @@ function snapshot.fromString(text)
   local fn = "snapshot.fromString"
   if type(text) ~= "string" then return nil, fn .. ": text must be a string" end
   local lines = {}
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
-  if lines[#lines] == "" then lines[#lines] = nil end
+  -- CRLF (a file edited on Windows) and blank lines are accepted
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    line = line:gsub("\r$", "")
+    if line ~= "" then lines[#lines + 1] = line end
+  end
   if lines[1] ~= "lovevox-snapshot 1" then return nil, fn .. ": not a lovevox snapshot (expected header 'lovevox-snapshot 1')" end
   local snap = { version = 1, modules = {} }
   for k = 2, #lines do
@@ -240,8 +243,10 @@ function snapshot.fromString(text)
     local e = { index = tonumber(f[2]), name = unescape(f[3]), type = f[4], v = tonumber(f[5]), scaled = tonumber(f[6]),
       min = tonumber(f[7]), max = tonumber(f[8]), offset = tonumber(f[9]) }
     local mod = unescape(f[1])
-    if not (e.index and e.v and e.scaled and e.min and e.max and e.offset) or (e.type ~= "normal" and e.type ~= "enum")
-        or e.index ~= math.floor(e.index) then
+    -- tonumber only, never load(): numbers must be finite, index a whole number >= 0, scaled 0, 1 or 2
+    if not (isFinite(e.index) and isFinite(e.v) and isFinite(e.min) and isFinite(e.max) and isFinite(e.offset))
+        or (e.scaled ~= 0 and e.scaled ~= 1 and e.scaled ~= 2) or (e.type ~= "normal" and e.type ~= "enum")
+        or e.index ~= math.floor(e.index) or e.index < 0 then
       return nil, ("%s: line %d is malformed"):format(fn, k)
     end
     snap.modules[mod] = snap.modules[mod] or {}

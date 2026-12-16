@@ -39,17 +39,17 @@ local TABLE = {
   ["Filter"] = { ["Freq"] = { hz = true } },
   ["Filter Pro"] = { ["Freq"] = { hz = true }, ["Volume"] = { db = 32768 } },
   ["Analog generator"] = { ["F.freq"] = { hz = true } },
-  ["Echo"] = { ["F.freq"] = { hz = true }, ["Dry"] = { db = 256 }, ["Wet"] = { db = 256 } },
+  ["Echo"] = { ["F.freq"] = { hz = true }, ["Dry"] = { db = 256 } },   -- Wet is not a unity gain (README)
   ["Distortion"] = { ["Freq"] = { hz = true } },
   ["Amplifier"] = { ["Volume"] = { db = 256 } },
   ["EQ"] = { ["Low"] = { db = 256 }, ["Middle"] = { db = 256 }, ["High"] = { db = 256 } },
   ["Delay"] = { ["Dry"] = { db = 256 }, ["Wet"] = { db = 256 } },
-  ["Reverb"] = { ["Dry"] = { db = 256 }, ["Wet"] = { db = 256 } },
+  ["Reverb"] = { ["Dry"] = { db = 256 } },                             -- Wet is not a unity gain (README)
   ["Pitch shifter"] = { ["Pitch"] = { semitones = 10 } },   -- display is tenths of a semitone (-600..600 = -60..60 st)
 }
 
 local function checkProj(proj, fn)
-  if type(proj) ~= "table" or type(proj.ctlInfo) ~= "function" then error(fn .. ": proj must be a sunvox Project", 2) end
+  if type(proj) ~= "table" or type(proj.ctlInfo) ~= "function" then error(fn .. ": proj must be a sunvox Project", 3) end
 end
 
 -- Controller info plus its units spec.
