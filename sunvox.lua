@@ -1140,6 +1140,23 @@ function Project:getCtl(module, ctl, scaled)
   return sv.sv_get_module_ctl_value(self.slot, m, c, scaledArg(scaled))
 end
 
+--- The last value lovevox wrote to a controller, exactly as written: v, scaled (0 real, 1 normalised, 2 display).
+--- nil if lovevox never wrote it (or the module was removed). Readback is quantised; this is not.
+function Project:getLastWritten(module, ctl)
+  live(self)
+  local c, _, m = self:ctlIndex(module, ctl)
+  local l = self._last[ckey(m, c)]
+  if not l then return nil end
+  return l.v, l.scaled
+end
+
+--- The module's type string, e.g. "Filter Pro".
+function Project:getModuleType(module)
+  local slot = live(self)
+  local m = self:module(module)
+  return str(sv.sv_get_module_type(slot, m))
+end
+
 --- Everything about one controller: {index, name, min, max, offset, type, group, value, scaled, display, ...}
 function Project:ctlInfo(module, ctl)
   local c, name, m = self:ctlIndex(module, ctl)
