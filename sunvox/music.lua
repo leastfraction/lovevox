@@ -62,7 +62,7 @@ local function noteArg(v, fn, name, level)
   if type(v) == "string" then
     local ok, r = pcall(sunvox.noteNumber, v)
     if not ok then
-      error(("%s: %s is not a note: %s"):format(fn, name, (tostring(r):gsub("^.-:%d+: ", ""))), (level or 3) + 1)
+      error(("%s: %s is not a note: %s"):format(fn, name, (tostring(r):gsub("^.-:%d+: ", ""))), (level or 2) + 1)
     end
     n = r
   elseif type(v) == "number" then
@@ -70,7 +70,7 @@ local function noteArg(v, fn, name, level)
   end
   if n == nil or n ~= n or n == math.huge or n == -math.huge or n < 1 or n > 127 then
     error(("%s: %s must be a note name (e.g. 'C4', 'F#3', 'Bb2') or a finite number 1..127, got %s"):format(
-      fn, name, type(v) == "number" and tostring(v) or (type(v) == "string" and ("'" .. v .. "'") or type(v))), (level or 3) + 1)
+      fn, name, type(v) == "number" and tostring(v) or (type(v) == "string" and ("'" .. v .. "'") or type(v))), (level or 2) + 1)
   end
   return n
 end
@@ -171,13 +171,13 @@ function music.newScale(root, kind)
   if type(kind) == "string" then
     steps = music.SCALES[kind]
     if not steps then
-      error(("music.newScale: unknown scale '%s'. Valid: %s (or an array of steps)"):format(kind, sortedKeys(music.SCALES)), 3)
+      error(("music.newScale: unknown scale '%s'. Valid: %s (or an array of steps)"):format(kind, sortedKeys(music.SCALES)), 2)
     end
   elseif type(kind) == "table" then
-    checkSteps(kind, "music.newScale", 3)
+    checkSteps(kind, "music.newScale", 2)
     steps = kind
   else
-    error(("music.newScale: kind must be a scale name or an array of steps, got %s. Valid names: %s"):format(show(kind), sortedKeys(music.SCALES)), 3)
+    error(("music.newScale: kind must be a scale name or an array of steps, got %s. Valid names: %s"):format(show(kind), sortedKeys(music.SCALES)), 2)
   end
   return newScaleObject(r, copy(steps), 12, nil, 2)
 end
@@ -208,21 +208,21 @@ function music.newRatioScale(root, ratios, periodRatio)
   local r = noteArg(root, "music.newRatioScale", "root")
   local pr = periodArg(periodRatio, "music.newRatioScale")
   if type(ratios) ~= "table" or #ratios == 0 then
-    error("music.newRatioScale: ratios must be a non-empty array starting at 1, e.g. {1, 9/8, 5/4, 4/3, 3/2, 5/3, 15/8}", 3)
+    error("music.newRatioScale: ratios must be a non-empty array starting at 1, e.g. {1, 9/8, 5/4, 4/3, 3/2, 5/3, 15/8}", 2)
   end
   for i = 1, #ratios do
     local x = ratios[i]
     if not isFinite(x) or x <= 0 then
-      error(("music.newRatioScale: ratios[%d] must be a finite number > 0, got %s"):format(i, show(x)), 3)
+      error(("music.newRatioScale: ratios[%d] must be a finite number > 0, got %s"):format(i, show(x)), 2)
     end
     if i == 1 and x ~= 1 then
-      error(("music.newRatioScale: ratios must start at 1 (the root), got %s"):format(tostring(x)), 3)
+      error(("music.newRatioScale: ratios must start at 1 (the root), got %s"):format(tostring(x)), 2)
     end
     if x >= pr then
-      error(("music.newRatioScale: ratios[%d] = %s is not below the period ratio %s"):format(i, tostring(x), tostring(pr)), 3)
+      error(("music.newRatioScale: ratios[%d] = %s is not below the period ratio %s"):format(i, tostring(x), tostring(pr)), 2)
     end
     if i > 1 and x <= ratios[i - 1] then
-      error(("music.newRatioScale: ratios must be ascending, but ratios[%d] = %s follows %s"):format(i, tostring(x), tostring(ratios[i - 1])), 3)
+      error(("music.newRatioScale: ratios must be ascending, but ratios[%d] = %s follows %s"):format(i, tostring(x), tostring(ratios[i - 1])), 2)
     end
   end
   local steps = {}
@@ -253,7 +253,8 @@ end
 --- Note of a degree (1 = root; size + 1 = root one period up; 0 and below go under the root).
 function Scale:getNote(degree)
   intArg(degree, "scale:getNote", "degree")
-  return inRange(self, degree, rawNote(self, degree), "scale:getNote")
+  local note = inRange(self, degree, rawNote(self, degree), "scale:getNote")   -- not a tail call: keeps the error level
+  return note
 end
 
 --- Hz of a degree. Ratio scales: rootHz * ratio * periodRatio^k exactly; others: music.noteToFreq(getNote(d)).
@@ -334,17 +335,17 @@ function music.getChord(root, quality, inversion)
   if type(quality) == "string" then
     iv = music.CHORDS[quality]
     if not iv then
-      error(("music.getChord: unknown chord quality '%s'. Valid: %s (or an array of semitones)"):format(quality, sortedKeys(music.CHORDS)), 3)
+      error(("music.getChord: unknown chord quality '%s'. Valid: %s (or an array of semitones)"):format(quality, sortedKeys(music.CHORDS)), 2)
     end
   elseif type(quality) == "table" and #quality > 0 then
     iv = quality
     for i = 1, #iv do
       if not isFinite(iv[i]) then
-        error(("music.getChord: quality[%d] must be a finite number of semitones, got %s"):format(i, show(iv[i])), 3)
+        error(("music.getChord: quality[%d] must be a finite number of semitones, got %s"):format(i, show(iv[i])), 2)
       end
     end
   else
-    error(("music.getChord: quality must be a chord name or an array of semitones, got %s. Valid names: %s"):format(show(quality), sortedKeys(music.CHORDS)), 3)
+    error(("music.getChord: quality must be a chord name or an array of semitones, got %s. Valid names: %s"):format(show(quality), sortedKeys(music.CHORDS)), 2)
   end
   inversion = inversion == nil and 0 or intArg(inversion, "music.getChord", "inversion", 0, #iv - 1)
   local out = {}
@@ -357,7 +358,7 @@ function music.getChord(root, quality, inversion)
   table.sort(out)
   for i = 1, #out do
     if out[i] < 1 or out[i] > 127 then
-      error(("music.getChord: note %.4g is outside 1..127"):format(out[i]), 3)
+      error(("music.getChord: note %.4g is outside 1..127"):format(out[i]), 2)
     end
   end
   return out
@@ -392,11 +393,11 @@ end
 --- (the notes it did start are released again).
 function music.playChord(proj, module, notes, vel, duration)
   projArg(proj, "music.playChord")
-  if type(notes) ~= "table" then error("music.playChord: notes must be an array of notes", 3) end
+  if type(notes) ~= "table" then error("music.playChord: notes must be an array of notes", 2) end
   intArg(#notes, "music.playChord", "#notes", 1, 24)
   local pool = proj.trackLast - proj.trackFirst + 1
   if #notes > pool then
-    error(("music.playChord: %d notes, but the auto track pool %d..%d holds %d"):format(#notes, proj.trackFirst, proj.trackLast, pool), 3)
+    error(("music.playChord: %d notes, but the auto track pool %d..%d holds %d"):format(#notes, proj.trackFirst, proj.trackLast, pool), 2)
   end
   local ns = {}
   for i = 1, #notes do ns[i] = noteArg(notes[i], "music.playChord", "notes[" .. i .. "]") end
