@@ -240,7 +240,7 @@ local function validateAction(action, fn)
     end
   end
   if action.ctl ~= nil and action.value == nil and action.to == nil then
-    error("clock action controller '" .. tostring(action.ctl) .. "' needs value= or to=", 3)
+    error(("%s: controller '%s' needs value= or to="):format(fn, tostring(action.ctl)), 3)
   end
   if action.track ~= nil and not (isFinite(action.track) and action.track == math.floor(action.track)
       and action.track >= 0 and action.track < sunvox.MAX_TRACKS) then

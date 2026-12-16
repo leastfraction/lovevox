@@ -820,9 +820,15 @@ function Project:close()
     ffi.gc(self._h, nil); self._h = nil
     return true
   end
+  -- Closed inside withLock: release the engine lock first. Unlocking a slot after sv_close_slot is refused (-1),
+  -- which leaves the lock held and stalls the real-time audio thread. If the close is refused, take it again.
+  local held = (self._lockDepth or 0) > 0
+  if held then sv.sv_unlock_slot(self.slot) end
   local rc = sv.sv_close_slot(self.slot)
-  if rc ~= 0 then return nil, "sv_close_slot failed (code " .. tostring(rc) .. ")" end   -- still open and locked as before
-  if (self._lockDepth or 0) > 0 then sv.sv_unlock_slot(self.slot) end                     -- closed inside withLock
+  if rc ~= 0 then
+    if held and sv.sv_lock_slot(self.slot) ~= 0 then self._lockDepth = 0 end             -- still open; locked as before
+    return nil, "sv_close_slot failed (code " .. tostring(rc) .. ")"
+  end
   self._lockDepth = 0
   ffi.gc(self._h, nil)
   -- drop every piece of scheduled work, so a close() from inside a callback stops the rest of this update

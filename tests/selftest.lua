@@ -2463,6 +2463,17 @@ function T.reliabilityTests(proj)
     check("close() reports a refused close and stays open (lock kept)", cl == nil and ce ~= nil and not f:isClosed() and f._lockDepth == 1)
     f:unlock()
     check("...and closes on the next try", f:close() == true)
+    -- closing inside a lock releases the engine lock before sv_close_slot: unlocking a closed slot is refused,
+    -- which would leave the real-time audio thread stalled
+    local h = sunvox.new()
+    h:lock()
+    local calls = {}
+    sunvox._swapNative(proxy({
+      sv_unlock_slot = function(slot) calls[#calls + 1] = "unlock"; return real.sv_unlock_slot(slot) end,
+      sv_close_slot = function(slot) calls[#calls + 1] = "close"; return real.sv_close_slot(slot) end }))
+    local hc = h:close()
+    sunvox._swapNative(real)
+    check("close() inside a lock unlocks before sv_close_slot", hc == true and table.concat(calls, ",") == "unlock,close", table.concat(calls, ","))
   end
 
   section("reliability: capped retries (H2, T2, backlog c/q)")
