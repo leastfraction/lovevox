@@ -274,6 +274,30 @@ for d = 1, 8 do clock:at(d - 1, { module = "Pluck", freq = scale:getFreq(d), dur
 
 Microtonal playback needs a module that obeys `SET_PITCH` (the Generator does); a module that ignores it plays the nearest semitone. Try `love examples/music_scales` (the Scale bench).
 
+### Rhythm: Euclidean patterns, steps, swing, chance
+
+`sunvox/rhythm.lua`, loaded with `require("sunvox.rhythm")` (vendored: `require("lib.sunvox.rhythm")`). It takes a clock from `sunvox.clock` and plays patterns on it. Pure Lua; no globals and no module state.
+
+- `rhythm.euclid(pulses, steps[, rotate])` → array of booleans: `pulses` onsets spread as evenly as possible over `steps` (Bjorklund), the first on step 1. `rotate` moves the pattern left (earlier) when positive, right when negative. `rhythm.euclid(3, 8)` is `x..x..x.`, `rhythm.euclid(5, 8)` is `x.xx.xx.`.
+- `rhythm.steps(list)` → normalised copy of a step list. An item is a rest (`false`, `0`, `"."`), a hit (`true`, `1`, `"x"`), or a table `{ hit, vel, chance, note, freq, duration, accent }` (`chance` defaults to 1).
+- `rhythm.parseSteps(text)` → steps from text: `"x"` hit, `"X"` accent, `"."`, `"-"` or `" "` rest.
+- `rhythm.newVoice(clock, spec)` → voice. `spec.pattern` is a boolean array, a steps array or a parseSteps string; it is copied, so later edits by the caller do not change the voice. `spec.module` is required for voices with hits. `spec.step` is the step length as a clock subdivision (default `"1/8"`). `spec.note` or `spec.freq` is the default pitch: a name, a number, or `function(stepIndex, loopCount)` (`stepIndex` is the 1-based pattern position, `loopCount` starts at 0), called when the step is scheduled. A step's own `note` or `freq` wins. `spec.vel` (default: the module's default velocity), `spec.accentVel` (default 1), `spec.duration` in seconds (default 90% of the step at the tempo when the step is scheduled), `spec.swing` 0..1, `spec.rotate` (integer steps), `spec.rng`, `spec.offset` (beats before the first step, relative to the next boundary), `spec.onStep(voice, stepIndex, beat, played)`, `spec.onError(voice, err)`. Unknown keys raise an error listing the valid ones.
+- Voice methods: `voice:start([subdivision])` starts on the next boundary of `subdivision` (default the step length) and returns the pending handle; starting a running voice does nothing. `voice:stop()` stops scheduling; notes already sounding end at their own note-off. `voice:isPlaying()`. `voice:setSteps(pattern)`, `voice:setSwing(swing)` and `voice:setChance(chance)` take effect from the next step not yet scheduled (a voice schedules one step ahead). `setChance` multiplies every step's chance by a global 0..1 factor. `voice:getError()` returns the last error reported by the voice.
+
+Timing: step k (0-based since start) falls at `startBeat + k * stepBeats`, and odd steps are delayed by `swing * stepBeats / 3` beats. Swing 0 is straight, 1 is triplet feel, about 0.66 is a classic shuffle. Swing moves the note-on only. Each note is stamped by the clock at its step and gets a clock note-off after its duration, like a clock action with `duration`.
+
+Chance: when a step is scheduled, if `chance * globalChance < 1` the voice draws `rng()` once and plays the step if the draw is below that value. Chance 1 never draws; chance 0 never plays. The decision is made once per step, so a stall never re-rolls. `rng` is injectable and defaults to `math.random`; seeded, replayable streams are F4.
+
+Engine failures (a refused note) are reported through `onError`, or stored for `getError()`; they never raise out of `clock:update`, and the voice keeps going.
+
+```lua
+local rhythm = require("sunvox.rhythm")
+local v = rhythm.newVoice(clock, { module = "Pluck", pattern = rhythm.euclid(5, 8), step = "1/16", note = "C4", swing = 0.5 })
+v:start("bar")
+```
+
+Try `love examples/rhythm_garden` (the Rhythm bench).
+
 ## Gotchas
 
 1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored
@@ -326,7 +350,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `454 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `531 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

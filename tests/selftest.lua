@@ -37,6 +37,7 @@ local function snapshotG() local t = {}; for k in pairs(_G) do t[k] = true end; 
 local sunvox
 local clockMod
 local musicMod
+local rhythmMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -444,6 +445,613 @@ function T.musicTests(proj)
 
 end
 
+-- F3 rhythm tests, in their own function (T.run is close to LuaJIT's 200-local limit).
+function T.rhythmTests(proj)
+  local rhythm = rhythmMod
+  section("rhythm: Euclidean patterns and step sequences (F3)")
+
+  local function pat(t)
+    local o = {}
+    for i = 1, #t do
+      local s = t[i]
+      if type(s) == "table" then o[i] = (not s.hit) and "." or (s.accent and "X" or "x") else o[i] = s and "x" or "." end
+    end
+    return table.concat(o)
+  end
+  local function rejects(label, pats, fn, ...)
+    local e = errmsg(fn, ...)
+    local ok = e ~= nil
+    for _, p in ipairs(pats) do if not (e and e:find(p, 1, true)) then ok = false end end
+    check(label, ok, e or "no error")
+    return e
+  end
+  local function callerLine(f)
+    local _, fe = pcall(f)
+    local info = debug.getinfo(f, "S")
+    local want = info.short_src .. ":" .. tostring(info.linedefined)
+    return type(fe) == "string" and fe:sub(1, #want) == want, tostring(fe) .. " (want " .. want .. ")"
+  end
+
+  -- 1. load
+  check("rhythm.lua loads under the strict env", type(rhythm) == "table" and rhythm.newVoice ~= nil and #violations == 0, table.concat(violations, "; "))
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    local vend = loadStrict("sunvox/rhythm.lua", "lib.sunvox.rhythm")
+    package.loaded["lib.sunvox"] = nil
+    check("a vendored copy (lib.sunvox.rhythm) loads under the strict env", type(vend) == "table" and type(vend.euclid) == "function" and #violations == 0, table.concat(violations, "; "))
+  end
+
+  -- 2-4. euclid
+  check("euclid(3,8) = x..x..x.", pat(rhythm.euclid(3, 8)) == "x..x..x.", pat(rhythm.euclid(3, 8)))
+  check("euclid(5,8) = x.xx.xx.", pat(rhythm.euclid(5, 8)) == "x.xx.xx.", pat(rhythm.euclid(5, 8)))
+  check("euclid(2,5) = x.x..", pat(rhythm.euclid(2, 5)) == "x.x..", pat(rhythm.euclid(2, 5)))
+  check("euclid(5,12) = x..x.x..x.x. and euclid(3,7) = x.x.x..", pat(rhythm.euclid(5, 12)) == "x..x.x..x.x." and pat(rhythm.euclid(3, 7)) == "x.x.x..",
+    pat(rhythm.euclid(5, 12)) .. " " .. pat(rhythm.euclid(3, 7)))
+  check("euclid(4,4) all true, euclid(0,8) all false", pat(rhythm.euclid(4, 4)) == "xxxx" and pat(rhythm.euclid(0, 8)) == "........")
+  do
+    local counts, shifted, wrapped = true, true, true
+    for steps = 1, 32 do
+      for pulses = 0, steps do
+        local p = rhythm.euclid(pulses, steps)
+        local n = 0
+        for i = 1, #p do if p[i] then n = n + 1 end end
+        if #p ~= steps or n ~= pulses then counts = false end
+        local r = rhythm.euclid(pulses, steps, 1)
+        local full = rhythm.euclid(pulses, steps, steps)
+        local neg = rhythm.euclid(pulses, steps, -1)
+        for i = 1, steps do
+          if r[i] ~= p[i % steps + 1] then shifted = false end
+          if full[i] ~= p[i] then wrapped = false end
+          if neg[i] ~= p[(i - 2) % steps + 1] then shifted = false end
+        end
+      end
+    end
+    check("euclid: count of true = pulses for every (pulses, steps), steps 1..32", counts)
+    check("euclid: rotate by 1 moves each hit one step earlier; rotate -1 moves it later", shifted)
+    check("euclid: rotate by steps wraps to the same pattern", wrapped)
+  end
+  rejects("euclid pulses > steps errors", { "rhythm.euclid", "pulses", "0..3" }, rhythm.euclid, 4, 3)
+  rejects("euclid steps 0 errors", { "rhythm.euclid", "steps", "1..1024" }, rhythm.euclid, 0, 0)
+  rejects("euclid fractional pulses errors", { "rhythm.euclid", "pulses", "integer" }, rhythm.euclid, 1.5, 8)
+  rejects("euclid NaN steps errors", { "rhythm.euclid", "steps" }, rhythm.euclid, 1, 0 / 0)
+  do
+    local ok1, d1 = callerLine(function() local x = rhythm.euclid(9, 8); return x end)
+    check("euclid argument errors point at the caller's line", ok1, d1)
+    local ok2, d2 = callerLine(function() local x = rhythm.euclid(1, 8, 0.5); return x end)
+    check("euclid rotate errors point at the caller's line", ok2, d2)
+  end
+
+  -- 5. parseSteps
+  do
+    local s = rhythm.parseSteps("x..X..x.")
+    check("parseSteps('x..X..x.') hits on 1, 4, 7 with 4 accented",
+      pat(s) == "x..X..x." and s[4].accent == true and s[1].accent == nil and s[2].hit == false, pat(s))
+    check("parseSteps treats '-' and ' ' as rests", pat(rhythm.parseSteps("x-x x")) == "x.x.x")
+    rejects("parseSteps bad character errors naming it", { "rhythm.parseSteps", "'q'", "position 3" }, rhythm.parseSteps, "x.q.")
+    rejects("parseSteps empty text errors", { "rhythm.parseSteps" }, rhythm.parseSteps, "")
+  end
+
+  -- 6. steps
+  do
+    local src = { "x", ".", { vel = 0.5, chance = 0.25 }, { hit = false }, "X" }
+    local s = rhythm.steps(src)
+    check("steps() normalises rests, hits, tables and accents", pat(s) == "x.x.X" and s[3].vel == 0.5 and s[3].chance == 0.25 and s[1].chance == 1, pat(s))
+    src[3].vel = 0.9
+    check("steps() returns a copy", s[3].vel == 0.5)
+    rejects("steps() unknown key errors listing valid keys", { "unknown key 'velocity'", "hit, vel, chance, note, freq, duration, accent" },
+      rhythm.steps, { "x", { velocity = 1 } })
+    rejects("steps() chance outside 0..1 errors", { "chance", "0..1" }, rhythm.steps, { { chance = 1.5 } })
+    rejects("steps() empty list errors", { "non-empty" }, rhythm.steps, {})
+    local ok, d = callerLine(function() local x = rhythm.steps({ { chance = -1 } }); return x end)
+    check("steps() errors point at the caller's line", ok, d)
+  end
+
+  -- 19 (e). music errors carry the caller's file and line
+  do
+    local ok1, d1 = callerLine(function() local x = musicMod.newScale("C4", "nope"); return x end)
+    check("(e) music.newScale('C4', 'nope') error carries the selftest file and the caller's line", ok1 and d1:find("selftest", 1, true) ~= nil, d1)
+    local ok2, d2 = callerLine(function() local x = musicMod.getChord("C4", "nope"); return x end)
+    check("(e) music.getChord with a bad kind points at the caller's line", ok2, d2)
+    local ok3, d3 = callerLine(function() local x = musicMod.noteToFreq("H4"); return x end)
+    check("(e) music.noteToFreq with a bad note points at the caller's line", ok3, d3)
+  end
+
+  -- ---------------------------------------------------------------------------------------------
+  section("rhythm: voices on the clock (F3, offline audio)")
+  local sr = sunvox.getSampleRate()
+  local function clickProject()
+    local p = assert(sunvox.new())
+    p:buildGraph({
+      modules = {{ name = "Click", type = "Generator", ctls = {
+        Volume = 32768, Waveform = { 0, scaled = "real" }, Attack = 0, Release = 400, Sustain = 0,
+      }}},
+      routes = {{ "Click", "Output" }},
+    })
+    return p
+  end
+  local function runFrames(c, dts, total, each)
+    local acc, samples, t, i = 0, {}, 0, 1
+    while t < total - 1e-12 do
+      local dt = dts[((i - 1) % #dts) + 1]
+      if t + dt > total then dt = total - t end
+      local okUp, errUp = c:update(dt)
+      if not okUp then samples.err = errUp end
+      sunvox.update(dt)
+      if each then each(t + dt) end
+      acc = acc + dt * sr
+      local n = math.floor(acc)
+      acc = acc - n
+      if n > 0 then
+        local buf = sunvox.render(n)
+        for s = 0, n - 1 do samples[#samples + 1] = buf[s * 2] end
+      end
+      t = t + dt
+      i = i + 1
+    end
+    return samples
+  end
+  local function findOnsets(samples, thresh, gap)
+    thresh, gap = thresh or 0.05, gap or 3000
+    local out, prev = {}, 0
+    for i = 1, #samples do
+      local a = math.abs(samples[i])
+      if a > thresh and prev <= thresh and (#out == 0 or i - 1 - out[#out] > gap) then
+        out[#out + 1] = i - 1
+      end
+      prev = a
+    end
+    return out
+  end
+  local tol = sunvox.AUDIO_SLICE + 1
+  local function matchOnsets(ons, expect)
+    if #ons ~= #expect then return false, ("got %d onsets, want %d"):format(#ons, #expect) end
+    local worst = 0
+    for i = 1, #ons do
+      local e = ons[i] - math.floor(expect[i] * sr + 0.5)
+      if math.abs(e) > math.abs(worst) then worst = e end
+    end
+    return math.abs(worst) <= tol, ("worst %d samples"):format(worst)
+  end
+  local function list(ons) local t = {}; for i = 1, #ons do t[i] = ons[i] end; return table.concat(t, " ") end
+
+  -- 7. straight sixteenths
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1, debugStamps = true })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/16", note = "C5", duration = 0.06 })
+    v:start()
+    local ons = findOnsets(runFrames(c, { 0.005, 0.033, 0.017 }, 1.0))
+    c:stop()
+    local expect = {}
+    for k = 0, 7 do expect[k + 1] = k * 0.125 end
+    local ok, d = matchOnsets(ons, expect)
+    check("7: eight straight sixteenths at 120 bpm give 8 onsets spaced 0.125 s", ok, d .. "  " .. list(ons))
+    p:close()
+  end
+
+  -- 8. swing
+  for _, sw in ipairs({ 1, 0.5 }) do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1, debugStamps = true })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/16", note = "C5", duration = 0.03, swing = sw })
+    v:start()
+    local ons = findOnsets(runFrames(c, { 0.02 }, 1.0))
+    c:stop()
+    local expect = {}
+    for k = 0, 7 do expect[k + 1] = k * 0.125 + (k % 2 == 1 and sw * 0.125 / 3 or 0) end
+    local ok, d = matchOnsets(ons, expect)
+    check(("8: swing %g on sixteenths delays odd steps by %s of a step, even steps unmoved"):format(sw, sw == 1 and "1/3" or "1/6"), ok, d .. "  " .. list(ons))
+    local stampsOk = true
+    for _, e in ipairs(expect) do
+      local found = false
+      for _, s in ipairs(c._stamps) do if math.abs(s.time - e) < 1e-9 then found = true end end
+      if not found then stampsOk = false end
+    end
+    check(("8: swing %g note-on stamps sit exactly on the swung times"):format(sw), stampsOk)
+    p:close()
+  end
+
+  -- 9-10. euclid voice and rotate
+  do
+    local function hitsOf(rotate)
+      local p = clickProject()
+      local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+      c:start()
+      local v = rhythm.newVoice(c, { module = "Click", pattern = rhythm.euclid(3, 8), step = "1/16", note = "C5", duration = 0.05, rotate = rotate })
+      v:start()
+      local ons = findOnsets(runFrames(c, { 0.016 }, 2.0))
+      c:stop()
+      p:close()
+      return ons
+    end
+    local expect = { 0, 0.375, 0.75, 1.0, 1.375, 1.75 }
+    local ok, d = matchOnsets(hitsOf(0), expect)
+    check("9: euclid(3,8) voice plays steps 1, 4, 7 of the cycle and repeats on the next cycle", ok, d)
+    local rot = { 0.25, 0.625, 0.875, 1.25, 1.625, 1.875 }
+    local ok2, d2 = matchOnsets(hitsOf(1), rot)
+    check("10: rotate 1 on a voice moves each hit one step earlier", ok2, d2)
+  end
+
+  -- pattern copy, per-step note functions, offset
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local src = { true, false, true, false }
+    local v = rhythm.newVoice(c, { module = "Click", pattern = src, step = "1/8", note = "C5", duration = 0.05 })
+    src[2] = true
+    v:start()
+    local ons = findOnsets(runFrames(c, { 0.02 }, 1.0))
+    v:stop()
+    check("a voice copies its pattern at creation (later edits by the caller do not change it)", #ons == 2, #ons .. " onsets: " .. list(ons))
+    local seen = {}
+    local w = rhythm.newVoice(c, { module = "Click", pattern = "x.x.", step = "1/8", duration = 0.05,
+      note = function(pos, loop) seen[#seen + 1] = pos .. "/" .. loop; return 60 + pos end })
+    w:start()
+    runFrames(c, { 0.02 }, 2.1)
+    w:stop()
+    check("a note function gets the 1-based pattern position and the loop count from 0",
+      table.concat(seen, " "):sub(1, 15) == "1/0 3/0 1/1 3/1", table.concat(seen, " "))
+    local o = rhythm.newVoice(c, { module = "Click", pattern = "x...", step = "1/4", note = "C5", duration = 0.05, offset = 0.5 })
+    o:start("bar")
+    local onsO = findOnsets(runFrames(c, { 0.02 }, 0.5))
+    o:stop(); c:stop()
+    check("offset 0.5 beats before the next bar boundary moves the first step before time 0, so it is skipped, not played late", #onsO == 0, list(onsO))
+    p:close()
+  end
+
+  -- 11. duration and stop
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1, debugStamps = true })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxx", step = "1/8", note = "C5", duration = 0.1 })
+    v:start()
+    runFrames(c, { 0.02 }, 1.3)
+    v:stop()
+    runFrames(c, { 0.02 }, 0.4)
+    check("11: steps end after their note-offs (activeTracks back to 0)", p:activeTracks() == 0, p:activeTracks())
+    local offOk = true
+    for _, t in ipairs({ 0.1, 0.35, 0.6, 0.85 }) do
+      local f = false
+      for _, s in ipairs(c._stamps) do if math.abs(s.time - t) < 1e-9 then f = true end end
+      if not f then offOk = false end
+    end
+    check("11: each note-off is a clock stamp at note-on + duration", offOk)
+    v:stop()
+    v:start()
+    local ons = findOnsets(runFrames(c, { 0.02 }, 0.6, function(t)
+      if t >= 0.3 and v:isPlaying() then v:stop() end
+    end))
+    runFrames(c, { 0.02 }, 0.6)
+    c:stop()
+    check("11: stop() mid-pattern: no further onsets", #ons <= 2, #ons .. " onsets: " .. list(ons))
+    check("11: no stuck notes after the last duration", p:activeTracks() == 0, p:activeTracks())
+    p:close()
+  end
+
+  -- 12. start twice, stop then start
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxx", step = "1/16", note = "C5", duration = 0.05 })
+    v:start()
+    v:start()
+    local ons = findOnsets(runFrames(c, { 0.02 }, 0.5))
+    check("12: start() twice does not double the pattern", #ons == 4, #ons .. " onsets: " .. list(ons))
+    v:stop()
+    check("12: stop() leaves the voice not playing", not v:isPlaying())
+    local gap = runFrames(c, { 0.02 }, 0.31)
+    check("12: after stop() no onsets follow", #findOnsets(gap) == 0, #findOnsets(gap) .. " onsets")
+    local t0 = c:now()
+    v:start("beat")
+    local ons2 = findOnsets(runFrames(c, { 0.02 }, 0.5))
+    -- the next beat boundary after the restart, in samples from the restart
+    local beatsNow = c:_beatsAt(t0)
+    local boundary = math.ceil(beatsNow - 1e-9)
+    if boundary < beatsNow - 1e-9 then boundary = boundary + 1 end
+    local want = math.floor((c:_secondsAt(boundary) - t0) * sr + 0.5)
+    check("12: stop() then start('beat') resumes on the next beat boundary", #ons2 >= 2 and v:isPlaying() and math.abs(ons2[1] - want) <= tol,
+      ("%d onsets, first %s, want %d: %s"):format(#ons2, tostring(ons2[1]), want, list(ons2)))
+    v:stop()
+    c:stop()
+    p:close()
+  end
+
+  -- 13. setBpm while playing
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/8", note = "C5", duration = 0.05 })
+    v:start()
+    local a = runFrames(c, { 0.02 }, 0.5)
+    c:setBpm(60)
+    local b = runFrames(c, { 0.02 }, 3.0)
+    v:stop(); c:stop()
+    local onsB = findOnsets(b)
+    local gaps, ok = {}, #onsB >= 3
+    for i = 2, #onsB do
+      local g = (onsB[i] - onsB[i - 1]) / sr
+      gaps[#gaps + 1] = ("%.3f"):format(g)
+      if math.abs(g - 0.5) > 2 * tol / sr then ok = false end
+    end
+    check("13: setBpm(60) while playing: later steps stay on the eighth grid (0.5 s apart)", ok, table.concat(gaps, " "))
+    p:close()
+  end
+
+  -- 14. setSteps while playing
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "x.x.x.x.", step = "1/8", note = "C5", duration = 0.05 })
+    v:start()
+    local log = {}
+    -- record scheduled steps through a second voice-free route: onsets of the rendered audio
+    local a = runFrames(c, { 0.02 }, 0.52)
+    v:setSteps("xxxxxxxx")
+    local b = runFrames(c, { 0.02 }, 1.0)
+    v:stop(); c:stop()
+    local onsA, onsB = findOnsets(a), findOnsets(b)
+    local gaps = {}
+    for i = 2, #onsB do gaps[#gaps + 1] = ("%.3f"):format((onsB[i] - onsB[i - 1]) / sr) end
+    -- before: hits every 0.5 s (x.x. on eighths); after: every eighth, 0.25 s
+    local okA = #onsA == 2
+    local okB = #onsB >= 3 and true
+    for i = 2, #onsB do if math.abs((onsB[i] - onsB[i - 1]) / sr - 0.25) > 2 * tol / sr then okB = false end end
+    check("14: before setSteps the x.x. pattern hits every 0.5 s", okA, list(onsA))
+    check("14: setSteps while playing changes the pattern to every eighth from the next unscheduled step", okB, table.concat(gaps, " "))
+    p:close()
+  end
+
+  -- 15-16. chance
+  do
+    local function seq(values)
+      local i = 0
+      local calls = 0
+      return function() calls = calls + 1; i = i % #values + 1; return values[i] end, function() return calls end
+    end
+    local function playedWith(chanceValue, values, change)
+      local p = clickProject()
+      local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+      c:start()
+      local rng, calls = seq(values)
+      local played = {}
+      local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/8", note = "C5", duration = 0.05,
+        rng = rng, onStep = function(_, pos, beat, played_) played[#played + 1] = played_ and "x" or "." end })
+      if chanceValue then v:setChance(chanceValue) end
+      v:start()
+      runFrames(c, { 0.02 }, 2.5, change and function(t) if t >= 0.8 and t < 0.82 then v:setChance(0) end end or nil)
+      v:stop(); c:stop(); p:close()
+      return table.concat(played), calls()
+    end
+    local got, calls = playedWith(0.5, { 0.1, 0.9, 0.3, 0.7 })
+    check("15: chance 0.5 plays exactly the steps whose draws are < 0.5", got:sub(1, 8) == "x.x.x.x.", got)
+    local got1, calls1 = playedWith(nil, { 0.1 })
+    check("15: chance 1 never calls rng", calls1 == 0 and got1:sub(1, 8) == "xxxxxxxx", calls1 .. " calls, " .. got1)
+    local got0 = playedWith(0, { 0 })
+    check("15: chance 0 never plays", got0:find("x", 1, true) == nil, got0)
+    local gotS = playedWith(nil, { 0 }, true)
+    check("15: setChance(0) silences from the next step not yet scheduled", gotS:sub(1, 3) == "xxx" and gotS:sub(6):find("x", 1, true) == nil and #gotS >= 8, gotS)
+    local a = playedWith(0.5, { 0.2, 0.8, 0.6, 0.1, 0.4 })
+    local b = playedWith(0.5, { 0.2, 0.8, 0.6, 0.1, 0.4 })
+    check("16: the same rng sequence twice gives the same played steps", a == b and a:find("x", 1, true) ~= nil, a .. " / " .. b)
+  end
+
+  -- 17. engine failure injection
+  if sunvox._swapNative then
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local real = sunvox.raw()
+    local refused, armed = 0, false
+    sunvox._swapNative(setmetatable({ sv_send_event = function(slot, track, note, ...)
+      if armed and refused == 0 and note < 128 then refused = refused + 1; return -1 end
+      return real.sv_send_event(slot, track, note, ...)
+    end }, { __index = function(_, k) return real[k] end }))
+    local errs, seen = {}, {}
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/8", note = "C5", duration = 0.05,
+      onStep = function(_, pos, beat, played) seen[#seen + 1] = beat end,
+      onError = function(_, e) errs[#errs + 1] = e end })
+    v:start()
+    armed = true
+    local okRun = pcall(runFrames, c, { 0.02 }, 1.2)
+    sunvox._swapNative(real)
+    check("17: a refused note send raises no Lua error out of clock:update", okRun)
+    check("17: the failure is reported through onError and getError()", #errs >= 1 and v:getError() ~= nil, tostring(v:getError()))
+    check("17: the voice keeps going after the failure", #seen >= 4 and v:isPlaying(), #seen .. " steps scheduled")
+    v:stop(); c:stop()
+    runFrames(c, { 0.02 }, 0.3)
+    check("17: no stuck notes after the failure", p:activeTracks() == 0, p:activeTracks())
+    p:close()
+  else
+    check("17: native failure injection is available (sunvox._swapNative)", false)
+  end
+
+  -- bad voice arguments
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120 })
+    rejects("newVoice unknown spec key errors listing valid keys", { "unknown spec key 'swingg'", "Valid keys" }, rhythm.newVoice, c, { module = "Click", pattern = "x", swingg = 1 })
+    rejects("newVoice without module for hits errors", { "module" }, rhythm.newVoice, c, { pattern = "x" })
+    rejects("newVoice swing outside 0..1 errors", { "swing", "0..1" }, rhythm.newVoice, c, { module = "Click", pattern = "x", swing = 2 })
+    rejects("newVoice bad step subdivision errors", { "subdivision", "1/16" }, rhythm.newVoice, c, { module = "Click", pattern = "x", step = "1/3x" })
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "x" })
+    rejects("setSwing outside 0..1 errors", { "swing" }, v.setSwing, v, -0.1)
+    rejects("setChance outside 0..1 errors", { "chance" }, v.setChance, v, 1.1)
+    local ok, d = callerLine(function() local x = rhythm.newVoice(c, { pattern = "x" }); return x end)
+    check("newVoice errors point at the caller's line", ok, d)
+    local ok2, d2 = callerLine(function() local x = v:setSwing(3); return x end)
+    check("voice:setSwing errors point at the caller's line", ok2, d2)
+    p:close()
+  end
+
+  -- offset, missing pitch, late="drop"
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    runFrames(c, { 0.02 }, 0.3)
+    local o = rhythm.newVoice(c, { module = "Click", pattern = "x...", step = "1/4", note = "C5", duration = 0.05, offset = 0.5 })
+    o:start("bar")
+    local t0 = c:now()
+    local onsO = findOnsets(runFrames(c, { 0.02 }, 2.2))
+    o:stop()
+    -- next bar boundary is beat 4 (2.0 s); offset 0.5 puts step 0 at beat 3.5 (1.75 s), steps of 1 beat
+    local want = math.floor((1.75 - t0) * sr + 0.5)
+    check("offset 0.5 starts the pattern half a beat before the next bar: first onset at 1.75 s", #onsO >= 1 and math.abs(onsO[1] - want) <= tol,
+      ("first %s, want %d: %s"):format(tostring(onsO[1]), want, list(onsO)))
+    local errs = {}
+    local np = rhythm.newVoice(c, { module = "Click", pattern = "xx", step = "1/8", duration = 0.05, onError = function(_, e) errs[#errs + 1] = e end })
+    np:start()
+    local onsN = findOnsets(runFrames(c, { 0.02 }, 0.6))
+    np:stop()
+    check("a hit with no pitch anywhere is reported, not played as a made-up note", #onsN == 0 and #errs >= 1 and tostring(np:getError()):find("no pitch", 1, true) ~= nil,
+      #onsN .. " onsets, " .. tostring(np:getError()))
+    c:stop()
+    p:close()
+  end
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1, late = "drop" })
+    c:start()
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/16", note = "C5", duration = 0.05 })
+    v:start()
+    local ons = findOnsets(runFrames(c, { 0.25 }, 1.0))     -- frames longer than a step: callbacks arrive late
+    v:stop(); c:stop()
+    check("late = 'drop': a voice keeps its steps when frames are long (its callbacks are not dropped)", #ons == 8, #ons .. " onsets: " .. list(ons))
+    p:close()
+  end
+
+  -- 18. example smoke: examples/rhythm_garden
+  section("rhythm example smoke (examples/rhythm_garden/main.lua, offline)")
+  do
+    local path = "examples/rhythm_garden/main.lua"
+    if not love.filesystem.getInfo(path) then
+      check("examples/rhythm_garden/main.lua is present", false)
+    else
+      local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+      local envLove = setmetatable({}, { __index = love })
+      local env = setmetatable({
+        love = envLove,
+        require = function(n)
+          if n == "sunvox" then return envSunvox end
+          if n == "sunvox.clock" then return clockMod end
+          if n == "sunvox.music" then return musicMod end
+          if n == "sunvox.rhythm" then return rhythm end
+          return require(n)
+        end,
+        print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+        type = type, pairs = pairs, ipairs = ipairs, select = select,
+        pcall = pcall, error = error, unpack = unpack, next = next,
+        math = math, string = string, table = table,
+      }, { __index = _G })
+      local created = {}
+      local origNew = sunvox.new
+      envSunvox.new = function(...)
+        local pr, e = origNew(...)
+        if pr then created[#created + 1] = pr end
+        return pr, e
+      end
+      local chunk = assert(love.filesystem.load(path))
+      setfenv(chunk, env)
+      local okChunk, chunkErr = pcall(chunk)
+      local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+      check("Rhythm bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+      if okLoad then
+        local frames = math.floor(44100 / 60)
+        local heard, okRun, runErr = 0, true, nil
+        local function listen(n)
+          for _ = 1, n do
+            local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+            if not ok then okRun, runErr = false, buf; return end
+            local peak = 0
+            for i = 0, frames * 2 - 1 do local a = math.abs(buf[i]); if a > peak then peak = a end end
+            if peak > 0.01 then heard = heard + 1 end
+          end
+        end
+        listen(180)
+        for _, key in ipairs({ "1", "2", "3", "1", "2", "3", "up", "up", "down", "right", "right", "right", ",", ",", ".",
+                               "space", "down", "left", "space" }) do
+          local ok, e = pcall(envLove.keypressed, key)
+          if not ok then okRun, runErr = false, e end
+          listen(45)
+        end
+        listen(240)
+        local okDraw, drawErr = pcall(envLove.draw)
+        check("Rhythm bench runs, mutes, changes pulses, swing and chance, restarts, no error", okRun and okDraw, runErr or drawErr)
+        check("Rhythm bench makes sound", heard > 0, heard .. " blocks")
+        local stuck = 0
+        for _, pr in ipairs(created) do stuck = stuck + pr:activeTracks() end
+        check("Rhythm bench: no note left sounding after the keys and a rest", stuck == 0, stuck .. " active")
+        pcall(envLove.quit)
+        for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+        collectgarbage(); collectgarbage()
+      end
+    end
+  end
+
+  -- 20 (g). Scale bench: chords scheduled in the old tuning are cancelled by Tab
+  section("Scale bench chord handles (F2 follow-up g)")
+  do
+    local path = "examples/music_scales/main.lua"
+    local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+    local envLove = setmetatable({}, { __index = love })
+    local env = setmetatable({
+      love = envLove,
+      require = function(n)
+        if n == "sunvox" then return envSunvox end
+        if n == "sunvox.clock" then return clockMod end
+        if n == "sunvox.music" then return musicMod end
+        return require(n)
+      end,
+      print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+      type = type, pairs = pairs, ipairs = ipairs, select = select,
+      pcall = pcall, error = error, unpack = unpack, next = next,
+      math = math, string = string, table = table,
+    }, { __index = _G })
+    local created = {}
+    local origNew = sunvox.new
+    envSunvox.new = function(...)
+      local pr, e = origNew(...)
+      if pr then created[#created + 1] = pr end
+      return pr, e
+    end
+    local chunk = assert(love.filesystem.load(path))
+    setfenv(chunk, env)
+    pcall(chunk)
+    local okLoad = pcall(envLove.load, { "--offline" })
+    check("(g) Scale bench exposes its chord handles", okLoad and type(envLove.getChordHandles) == "function")
+    if okLoad and type(envLove.getChordHandles) == "function" then
+      local frames = math.floor(44100 / 60)
+      local function listen(n) for _ = 1, n do envLove.update(1 / 60); sunvox.render(frames) end end
+      -- run until a bar chord is scheduled but not yet sent (the clock sends it within its lookahead)
+      local pendingBefore, oldHandles = 0, {}
+      for _ = 1, 600 do
+        listen(1)
+        local hs = envLove.getChordHandles()
+        local pend = {}
+        for _, h in ipairs(hs) do if not h.sent and not h.cancelled then pend[#pend + 1] = h end end
+        if #pend >= 3 then pendingBefore, oldHandles = #pend, pend; break end
+      end
+      check("(g) a bar chord is scheduled ahead of its downbeat", pendingBefore >= 3, pendingBefore .. " pending")
+      envLove.keypressed("tab")
+      local stillPending = 0
+      for _, h in ipairs(oldHandles) do if not h.cancelled then stillPending = stillPending + 1 end end
+      check("(g) after Tab no chord scheduled in the old tuning remains pending", pendingBefore >= 3 and stillPending == 0,
+        stillPending .. " of " .. pendingBefore .. " still pending")
+      listen(120)
+    end
+    pcall(envLove.quit)
+    for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+    collectgarbage(); collectgarbage()
+  end
+end
+
 function T.run(ctx)
   local DEMO = "assets/demo.sunvox"
   local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
@@ -454,6 +1062,7 @@ function T.run(ctx)
   package.loaded["sunvox"] = sunvox
   clockMod = loadStrict("sunvox/clock.lua", "sunvox.clock")
   musicMod = loadStrict("sunvox/music.lua", "sunvox.music")
+  rhythmMod = loadStrict("sunvox/rhythm.lua", "sunvox.rhythm")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -1843,6 +2452,7 @@ function T.run(ctx)
   end
 
   T.musicTests(proj)
+  T.rhythmTests(proj)
 
   section("slots, GC cleanup, deinit")
   local held = {}
