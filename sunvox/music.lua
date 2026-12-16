@@ -81,10 +81,6 @@ function music.noteToFreq(note)
   if reference then return reference * 2 ^ ((n - 58) / 12) end
   return sunvox.noteToFreq(n)
 end
-local function freqToNoteRef(hz)
-  if reference then return 58 + 12 * log2(hz / reference) end
-  return sunvox.freqToNote(hz)
-end
 
 -- ---------------------------------------------------------------------------------------------------------
 -- Tables

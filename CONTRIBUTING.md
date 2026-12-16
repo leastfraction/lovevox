@@ -30,6 +30,7 @@ sunvox.lua               the whole library, one file, require("sunvox") -> lib; 
 libs/<platform>/<arch>/  13 unmodified 2.1.4d binaries            licenses/  SunVox licence texts + moonvox MIT
 tests/selftest.lua       headless suite, love . --test            tools/run_tests.sh  runner; build_demo_sunvox.py
 sunvox/music.lua         F2 music: scales, chords, ratios, microtonal (require("sunvox.music"))
+sunvox/rhythm.lua        F3 rhythm: Euclidean patterns, steps, swing, chance (require("sunvox.rhythm"))
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```
@@ -40,7 +41,7 @@ An earlier proof of concept (Fail Better, not in this repository) uses the same 
 
 F1 is that clock (`sv_set_event_t`). It requires the SunVox module it was loaded under, so a vendored `lib/sunvox.lua` with `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. Offline, a running clock installs `sunvox.setAudioTimeSource` and `sunvox.render` pulls `sunvox.AUDIO_SLICE` (16) frames at a time. That source is global: all running offline clocks share one timeline. The first to start installs it, later ones join it with a sample offset, and the last to stop clears it, and only if it is still the one the clocks installed (`sunvox.getAudioTimeSource()` returns the current source). With no clock running, render behaves as before.
 
-F2 is music (scales, chords, ratios, microtonal): `sunvox/music.lua`, in review as PR #9. F3 is Euclidean rhythms and step sequences. F4 is seeded streams. F5 is human units. F6 is snapshots from last-written values. Behaviour of each one is settled in that item's brief, not in this file. Names and the fact that they are planned are in [ROADMAP.md](ROADMAP.md). This file does not commit to details or dates.
+F2 is music (scales, chords, ratios, microtonal): `sunvox/music.lua`, done (PR #9). F3 is rhythm (Euclidean patterns, step sequences, swing, chance): `sunvox/rhythm.lua`, in review. F4 is seeded streams. F5 is human units. F6 is snapshots from last-written values. Behaviour of each one is settled in that item's brief, not in this file. Names and the fact that they are planned are in [ROADMAP.md](ROADMAP.md). This file does not commit to details or dates.
 
 ## 3. Naming and formatting
 
@@ -85,11 +86,11 @@ bash tools/run_tests.sh
 
 It needs LÖVE 11.5, `xvfb-run` and python3.
 
-A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **454 checks, 0 failed**; (2) a zipped `.love`: **454 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
+A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **531 checks, 0 failed**; (2) a zipped `.love`: **531 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
 
 The Fail Better proof of concept has its own runner, and its README reports 59/59 autoplay checks. That suite is not part of this repository.
 
-**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 454 checks green, and document new API in the README.
+**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 531 checks green, and document new API in the README.
 
 ## 6. Workflow
 

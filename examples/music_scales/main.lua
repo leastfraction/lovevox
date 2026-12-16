@@ -33,6 +33,7 @@ local tuning, root = 1, sunvox.noteNumber("C4")
 local scale
 local arpStep, barCount, lastDegree, lastNote = 0, 0, nil, nil
 local handles = {}
+local chordHandles = {}
 local nextBeat = 0
 local arpLoop, barChord
 
@@ -62,10 +63,14 @@ end
 local function reschedule()
   for _, h in ipairs(handles) do clock:cancel(h) end
   handles = {}
+  -- (g) chords scheduled in the old tuning but not yet sent are dropped too
+  for _, h in ipairs(chordHandles) do clock:cancel(h) end
+  chordHandles = {}
   arpStep, barCount = 0, 0
   -- continue from the next eighth after the one already scheduled
   local startBeat = math.max(nextBeat, 0)
   handles[#handles + 1] = clock:at(startBeat, function() arpLoop(startBeat) end)
+  if startBeat % 4 == 0 then barChord(startBeat) end
 end
 
 -- Up and down the scale, one eighth note at a time; reschedules itself one eighth ahead.
@@ -80,7 +85,9 @@ arpLoop = function(beat)
   lastDegree, lastNote = degree, note
   nextBeat = beat + 0.5
   handles = { clock:at(nextBeat, function() arpLoop(nextBeat) end) }
-  if beat % 4 == 0 then barChord(beat) end
+  -- the downbeat chord is scheduled one eighth ahead, with the next arp callback, so a tuning change
+  -- before the downbeat can still drop it (g)
+  if nextBeat % 4 == 0 then barChord(nextBeat) end
 end
 
 -- A stamped diatonic triad on the downbeat: one clock action per chord note.
@@ -88,8 +95,17 @@ barChord = function(beat)
   barCount = barCount + 1
   local degree = ({ 1, 4, 5, 1 })[(barCount - 1) % 4 + 1]
   for _, n in ipairs(scale:getChord(degree)) do
-    clock:at(beat, { module = "Pad", freq = music.noteToFreq(n), vel = 0.35, duration = 1.8 })
+    chordHandles[#chordHandles + 1] = clock:at(beat, { module = "Pad", freq = music.noteToFreq(n), vel = 0.35, duration = 1.8 })
   end
+  -- forget chord events the clock has already sent
+  local keep = {}
+  for _, h in ipairs(chordHandles) do if not h.sent and not h.cancelled then keep[#keep + 1] = h end end
+  chordHandles = keep
+end
+
+-- For tests: the bar-chord events this bench scheduled (sent ones may still be listed until the next chord).
+function love.getChordHandles()
+  return chordHandles
 end
 
 function love.load(args)
