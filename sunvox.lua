@@ -1063,8 +1063,31 @@ local function afterFor(self, m, seconds, fn)
   return id
 end
 
+-- SunVox stores a real (scaled 0) or display (scaled 2) write by converting it to 0..32768 and back with integer
+-- truncation: landed = floor(floor((v - min) * 32768 / range) * range / 32768) + min. On every range that is not a
+-- power of two most values land one step low (Amplifier "Gain" 1 lands as 0, which is silence; Filter Pro "Freq"
+-- 1415 lands as 1414). realToSend returns the smallest integer that lands exactly on v (v itself when exact).
+local function landsAt(lo, range, w) return math.floor(math.floor((w - lo) * 32768 / range) * range / 32768) + lo end
+local function realToSend(slot, m, c, v)
+  if sv.sv_get_module_ctl_type(slot, m, c) == 1 then return v end            -- enums store the value as sent
+  local lo, hi = sv.sv_get_module_ctl_min(slot, m, c, 0), sv.sv_get_module_ctl_max(slot, m, c, 0)
+  if hi <= lo or v <= lo or v >= hi or v ~= math.floor(v) then return v end
+  for w = v, math.min(hi, v + 4) do
+    if landsAt(lo, hi - lo, w) == v then return w end
+  end
+  return v
+end
+
 function Project:_write(m, c, v, scaled)                 -- the raw write used by ctl() and the ramp engine
-  local rc = sv.sv_set_module_ctl_value(live(self), m, c, v, scaled)
+  local slot = live(self)
+  if not isFinite(v) then return -1 end                   -- never hand NaN/inf to the engine (it would land as garbage)
+  local send, mode = v, scaled
+  if scaled == 0 or scaled == 2 then
+    local real = scaled == 2 and v - sv.sv_get_module_ctl_offset(slot, m, c) or v
+    send, mode = realToSend(slot, m, c, real), 0
+    if send == real and scaled == 2 then send, mode = v, 2 end
+  end
+  local rc = sv.sv_set_module_ctl_value(slot, m, c, send, mode)
   if rc == 0 then self._last[ckey(m, c)] = { v = v, scaled = scaled, frame = S.frame } end   -- cache only what landed
   return rc
 end
