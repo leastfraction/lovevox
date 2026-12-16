@@ -2,19 +2,20 @@
 --- require("sunvox.rhythm") from the repo root. A vendored copy loaded as
 --- require("lib.sunvox.rhythm") attaches to require("lib.sunvox") instead.
 --
--- A voice takes a Clock object from the caller. It schedules itself one step ahead with clock:at(beat, fn).
--- A clock function callback runs on the first frame that reaches its beat, and sends made directly inside it
--- are not stamped (measured: about 120 samples early offline), so the voice stamps its note with the clock's
--- own stamping (Clock:_withTimestamp, at the step's time) and arms a clock note-off for it, the same way a
--- clock table action with duration does. The note-off belongs to that note instance; the voice never
--- releases notes itself.
+-- A voice takes a Clock object from the caller. Each step is ONE clock table action, queued one step ahead:
+-- a hit is { module, note|freq, vel, duration, fn = advance }, a rest or a skipped step is { fn = advance }.
+-- The clock dispatches table actions inside its lookahead window and stamps the note exactly; the action's
+-- fn runs first, under that stamp, and queues the next step. The note-off and the flush of older note-offs
+-- come from the clock. Only public clock API is used, plus Clock:getBeat().
 --
--- A step is resolved when it is scheduled (one step before it sounds): pattern position, chance draw, pitch
--- function, duration. So setSteps / setSwing / setChance take effect from the next step not yet scheduled,
+-- A step is resolved when it is queued (one step before it sounds): pattern position, chance draw, pitch
+-- function, duration. So setSteps / setSwing / setChance take effect from the next step not yet queued,
 -- and a stall or catch-up never re-rolls chance.
 --
--- A step whose note the engine refuses is reported through onError / getError(); nothing a voice does inside
--- a clock callback raises, and the voice keeps scheduling.
+-- An engine refusal of a voice note comes back from clock:update (nil, err), like every clock action; the
+-- chain continues because fn runs before the note. onError / getError() receive pitch-function, rng and
+-- onStep failures. Nothing a voice does inside a clock callback raises.
+-- A clock with late = "drop" would skip a stale step and end the chain, so newVoice refuses it.
 --
 -- Error levels: error() in a public function body uses level 2; a helper called from a public body raises at
 -- level 3 and passes level + 1 to the helpers it calls; the shared sunvox._args helpers get level 3 from a public
@@ -58,8 +59,11 @@ end
 
 local function checkClock(clock, fn)
   if type(clock) ~= "table" or type(clock.at) ~= "function" or type(clock.cancel) ~= "function"
-      or type(clock.project) ~= "table" or type(clock._subdivisionBeats) ~= "function" then
+      or type(clock.project) ~= "table" or type(clock.getBeat) ~= "function" then
     error(fn .. ": clock must be a sunvox.clock Clock", 3)
+  end
+  if clock.late == "drop" then
+    error(fn .. ': rhythm voices need a clock with late = "keep" (the default); late = "drop" would skip a stale step and silence the voice', 3)
   end
 end
 
@@ -219,43 +223,6 @@ function rhythm.parseSteps(text)
   return out
 end
 
--- Send one note stamped at `beat` and arm its clock note-off (seconds), exactly as a clock table action with
--- duration does. Returns the track, or nil, err. Never raises for engine failures.
-local function sendNote(self, beat, action)
-  local clock, proj = self.clock, self.project
-  local seconds = clock:_secondsAt(beat)
-  local track = proj:_allocTrack()
-  -- a clock note-off due at or before this note, on the track it reuses, goes first (as in Clock:_playAction)
-  local fok, ferr = clock:_flushOffs(function(o) return o.track == track end, seconds)
-  if not fok then return true, nil, ferr end
-  local before = proj._tracks[track]
-  local startedTrack
-  local okr, t, err = pcall(clock._withTimestamp, clock, seconds, function()
-    if action.freq ~= nil then
-      local used, e, started = proj:noteFreq(action.module, action.freq, action.vel, track)
-      startedTrack = started
-      return used, e
-    end
-    local used, e = proj:note(action.module, action.note, action.vel, track)
-    return used, e
-  end)
-  if not okr then return false, t end
-  if t == nil then
-    -- noteFreq returns nil, err, track when the note started but the bend failed: still give it its off
-    if not (startedTrack == track and proj._tracks[track] ~= nil and proj._tracks[track] ~= before) then
-      return true, nil, err
-    end
-    t = track
-  end
-  clock._id = clock._id + 1
-  clock.events[#clock.events + 1] = {
-    id = clock._id, kind = "off", time = seconds + action.duration,
-    module = action.module, track = t, rec = proj._tracks[t],
-    cancelled = false, sent = false,
-  }
-  return true, t
-end
-
 -- ---------------------------------------------------------------------------------------------------------
 -- Voices
 -- ---------------------------------------------------------------------------------------------------------
@@ -339,7 +306,7 @@ local function evalPitch(v, pos, loop)
   return v
 end
 
--- Decide everything about step k now (it is "scheduled" here) and queue its callback on the clock.
+-- Decide everything about step k now (it is "scheduled" here) and queue its table action on the clock.
 local function scheduleStep(self, k)
   local beat = stepBeat(self, k)
   local n = #self.steps
@@ -385,7 +352,7 @@ local function scheduleStep(self, k)
         end
         local action = { module = self.module, vel = vel, duration = dur }
         action[kind] = pitch
-        p.action = action          -- sent when the step's callback runs, so stop() can still drop it
+        p.action = action          -- the clock sends it, stamped, inside its lookahead window
         p.play = true
       end
     end
@@ -395,21 +362,24 @@ local function scheduleStep(self, k)
     if not ok then report(self, "onStep failed: " .. tostring(e)) end
   end
   self.pending = p
+  local action = p.action or {}
   local h
-  h = self.clock:at(beat, function() self:_fire(h, p) end)
+  action.fn = function() self:_advance(h, p) end
+  local ok, res = pcall(self.clock.at, self.clock, beat, action)
+  if not ok then
+    -- e.g. a module name the project does not have: report it and keep the chain going with a fn-only step
+    report(self, ("step %d: %s"):format(pos, (tostring(res):gsub("^.-:%d+: ", ""))))
+    p.play, p.action = false, nil
+    res = self.clock:at(beat, { fn = function() self:_advance(h, p) end })
+  end
+  h = res
   self.stepHandle = h
   return p
 end
 
-function Voice:_fire(h, p)
+function Voice:_advance(h, p)
   if not self.playing or self.stepHandle ~= h then return end
   self.stepHandle = nil
-  if p.action then
-    local ok, t, err = sendNote(self, p.beat, p.action)
-    if not ok then report(self, ("step %d: %s"):format(p.pos, tostring(t)))
-    elseif t == nil then report(self, ("step %d: %s"):format(p.pos, tostring(err)))
-    else p.play = true end
-  end
   -- queue the next step (which resolves it and calls onStep)
   local ok, e = pcall(scheduleStep, self, p.k + 1)
   if not ok then report(self, tostring(e)) end
@@ -420,7 +390,7 @@ function Voice:start(subdivision)
   if self.playing then return self.stepHandle end
   local beats = self.stepBeats
   if subdivision ~= nil then beats = subdivisionBeats(self.clock, subdivision, "voice:start", 3) end
-  local now = self.clock:_beatsAt(self.clock:now())
+  local now = self.clock:getBeat()
   local q = math.floor(now / beats + 1e-9)
   local boundary = q * beats
   if boundary < now - 1e-9 then boundary = (q + 1) * beats end

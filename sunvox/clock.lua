@@ -145,6 +145,11 @@ function Clock:now()
   return self.seconds
 end
 
+--- Current musical position in beats (0 at the start).
+function Clock:getBeat()
+  return self:_beatsAt(self.seconds)
+end
+
 --- bar, beat (both 1-based), line (0-based within the beat), fraction (0..1 through that line).
 function Clock:position()
   local beats = self:_beatsAt(self.seconds)
