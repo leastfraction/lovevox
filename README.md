@@ -383,6 +383,10 @@ Text format, for `love.filesystem.write`: a header line `lovevox-snapshot 1`, th
 
 Example: `love examples/dial_bench` (Dial bench).
 
+### Metronome garden (P1, v1.2 proof of concept)
+
+`examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
+
 ## Gotchas
 
 1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored
@@ -437,7 +441,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `738 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `751 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

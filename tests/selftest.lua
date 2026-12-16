@@ -2204,6 +2204,153 @@ function T.unitsSnapshotTests(proj)
   p:close()
 end
 
+-- P1 Metronome garden smoke, in its own function (T.run is close to LuaJIT's 200-local limit).
+function T.gardenSmoke()
+  section("Metronome garden smoke (examples/metronome_garden/main.lua, offline)")
+  local path = "examples/metronome_garden/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/metronome_garden/main.lua is present", false)
+    return
+  end
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    require = function(n)
+      if n == "sunvox" then return envSunvox end
+      if n == "sunvox.clock" then return clockMod end
+      if n == "sunvox.music" then return musicMod end
+      if n == "sunvox.rhythm" then return rhythmMod end
+      if n == "sunvox.rng" then return rngMod end
+      if n == "sunvox.units" then return unitsMod end
+      if n == "sunvox.snapshot" then return snapshotMod end
+      return require(n)
+    end,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table,
+  }, { __index = _G })
+  local created = {}
+  local origNew = sunvox.new
+  envSunvox.new = function(...)
+    local pr, e = origNew(...)
+    if pr then created[#created + 1] = pr end
+    return pr, e
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Metronome garden love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  if okLoad and type(envLove.getGarden) == "function" then
+    local frames = math.floor(44100 / 60)
+    local heard, okRun, runErr, bad = 0, true, nil, 0
+    local tailPeak = 0
+    local function listen(n)
+      tailPeak = 0
+      for f = 1, n do
+        local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+        if not ok then okRun, runErr = false, buf; return end
+        local peak = 0
+        for i = 0, frames * 2 - 1 do
+          local v = buf[i]
+          if v ~= v or v == math.huge or v == -math.huge then bad = bad + 1
+          else local a = math.abs(v); if a > peak then peak = a end end
+        end
+        if peak > 0.01 then heard = heard + 1 end
+        if f > n - 30 and peak > tailPeak then tailPeak = peak end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    local function garden() return envLove.getGarden() end
+    local function shape(g) return table.concat(g.pulses, ",") end
+
+    listen(240)
+    local start = garden()
+    check("Metronome garden starts with 3 plants on its first seed", start.count == 3 and start.seed == 0x6A12DE07,
+      ("%d plants, seed %08X"):format(start.count, start.seed))
+
+    -- plants and pruning
+    key("a"); key("a"); listen(120)
+    local grown = garden().count
+    key("x"); listen(60)
+    check("A plants and X prunes", grown == 4 and garden().count == 3, grown .. " then " .. garden().count)
+    for _ = 1, 4 do key("x") end
+    listen(30)
+    local low = garden().count
+    for _ = 1, 6 do key("a") end
+    listen(30)
+    check("plant count stays within 1..4", low == 1 and garden().count == 4, low .. " .. " .. garden().count)
+    key("x"); listen(60)
+
+    -- dials
+    key("right"); key("right"); key("down"); key("t"); key(","); key("."); key("-"); key("="); key("["); key("]"); listen(60)
+    local d = garden()
+    check("swing, chance, tuning, cutoff, volume and tempo keys work",
+      math.abs(d.swing - 0.10) < 1e-9 and math.abs(d.chance - 0.95) < 1e-9 and d.tuning == "just" and d.bpm == 96,
+      ("swing %.2f chance %.2f %s %d bpm"):format(d.swing, d.chance, d.tuning, d.bpm))
+    key("t"); listen(30)
+
+    -- store, change everything, recall with a morph
+    key("s"); listen(5)
+    local before = garden()
+    key("n"); key("a"); key("left"); key("up"); key("t"); key("]"); listen(120)
+    local changed = garden()
+    key("l")
+    local okDrawMorph, drawMorphErr = pcall(envLove.draw)
+    listen(150)                                   -- the 2 s morph plus a little
+    local after = garden()
+    check("S stores and L recalls the garden (seed, plants, swing, chance, tuning, tempo)",
+      before.stored and changed.seed ~= before.seed and after.seed == before.seed and after.count == before.count
+        and after.swing == before.swing and after.chance == before.chance and after.tuning == before.tuning
+        and after.bpm == before.bpm and shape(after) == shape(before),
+      ("stored %s; before %08X/%d, changed %08X/%d, after %08X/%d"):format(tostring(before.stored), before.seed, before.count,
+        changed.seed, changed.count, after.seed, after.count))
+    check("Metronome garden recall morph: no NaN/inf and still sounding afterwards", bad == 0 and tailPeak > 0.01,
+      ("%d bad samples, peak %.4f after the morph"):format(bad, tailPeak))
+
+    -- replay: the same seed grows the same garden
+    key("r"); listen(120)
+    local replay1 = shape(garden())
+    key("r"); listen(120)
+    check("R replays the same seed with the same plants", replay1 == shape(garden()) and garden().seed == after.seed,
+      replay1 .. " vs " .. shape(garden()))
+
+    -- growing by itself
+    key("space")
+    local seen = {}
+    for _ = 1, 12 do listen(240); seen[garden().count] = true end
+    key("space")
+    local n = 0
+    for _ in pairs(seen) do n = n + 1 end
+    check("Space lets the garden grow and prune by itself", n >= 2, n .. " different plant counts")
+
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Metronome garden runs every control and draws, no error", okRun and okDraw and okDrawMorph, runErr or drawErr or drawMorphErr)
+    check("Metronome garden makes sound", heard > 0, heard .. " blocks")
+    check("Metronome garden audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
+
+    -- stop: no note left sounding (tracks free at some point in the next second)
+    local okStop, stopErr = pcall(envLove.stopGarden)
+    local lowest = math.huge
+    for _ = 1, 60 do
+      listen(1)
+      local a = 0
+      for _, pr in ipairs(created) do a = a + pr:activeTracks() end
+      if a < lowest then lowest = a end
+    end
+    check("Metronome garden: no note left sounding after stop", okStop and lowest == 0, okStop and (lowest .. " active") or tostring(stopErr))
+    pcall(envLove.quit)
+    for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+    collectgarbage(); collectgarbage()
+  end
+  sunvox.new = origNew
+end
+
 function T.run(ctx)
   local DEMO = "assets/demo.sunvox"
   local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
@@ -3610,6 +3757,7 @@ function T.run(ctx)
   T.rhythmTests(proj)
   T.rngTests(proj)
   T.unitsSnapshotTests(proj)
+  T.gardenSmoke()
 
   section("slots, GC cleanup, deinit")
   local held = {}
