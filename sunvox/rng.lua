@@ -231,7 +231,7 @@ local DEFAULT_MOVES = { [-2] = 1, [-1] = 3, [0] = 1, [1] = 3, [2] = 1 }
 local EDGES = { reflect = true, clamp = true, wrap = true }
 local WALK_KEYS = { start = true, min = true, max = true, moves = true, edge = true }
 
---- rng.newWalk(stream, opts) -> Walk. If `stream` is a seed instead, the walk makes its own stream.
+--- rng.newWalk(stream, opts) -> Walk. walk:reset() also resets that stream, so give each walk its own child stream.
 function rng.newWalk(stream, opts)
   local fn = "rng.newWalk"
   if not isStream(stream) then
@@ -323,7 +323,7 @@ end
 --- A random degree in fromDegree..toDegree (defaults 1..scale.size).
 function rng.pickDegree(stream, scale, fromDegree, toDegree)
   checkStream(stream, "rng.pickDegree")
-  if type(scale) ~= "table" or type(scale.size) ~= "number" then error("rng.pickDegree: scale must be a music scale", 3) end
+  if type(scale) ~= "table" or type(scale.size) ~= "number" then error("rng.pickDegree: scale must be a music scale", 2) end
   local a = fromDegree == nil and 1 or intArg(fromDegree, "rng.pickDegree", "fromDegree")
   local b = toDegree == nil and scale.size or intArg(toDegree, "rng.pickDegree", "toDegree")
   if a > b then error(("rng.pickDegree: fromDegree must be <= toDegree, got %d and %d"):format(a, b), 2) end
