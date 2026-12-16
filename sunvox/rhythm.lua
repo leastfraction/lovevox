@@ -322,6 +322,9 @@ local function scheduleStep(self, k)
       if not ok or not isFinite(d) then
         report(self, "rng failed: " .. tostring(d))
         go = false
+      elseif d < 0 or d >= 1 then
+        report(self, ("rng failed: result %s is outside [0, 1)"):format(tostring(d)))
+        go = false
       else
         go = d < chance
       end

@@ -2351,6 +2351,375 @@ function T.gardenSmoke()
   sunvox.new = origNew
 end
 
+-- Reliability PR (R4) regression tests, in their own function (T.run is close to LuaJIT's 200-local limit).
+function T.reliabilityTests(proj)
+  local clock, rhythm, music, rng = clockMod, rhythmMod, musicMod, rngMod
+  local real = sunvox.raw()
+  local function proxy(over) return setmetatable(over, { __index = function(_, k) return real[k] end }) end
+  local function rejects(name, needle, fn, ...)
+    local ok, err = pcall(fn, ...)
+    check(name, not ok and (needle == nil or tostring(err):find(needle, 1, true) ~= nil), tostring(err))
+  end
+  local function genProject()
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "G", type = "Generator" } }, routes = { { "G", "Output" } } })
+    return p
+  end
+  -- run n frames of clock + project update; returns the list of clock errors
+  local function frames(c, n, dt)
+    local errs = {}
+    for _ = 1, n do
+      local ok, e = c:update(dt or 1 / 60)
+      if not ok then errs[#errs + 1] = e end
+      sunvox.update(dt or 1 / 60)
+      sunvox.render(math.floor(44100 * (dt or 1 / 60)))
+    end
+    return errs
+  end
+
+  section("reliability: clock partial failure is not replayed (H3, T3)")
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local calls, ctlFail = 0, true
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function(...)
+      if ctlFail then return -1 end
+      return real.sv_set_module_ctl_value(...)
+    end }))
+    c:at(0.5, { module = "G", note = "C5", duration = 0.2, ctl = "Volume", value = 100, fn = function() calls = calls + 1 end })
+    local errs = frames(c, 40)
+    ctlFail = false
+    sunvox._swapNative(real)
+    check("T3: a failing ctl write after the note and fn reports an error from clock:update", #errs >= 1, tostring(errs[1]))
+    check("T3: the fn ran exactly once (no replay on later frames)", calls == 1, calls .. " calls")
+    check("T3: the error is reported once, not every frame", #errs == 1, #errs .. " errors")
+    frames(c, 60)
+    check("T3: the note was released by its note-off (no stuck track)", p:activeTracks() == 0, p:activeTracks())
+    -- later events keep firing after a partial failure
+    local later = 0
+    ctlFail = true
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function(...) if ctlFail then return -1 end return real.sv_set_module_ctl_value(...) end }))
+    local now = c:getBeat()
+    c:at(now + 0.5, { module = "G", ctl = "Volume", value = 90, fn = function() end })
+    c:at(now + 1, function() later = later + 1 end)
+    frames(c, 60)
+    ctlFail = false
+    sunvox._swapNative(real)
+    check("H3: events after a partly failed one still fire", later == 1, later)
+    -- repeating event moves on
+    local reps = 0
+    ctlFail = true
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function(...) if ctlFail then return -1 end return real.sv_set_module_ctl_value(...) end }))
+    local h = c:every(0.5, { module = "G", ctl = "Volume", value = 80, fn = function() reps = reps + 1 end })
+    frames(c, 130)
+    ctlFail = false
+    sunvox._swapNative(real)
+    c:cancel(h)
+    check("H3: a repeating event whose ctl fails moves on to its next step (fn once per step)", reps >= 7 and reps <= 11, reps)
+    c:stop(); p:close()
+  end
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120 })
+    rejects("H3: ctl without value= or to= is rejected at scheduling", "needs value= or to=", c.at, c, 0, { module = "G", ctl = "Volume" })
+    rejects("H3: every() rejects ctl without value= too", "needs value= or to=", c.every, c, 1, { module = "G", ctl = "Volume" })
+    check("ctl with to= is still accepted", pcall(c.at, c, 0, { module = "G", ctl = "Volume", to = 10 }))
+    p:close()
+  end
+
+  section("reliability: stale projects after deinit (H1, T1), close results")
+  do
+    local a = sunvox.new()
+    a:buildGraph({ modules = { { name = "G", type = "Generator" } }, routes = {} })
+    local slotA = a.slot
+    local armed = true
+    sunvox._swapNative(proxy({ sv_close_slot = function(slot) if armed and slot == slotA then return -1 end return real.sv_close_slot(slot) end }))
+    local dr, derr = sunvox.deinit()
+    armed = false
+    sunvox._swapNative(real)
+    check("deinit reports a failed close (nil, err)", dr == nil and type(derr) == "string", tostring(dr) .. " " .. tostring(derr))
+    check("re-init works", sunvox.init{ offline = true } == true)
+    local b = sunvox.new()
+    b:buildGraph({ modules = { { name = "G", type = "Generator" } }, routes = {} })
+    local before = b:getCtl("G", "Volume", 0)
+    local okOld, eOld = pcall(a.ctl, a, "G", "Volume", 5, { scaled = 0 })
+    check("T1: the stale project refuses commands after deinit", not okOld, tostring(eOld))
+    sunvox.render(2048)
+    check("T1: the new project in that slot is untouched", b:getCtl("G", "Volume", 0) == before)
+    check("T1: a stale close() does not close the new project's slot", a:close() == true and not b:isClosed() and pcall(b.getCtl, b, "G", "Volume", 0))
+    check("stale isClosed", a:isClosed() == true)
+    b:close()
+    sunvox.deinit()
+    sunvox.init{ offline = true }
+  end
+  do
+    -- close() checks sv_close_slot before unlocking
+    local f = sunvox.new()
+    f:lock()
+    sunvox._swapNative(proxy({ sv_close_slot = function() return -1 end }))
+    local cl, ce = f:close()
+    sunvox._swapNative(real)
+    check("close() reports a refused close and stays open (lock kept)", cl == nil and ce ~= nil and not f:isClosed() and f._lockDepth == 1)
+    f:unlock()
+    check("...and closes on the next try", f:close() == true)
+  end
+
+  section("reliability: capped retries (H2, T2, backlog c/q)")
+  do
+    local p = genProject()
+    local refuse, offs = true, 0
+    sunvox._swapNative(proxy({ sv_send_event = function(slot, track, note, ...)
+      if note == sunvox.NOTE_OFF then offs = offs + 1; if refuse then return -1 end end
+      return real.sv_send_event(slot, track, note, ...)
+    end }))
+    p:note("G", "C5", 1, nil, 0.05)
+    for _ = 1, 6 do sunvox.update(1 / 60) end
+    check("T2: a refused automatic note-off is retried on later updates", offs >= 3, offs .. " attempts")
+    refuse = false
+    sunvox.update(1 / 60)
+    sunvox._swapNative(real)
+    check("T2: the retry releases the note once the engine accepts it", p:activeTracks() == 0, p:activeTracks())
+    -- always refused: 8 attempts then give up and report
+    offs = 0
+    sunvox._swapNative(proxy({ sv_send_event = function(slot, track, note, ...)
+      if note == sunvox.NOTE_OFF then offs = offs + 1; return -1 end
+      return real.sv_send_event(slot, track, note, ...)
+    end }))
+    p:note("G", "C5", 1, nil, 0.02)
+    local reported
+    for _ = 1, 30 do local ok, e = sunvox.update(1 / 60); if not ok and e then reported = e end end
+    sunvox._swapNative(real)
+    check("H2: after 8 refused attempts the note-off gives up", offs == 8, offs .. " attempts")
+    check("H2: giving up is reported by sunvox.update (nil, err)", reported ~= nil and reported:find("gave up", 1, true) ~= nil, tostring(reported))
+    p:allNotesOff()
+    -- ramp refused writes
+    local writes = 0
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function(...) writes = writes + 1; return -1 end }))
+    p:ctlRamp("G", "Volume", 100, 0.05)
+    reported = nil
+    for _ = 1, 30 do local ok, e = sunvox.update(1 / 60); if not ok and e then reported = e end end
+    sunvox._swapNative(real)
+    check("(c) a ramp whose writes are refused gives up after 8 attempts", writes == 8 and not p:isRamping("G", "Volume"), writes .. " writes")
+    check("(c) ...and reports it", reported ~= nil and reported:find("ramp", 1, true) ~= nil, tostring(reported))
+    -- NaN curve
+    local curveCalls = 0
+    p:ctlRamp("G", "Volume", 100, 1, function() curveCalls = curveCalls + 1; return 0 / 0 end)
+    reported = nil
+    for _ = 1, 30 do sunvox.update(1 / 60) end
+    reported = nil
+    p:ctlRamp("G", "Volume", 100, 1, function() return 0 / 0 end)
+    for _ = 1, 30 do local ok, e = sunvox.update(1 / 60); if not ok and e then reported = e end end
+    check("(q) a ramp whose curve returns NaN gives up after 8 attempts", not p:isRamping() and curveCalls <= 9, curveCalls .. " curve calls")
+    check("(q) ...and reports it", reported ~= nil, tostring(reported))
+    p:close()
+  end
+
+  section("reliability: clock stop releases held notes (Q1)")
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    c:at(0, { module = "G", note = "C5", duration = 5 })
+    frames(c, 20)
+    check("a clock note is sounding", p:activeTracks() == 1, p:activeTracks())
+    check("stop() succeeds", c:stop() == true)
+    sunvox.render(4096)
+    check("stop() released the held note", p:activeTracks() == 0, p:activeTracks())
+    p:close()
+  end
+
+  section("reliability: cancel matches the event itself (M2, T6)")
+  do
+    local p = genProject()
+    local a = clock.new(p, { bpm = 120 })
+    local b = clock.new(p, { bpm = 120 })
+    a:start(); b:start()
+    local firedA, firedB = 0, 0
+    local ha = a:at(1, function() firedA = firedA + 1 end)
+    local hb = b:at(1, function() firedB = firedB + 1 end)
+    check("T6: the two clocks hand out handles with the same id", ha.id == hb.id)
+    b:cancel(ha)
+    for _ = 1, 90 do a:update(1 / 60); b:update(1 / 60); sunvox.update(1 / 60) end
+    check("T6: cancelling clock A's handle on clock B leaves B's event alone", firedB == 1, firedB)
+    check("T6: ...and does not mark A's handle cancelled", ha.cancelled ~= true)
+    local before = firedA
+    local hc = a:at(a:getBeat() + 1, function() firedA = firedA + 1 end)
+    a:cancel(hc)
+    for _ = 1, 90 do a:update(1 / 60) end
+    check("cancel on the owning clock still cancels", firedA == before and hc.cancelled == true, firedA - before)
+    a:stop(); b:stop(); p:close()
+  end
+
+  section("reliability: non-finite inputs are rejected")
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120 })
+    rejects("infinite numeric subdivision errors", "subdivision", c.every, c, math.huge, function() end)
+    rejects("infinite numeric subdivision errors in quantize", "subdivision", c.quantize, c, math.huge, function() end)
+    c:start()
+    rejects("clock:update(inf) errors", "finite", c.update, c, math.huge)
+    rejects("clock:update(-inf) errors", "finite", c.update, c, -math.huge)
+    check("clock:update still treats NaN dt as 0", c:update(0 / 0) == true)
+    c:stop()
+    for _, bad in ipairs({ -0.1, 1, 1.5 }) do
+      local errs = {}
+      local v = rhythm.newVoice(c, { module = "G", pattern = rhythm.steps({ { hit = true, chance = 0.5 }, { hit = true, chance = 0.5 }, { hit = true, chance = 0.5 }, { hit = true, chance = 0.5 } }), step = "1/16", note = "C5",
+        rng = function() return bad end, onError = function(_, e) errs[#errs + 1] = e end })
+      c:start(); v:start()
+      frames(c, 60)
+      v:stop(); c:stop()
+      check("rhythm rng result " .. tostring(bad) .. " outside [0,1) is reported", #errs >= 1 and tostring(errs[1]):find("outside", 1, true) ~= nil, tostring(errs[1]))
+    end
+    p:close()
+  end
+
+  section("reliability: timers and update survive callback errors (H5, T5)")
+  do
+    local p = genProject()
+    p:note("G", "C5", 1, nil, 0.1)
+    p:after(0.1, function() error("timer boom") end)
+    sunvox.update(0.05)
+    local ok, err = pcall(sunvox.update, 0.1)
+    check("T5: an error in a timer propagates unchanged", not ok and tostring(err):find("timer boom", 1, true) ~= nil, tostring(err))
+    sunvox.update(0.1)
+    check("T5: the automatic note-off (a later timer) still ran on the next update", p:activeTracks() == 0, p:activeTracks())
+    local ran = 0
+    p:after(0.01, function() ran = ran + 1 end)
+    sunvox.update(0.02)
+    check("H5: sunvox.update keeps working after a timer error (inUpdate reset)", ran == 1, ran)
+    -- a timer that throws stays removed; later due timers stay queued
+    local order = {}
+    p:after(0.01, function() order[#order + 1] = "a"; error("boom a") end)
+    p:after(0.01, function() order[#order + 1] = "b" end)
+    pcall(sunvox.update, 0.02)
+    check("H5: the throwing timer ran, the later one did not yet", table.concat(order) == "a", table.concat(order))
+    sunvox.update(0.02)
+    check("H5: the later due timer runs on the next update", table.concat(order) == "ab", table.concat(order))
+    p:close()
+  end
+
+  section("reliability: buildGraph rollback message (M3)")
+  do
+    local g = sunvox.new()
+    if sunvox._swapNative then
+      local base = #g:getModules()
+      local adds = 0
+      sunvox._swapNative(proxy({ sv_new_module = function(...)
+        adds = adds + 1
+        if adds == 3 then return -1 end
+        return real.sv_new_module(...)
+      end, sv_remove_module = function(slot, m) return -1 end }))
+      local e = errmsg(g.buildGraph, g, { modules = { { name = "A", type = "Generator" }, { name = "B", type = "Generator" }, { name = "C", type = "Generator" } } })
+      sunvox._swapNative(real)
+      check("M3: a failed cleanup is reported honestly (rolled back 0 of 2)", e ~= nil and e:find("rolled back 0 of 2", 1, true) ~= nil
+        and e:find("cleanup failed", 1, true) ~= nil, tostring(e))
+      for _, m in ipairs(g:getModules()) do if m.index ~= 0 then g:removeModule(m.index) end end
+    end
+    local e2 = errmsg(g.buildGraph, g, { modules = { { name = "A", type = "Generator" }, { name = "B", type = "No Such Module Type" } } })
+    check("M3: the rollback message says controller values are not undone", e2 ~= nil and e2:find("not controller values", 1, true) ~= nil
+      and e2:find("rolled back 1 of 1", 1, true) ~= nil, tostring(e2))
+    g:close()
+  end
+
+  section("reliability: T4, T8, long-frame voices")
+  do
+    -- T4: close and replace the project from inside a timestamped clock callback
+    local p = genProject()
+    local slot = p.slot
+    local c = clock.new(p, { bpm = 120 })
+    c:start()
+    local np, later, cbErr = nil, 0, nil
+    c:at(c:getBeat() + 0.2, function()
+      p:close()
+      np = sunvox.new()
+    end)
+    c:at(c:getBeat() + 0.3, function() later = later + 1 end)
+    for _ = 1, 60 do
+      local ok, e = pcall(function() c:update(1 / 60); sunvox.update(1 / 60); sunvox.render(735) end)
+      if not ok then cbErr = cbErr or e end
+    end
+    check("T4: closing and replacing the project inside a clock callback raises nothing", cbErr == nil, tostring(cbErr))
+    check("T4: the callback replaced the project", np ~= nil and p:isClosed() and not np:isClosed())
+    check("T4: events after the replacement still fire", later == 1, later)
+    check("T4: the new project accepts commands", np ~= nil and pcall(np.buildGraph, np, { modules = { { name = "G", type = "Generator" } }, routes = {} }))
+    if np then np:close() end
+  end
+  do
+    -- T8: stop, restart or change a rhythm voice from inside its onStep callback
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120 })
+    c:start()
+    local log, errs = {}, 0
+    local v
+    v = rhythm.newVoice(c, { module = "G", pattern = "xxxxxxxx", step = "1/8", note = "C5",
+      onStep = function(vv, i, beat)
+        log[#log + 1] = i
+        if i == 2 and #log == 2 then vv:stop(); vv:start() end
+        if i == 4 then vv:setSteps("x.x.x.x.") end
+        if i == 7 then vv:stop() end
+      end,
+      onError = function() errs = errs + 1 end })
+    v:start()
+    for _ = 1, 300 do c:update(1 / 60); sunvox.update(1 / 60); sunvox.render(735) end
+    check("T8: stop/restart/setSteps/stop inside onStep raise no voice error", errs == 0 and v:getError() == nil, tostring(v:getError()))
+    check("T8: the voice is stopped after onStep stops it", v:isPlaying() == false)
+    local mono = true
+    for k = 2, #log do if log[k] < log[k - 1] and log[k] ~= 1 then mono = false end end
+    check("T8: steps stay in order and the voice keeps going after setSteps", #log >= 7 and mono, table.concat(log, ","))
+    c:stop(); p:close()
+  end
+  do
+    -- long frame on a late = "keep" clock: every step of a rhythm voice is still delivered, in order
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120, late = "keep" })
+    c:start()
+    local steps = {}
+    local v = rhythm.newVoice(c, { module = "G", pattern = "xxxxxxxx", step = "1/16", note = "C5", duration = 0.06,
+      onStep = function(vv, i, beat) steps[#steps + 1] = { i = i, beat = beat } end })
+    v:start()
+    for _ = 1, 30 do c:update(1 / 60); sunvox.update(1 / 60); sunvox.render(735) end
+    local before = #steps
+    c:update(1.0); sunvox.update(1.0); sunvox.render(44100)          -- one 1 s frame
+    for _ = 1, 30 do c:update(1 / 60); sunvox.update(1 / 60); sunvox.render(735) end
+    local ordered = true
+    for k = 2, #steps do
+      local a, b = steps[k - 1], steps[k]
+      if b.beat < a.beat - 1e-9 then ordered = false end
+      local expect = a.i % 8 + 1
+      if b.i ~= expect then ordered = false end
+    end
+    check("long frame: steps before the long frame", before == 6, before)
+    check("long frame: late=\"keep\" delivers every step across a 1 s frame, none skipped", #steps == 18, #steps)
+    check("long frame: steps stay in order with no repeats", ordered)
+    check("long frame: the voice reports no error", v:getError() == nil, tostring(v:getError()))
+    c:stop(); p:close()
+  end
+
+  section("reliability: ride-alongs")
+  do
+    local p = genProject()
+    local a = { module = "G", note = "C5" }
+    local c = clock.new(p, { bpm = 120 })
+    c:start()
+    c:at(1, a)
+    a.note = "E5"                                    -- the caller edits its table after scheduling
+    check("clock actions are shallow-copied at scheduling", c.events[1] and c.events[1].action ~= a and c.events[1].action.note == "C5")
+    c:stop(); p:close()
+    local inv = music.getChord("C3", { 0, 14, 19 }, 2)
+    check("chord inversion always lifts the lowest note (chord wider than an octave)", inv[1] == sunvox.noteNumber("C3") + 14, table.concat(inv, ","))
+    local s = rng.newStream(1)
+    local e = errmsg(s.int, s, 0)
+    check("stream:int(0) error names n", e ~= nil and e:find("n must be an integer >= 1, got 0", 1, true) ~= nil, tostring(e))
+    sunvox.deinit()
+    local ok, err = pcall(sunvox.init, { offline = true, channels = 1 })
+    check("init rejects channels ~= 2 with error()", not ok and tostring(err):find("channels must be 2", 1, true) ~= nil, tostring(err))
+    check("re-init after the rejected init", sunvox.init{ offline = true } == true)
+  end
+  -- these tests end the engine session, which invalidates `proj`; hold one slot again for the slot tests
+  if proj:isClosed() then T._slotKeeper = sunvox.new() end
+end
+
 function T.run(ctx)
   local DEMO = "assets/demo.sunvox"
   local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
@@ -3758,6 +4127,7 @@ function T.run(ctx)
   T.rngTests(proj)
   T.unitsSnapshotTests(proj)
   T.gardenSmoke()
+  T.reliabilityTests(proj)
 
   section("slots, GC cleanup, deinit")
   local held = {}

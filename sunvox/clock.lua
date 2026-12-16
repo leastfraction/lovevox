@@ -188,7 +188,7 @@ end
 
 function Clock:_subdivisionBeats(sub, fn)
   if type(sub) == "number" then
-    if sub <= 0 or sub ~= sub then badSubdivision(fn, sub) end
+    if not isFinite(sub) or sub <= 0 then badSubdivision(fn, sub) end
     return sub
   end
   if sub == "bar" then return self.beatsPerBar end
@@ -239,6 +239,9 @@ local function validateAction(action, fn)
       error(("%s: %s must be a finite number, got %s"):format(fn, k, tostring(action[k])), 3)
     end
   end
+  if action.ctl ~= nil and action.value == nil and action.to == nil then
+    error("clock action controller '" .. tostring(action.ctl) .. "' needs value= or to=", 3)
+  end
   if action.track ~= nil and not (isFinite(action.track) and action.track == math.floor(action.track)
       and action.track >= 0 and action.track < sunvox.MAX_TRACKS) then
     error(("%s: track must be an integer 0..%d, got %s"):format(fn, sunvox.MAX_TRACKS - 1, tostring(action.track)), 3)
@@ -288,7 +291,9 @@ end
 
 function Clock:_playAction(ev)
   local action = ev.action
+  ev.acted = false                         -- set once any side effect of this firing has gone out
   if type(action) == "function" then
+    ev.acted = true
     action(ev.step, ev.time)
     return true
   end
@@ -296,6 +301,7 @@ function Clock:_playAction(ev)
     -- Only release the note instance this off belongs to. If a newer note has taken the track since
     -- (voice reuse), or the note was already released, the off is spent without touching the track.
     if ev.rec and self.project._tracks[ev.track] ~= ev.rec then return true end
+    ev.acted = true
     return self:_withTimestamp(ev.time, function()
       local n, e = self.project:noteOff(ev.module, nil, ev.track)
       if n == nil then return nil, e end
@@ -317,19 +323,21 @@ function Clock:_playAction(ev)
     if track ~= nil then return o.track == track end
     return offModule ~= nil and o.rec ~= nil and o.rec.module == offModule
   end, ev.time)
-  if not fok then return nil, ferr end
+  if not fok then ev.acted = true; return nil, ferr end
   local function go()
-    if action.fn then action.fn(ev.step, ev.time) end
+    if action.fn then ev.acted = true; action.fn(ev.step, ev.time) end
     if action.off ~= nil then
       local o = action.off
       local n, e = self.project:noteOff(action.module, o ~= true and o or nil, track)
       if n == nil then return nil, e end
+      ev.acted = true
     end
     if action.freq ~= nil then
       local hz = action.freq
       local n = math.max(1, math.min(127, math.floor(sunvox.freqToNote(hz) + 0.5)))
       local used, err = self.project:note(action.module, n, action.vel, track)
       if used == nil then return nil, err end
+      ev.acted = true
       ev.firedRec = self.project._tracks[used]
       ev.firedTrack = used
       ev.firedNote = n
@@ -338,6 +346,7 @@ function Clock:_playAction(ev)
     elseif action.note ~= nil then
       local used, err = self.project:note(action.module, action.note, action.vel, track)
       if used == nil then return nil, err end
+      ev.acted = true
       ev.firedRec = self.project._tracks[used]
       ev.firedTrack = used
       ev.firedNote = sunvox.noteNumber(action.note)
@@ -353,6 +362,7 @@ function Clock:_playAction(ev)
       -- which can be up to one lookahead before the stamped value lands. See README.
       local sent, cerr = self.project:ctl(action.module, action.ctl, value, { scaled = action.scaled })
       if sent == nil then return nil, cerr end
+      ev.acted = true
     end
     return true
   end
@@ -418,13 +428,18 @@ function Clock:_nextDue()
 end
 
 function Clock:_fire(ev)
+  local failed
   if type(ev.action) == "function" then
+    ev.acted = true
     ev.action(ev.step, ev.time)
   else
     ev.firedTrack, ev.firedNote, ev.firedRec = nil, nil, nil   -- a repeat's earlier occurrence must not arm this one
     local ok, err = self:_playAction(ev)
     self:_armOff(ev)                       -- a note that did start still gets its off, even if a later step failed
-    if not ok then return nil, err end
+    -- Once any side effect has gone out the event counts as sent: it is never replayed. The error is still
+    -- returned by update. If nothing went out, the event stays queued and is tried again next frame.
+    if not ok and not ev.acted then return nil, err end
+    if not ok then failed = err end
   end
   if ev.kind == "every" then
     ev.step = ev.step + 1
@@ -433,6 +448,7 @@ function Clock:_fire(ev)
   else
     ev.sent = true
   end
+  if failed then return nil, failed end
   return true
 end
 
@@ -475,22 +491,34 @@ function Clock:_skipStale(ev)
 end
 
 function Clock:_dispatch()
-  local n, guard = 0, 0
+  local n, guard, firstErr = 0, 0, nil
   while n < clock.MAX_EVENTS_PER_UPDATE and guard < 100000 do
     guard = guard + 1
     local ev = self:_nextDue()
     if not ev then break end
     if not self:_skipStale(ev) and self:_due(ev) then
       local ok, err = self:_fire(ev)
-      if not ok then return nil, err end
+      if not ok then
+        -- a partly failed event has been consumed or advanced, so the events after it still fire;
+        -- one that sent nothing stays queued and stops this update, to be retried next frame
+        if not firstErr then firstErr = err end
+        if not ev.sent and ev.kind ~= "every" and not ev.acted then break end
+        if ev.kind == "every" and not ev.acted then break end
+      end
       n = n + 1
     end
   end
   self:_purge()
+  if firstErr then return nil, firstErr end
   return true
 end
 
 local function push(self, ev)
+  if type(ev.action) == "table" then                 -- the caller's table may be reused or edited later
+    local copy = {}
+    for k, v in pairs(ev.action) do copy[k] = v end
+    ev.action = copy
+  end
   self.events[#self.events + 1] = ev
   return ev
 end
@@ -546,15 +574,16 @@ function Clock:cancel(handle)
   if type(handle) ~= "table" or handle.id == nil then
     error("clock:cancel(handle): expected a handle from at, quantize, or every", 2)
   end
-  local kept = false
+  local kept, mine = false, false
   for i = 1, #self.events do
     local ev = self.events[i]
-    if ev.id == handle.id and ev.kind ~= "off" then
+    if ev == handle then mine = true end
+    if ev == handle and ev.kind ~= "off" then
       if ev.releases and ev.kind ~= "every" then kept = true else ev.cancelled = true end
     end
   end
   if kept then return false end
-  handle.cancelled = true
+  if mine or handle.sent then handle.cancelled = true end   -- a handle from another clock is left alone
   return true
 end
 
@@ -634,6 +663,27 @@ end
 function Clock:stop()
   self.running = false
   removeSource(self)
+  -- Release the notes this clock started and still holds (their note-offs are pending). Sent without a
+  -- timestamp, so they take effect now. A note-off the engine refuses stays queued for a later stop or update.
+  local firstErr
+  if self.project and not self.project:isClosed() then
+    local offs = {}
+    for i = 1, #self.events do
+      local o = self.events[i]
+      if o.kind == "off" and not o.sent and not o.cancelled then offs[#offs + 1] = o end
+    end
+    table.sort(offs, function(a, b) if a.time ~= b.time then return a.time < b.time end return a.id < b.id end)
+    for _, o in ipairs(offs) do
+      if o.rec and self.project._tracks[o.track] ~= o.rec then
+        o.sent = true                                   -- its note is gone or the track was reused: spent
+      else
+        local n, e = self.project:noteOff(o.module, nil, o.track)
+        if n == nil then firstErr = firstErr or e else o.sent = true end
+      end
+    end
+    self:_purge()
+  end
+  if firstErr then return nil, firstErr end
   return true
 end
 
@@ -670,7 +720,9 @@ function Clock:update(dt)
   end
   dt = dt or 0
   if type(dt) ~= "number" then error("clock:update(dt): dt must be a number", 2) end
-  if dt ~= dt or dt < 0 then dt = 0 end
+  if dt ~= dt then dt = 0 end                                     -- NaN is treated as 0, as before
+  if dt == math.huge or dt == -math.huge then error("clock:update(dt): dt must be a finite number, got " .. tostring(dt), 2) end
+  if dt < 0 then dt = 0 end
   self.frameStart = self.seconds
   if self.follow then
     self.seconds = self:_songSeconds()

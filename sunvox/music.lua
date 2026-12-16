@@ -350,8 +350,8 @@ function music.getChord(root, quality, inversion)
   for _ = 1, inversion do
     local low = table.remove(out, 1)
     out[#out + 1] = low + 12
+    table.sort(out)                 -- a lifted note can stay below the others (chords wider than an octave)
   end
-  table.sort(out)
   for i = 1, #out do
     if out[i] < 1 or out[i] > 127 then
       error(("music.getChord: note %.4g is outside 1..127"):format(out[i]), 2)

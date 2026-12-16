@@ -466,6 +466,9 @@ end
 --- Returns true, or nil + message.
 function lib.init(opts)
   opts = opts or {}
+  if opts.channels ~= nil and opts.channels ~= 2 then
+    error("sunvox.init: channels must be 2 (stereo is the only supported output), got " .. tostring(opts.channels), 2)
+  end
   if S.initialized then return true end
   local ok, err = declare(); if not ok then return nil, err end
   local lsv, lerr = loadLibrary(opts); if not lsv then return nil, lerr end
@@ -516,11 +519,18 @@ function lib.libraryPath() return lib.libpath, lib.libHow, S.tried end
 --- Shut the engine down. Call it from love.quit(). Closes every open project. Safe to call twice.
 function lib.deinit()
   if not S.initialized then return true end
+  local failed = {}
   for slot = 0, lib.MAX_SLOTS - 1 do
     local p = projects[slot]
-    if p and p._h then p:close() end
+    if p and p._h then
+      local ok, err = p:close()
+      if not ok then failed[#failed + 1] = tostring(err) end
+    end
   end
-  for slot in pairs(slotUsed) do sv.sv_close_slot(slot) end      -- orphans whose finalizer has not run yet
+  for slot in pairs(slotUsed) do
+    local rc = sv.sv_close_slot(slot)                             -- orphans whose finalizer has not run yet
+    if rc ~= 0 then failed[#failed + 1] = ("sv_close_slot(%d) failed (code %s)"):format(slot, tostring(rc)) end
+  end
   slotUsed = {}
   S.audioTime = nil
   local r = sv.sv_deinit()
@@ -528,6 +538,14 @@ function lib.deinit()
   S.offline, S.int16, S.flags, S.sampleRate = false, false, nil, nil   -- session state ends with the session
   resetRenderBuffer()
   S.generation = S.generation + 1                                -- pending GC finalizers become no-ops
+  -- every project of the ended session is dead, even one whose close failed: it must never reach a slot that a
+  -- later session hands to a new project
+  for slot = 0, lib.MAX_SLOTS - 1 do
+    local p = projects[slot]
+    if p and p._h then ffi.gc(p._h, nil); p._h = nil end
+  end
+  for slot in pairs(projects) do projects[slot] = nil end
+  if #failed > 0 then return nil, "sunvox.deinit: " .. table.concat(failed, "; ") end
   return r == 0
 end
 
@@ -597,11 +615,20 @@ function lib.update(dt)
   if dt ~= dt or dt < 0 then dt = 0 end
   S.frame = S.frame + 1
   S.inUpdate = true
-  for slot = 0, lib.MAX_SLOTS - 1 do
-    local p = projects[slot]
-    if p and p._h then p:update(dt) end
-  end
-  S.inUpdate = false
+  local errs = {}
+  local ok, err = pcall(function()
+    for slot = 0, lib.MAX_SLOTS - 1 do
+      local p = projects[slot]
+      if p and p._h then
+        local _, e = p:update(dt)
+        if e then errs[#errs + 1] = e end
+      end
+    end
+  end)
+  S.inUpdate = false                                  -- reset even when a callback threw
+  if not ok then error(err, 0) end                    -- the original error, unchanged
+  if #errs > 0 then return nil, table.concat(errs, "; ") end
+  return true
 end
 
 -- credit ---------------------------------------------------------------------------------------------------
@@ -706,8 +733,15 @@ local function newProject()
   return p
 end
 
+-- One capped retry policy for automatic work the engine refused (auto note-offs, ramp writes): it is tried again
+-- on each following update, RETRY_CAP attempts in all; then it stops and the failure is reported by update().
+local RETRY_CAP = 8
+
 local function live(self)
   if not self._h then error("this SunVox project has been closed", 3) end
+  if self._h[1] ~= S.generation then
+    error("this SunVox project belongs to an engine session that has ended (sunvox.deinit); open a new project", 3)
+  end
   return self.slot
 end
 
@@ -781,12 +815,15 @@ lib.loadFile, lib.loadString = lib.load, lib.load
 --- true, or nil + message if the engine refused to close the slot (the project then stays open; try again).
 function Project:close()
   if not self._h then return true end
-  if S.initialized and (self._lockDepth or 0) > 0 then sv.sv_unlock_slot(self.slot) end   -- closed inside withLock
-  self._lockDepth = 0
-  if S.initialized then
-    local rc = sv.sv_close_slot(self.slot)
-    if rc ~= 0 then return nil, "sv_close_slot failed (code " .. tostring(rc) .. ")" end
+  if self._h[1] ~= S.generation or not S.initialized then
+    -- stale: its session ended. Never touch the slot, which may now belong to another project.
+    ffi.gc(self._h, nil); self._h = nil
+    return true
   end
+  local rc = sv.sv_close_slot(self.slot)
+  if rc ~= 0 then return nil, "sv_close_slot failed (code " .. tostring(rc) .. ")" end   -- still open and locked as before
+  if (self._lockDepth or 0) > 0 then sv.sv_unlock_slot(self.slot) end                     -- closed inside withLock
+  self._lockDepth = 0
   ffi.gc(self._h, nil)
   -- drop every piece of scheduled work, so a close() from inside a callback stops the rest of this update
   self._ramps, self._pulse, self._timers, self._tracks, self._last = {}, {}, {}, {}, {}
@@ -1337,6 +1374,22 @@ function Project:update(dt)
   if dt ~= dt or dt < 0 then dt = 0 end
   if not S.inUpdate then S.frame = S.frame + 1 end                -- (lib.update already counted this frame)
   self.clock = self.clock + dt
+  if self._retryOffs and #self._retryOffs > 0 then
+    local keep = {}
+    for _, r in ipairs(self._retryOffs) do
+      if self._tracks[r.track] == r.rec then                       -- still the same note instance
+        if not self:_off(r.track) then
+          r.tries = r.tries + 1
+          if r.tries >= RETRY_CAP then
+            self:_retryReport(("automatic note-off on track %d gave up after %d refused attempts; the note may still sound"):format(r.track, r.tries))
+          else
+            keep[#keep + 1] = r
+          end
+        end
+      end
+    end
+    self._retryOffs = keep
+  end
   if next(self._ramps) then
     local keys = {}
     for k in pairs(self._ramps) do keys[#keys + 1] = k end
@@ -1352,7 +1405,14 @@ function Project:update(dt)
         local wrote = true
         if v ~= r.sent then
           wrote = self:_write(r.m, r.c, v, r.scaled) == 0
-          if wrote then r.sent = v end                            -- a failed write is retried next frame
+          if wrote then r.sent = v; r.fails = nil                 -- a failed write is retried next frame
+          else
+            r.fails = (r.fails or 0) + 1
+            if r.fails >= RETRY_CAP then
+              if self._ramps[k] == r then self._ramps[k] = nil end
+              self:_retryReport(("ramp on module %d controller %d gave up after %d refused writes"):format(r.m, r.c, r.fails))
+            end
+          end
         end
         if f >= 1 and wrote and self._ramps[k] == r then          -- a ramp only completes once its target landed
           self._ramps[k] = nil
@@ -1365,17 +1425,31 @@ function Project:update(dt)
     end
   end
   if #self._timers > 0 then
-    local due = {}
-    for i = #self._timers, 1, -1 do
-      local t = self._timers[i]
-      if t.due <= self.clock then due[#due + 1] = t; table.remove(self._timers, i) end
-    end
-    table.sort(due, function(a, b) if a.due ~= b.due then return a.due < b.due end return a.id < b.id end)
-    for _, t in ipairs(due) do
-      if not self._h then return end                              -- an earlier callback closed the project
-      t.fn(self)
+    -- Due timers run one at a time and each is removed only as it runs, so an error in one leaves the others
+    -- queued for the next update instead of dropping them.
+    local done = {}
+    while self._h do
+      local best
+      for _, t in ipairs(self._timers) do
+        if t.due <= self.clock and not done[t] then
+          if not best or t.due < best.due or (t.due == best.due and t.id < best.id) then best = t end
+        end
+      end
+      if not best then break end
+      for i, t in ipairs(self._timers) do if t == best then table.remove(self._timers, i); break end end
+      done[best] = true                                           -- a timer that re-adds itself waits for the next update
+      best.fn(self)
     end
   end
+  local errs = self._retryErrs
+  if errs and #errs > 0 then self._retryErrs = nil; return nil, table.concat(errs, "; ") end
+  return true
+end
+
+function Project:_retryReport(msg)
+  self._retryErrs = self._retryErrs or {}
+  local e = self._retryErrs
+  e[#e + 1] = msg
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -1436,7 +1510,13 @@ function Project:note(module, note, vel, track, duration)
   local rec = { module = m, note = n, t = self.clock }
   self._tracks[track] = rec
   if duration then
-    afterFor(self, m, duration, function() if self._tracks[track] == rec then self:_off(track) end end)
+    afterFor(self, m, duration, function()
+      if self._tracks[track] ~= rec then return end
+      if not self:_off(track) then                                 -- refused: retry on the following updates
+        self._retryOffs = self._retryOffs or {}
+        self._retryOffs[#self._retryOffs + 1] = { track = track, rec = rec, tries = 1 }
+      end
+    end)
   end
   return track
 end
@@ -2064,16 +2144,28 @@ function Project:buildGraph(spec)
   if ok then return ids end
 
   -- 3. Roll back: links this call added between existing modules, then the modules it created.
+  local removed, cleanupFailed = 0, {}
   if self._h then
-    pcall(locked, self, function()
-      for _, l in ipairs(newLinks) do sv.sv_disconnect_module(self.slot, l[1], l[2]) end
+    local lok = pcall(locked, self, function()
+      for _, l in ipairs(newLinks) do
+        if sv.sv_disconnect_module(self.slot, l[1], l[2]) ~= 0 then
+          cleanupFailed[#cleanupFailed + 1] = ("link %d -> %d"):format(l[1], l[2])
+        end
+      end
       for i = #created, 1, -1 do
-        if sv.sv_remove_module(self.slot, created[i]) == 0 then invalidateModule(self, created[i]) end
+        if sv.sv_remove_module(self.slot, created[i]) == 0 then
+          invalidateModule(self, created[i]); removed = removed + 1
+        else
+          cleanupFailed[#cleanupFailed + 1] = ("module #%d"):format(created[i])
+        end
       end
     end, 1)
+    if not lok then cleanupFailed[#cleanupFailed + 1] = "the engine lock" end
     self:refresh()
   end
-  error(("%s (buildGraph rolled back %d module(s))"):format(tostring(err), #created), 2)
+  local note = ("buildGraph rolled back %d of %d module(s)"):format(removed, #created)
+  if #cleanupFailed > 0 then note = note .. "; cleanup failed for " .. table.concat(cleanupFailed, ", ") end
+  error(("%s (%s; rollback undoes the modules and links it added, not controller values)"):format(tostring(err), note), 2)
 end
 
 return lib
