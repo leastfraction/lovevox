@@ -241,6 +241,9 @@ local function intArg(v, fn, name, lo, hi, level)                -- integer with
   return v
 end
 local function trackArg(v, fn, name, level) return intArg(v, fn, name or "track", 0, lib.MAX_TRACKS - 1, (level or 3) + 1) end
+-- Internal: the argument checks, shared with sunvox/music.lua. Call them directly from a public function so
+-- the default level 3 blames that function's caller.
+lib._args = { finiteArg = finiteArg, rangeArg = rangeArg, positiveArg = positiveArg, intArg = intArg, trackArg = trackArg }
 
 -- ---------------------------------------------------------------------------------------------------------
 -- 2. Platform table + library loading  (table and copy-to-save-dir trick: from moonvox, MIT)
