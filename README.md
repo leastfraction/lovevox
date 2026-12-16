@@ -252,6 +252,28 @@ end
 
 Vendored layout: `lib/sunvox.lua` plus `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. The clock requires whichever module name it was loaded under. See `examples/clock_metronome` (`love examples/clock_metronome`, or `--offline`).
 
+### Music: scales, chords, tunings
+
+`sunvox/music.lua`, loaded with `require("sunvox.music")` (vendored: `require("lib.sunvox.music")`). Scales, scale degrees, chords, just intonation and equal divisions of the octave, played through `NOTECMD_SET_PITCH`. Pure Lua except `playNote` and `playChord`. A note here is a SunVox note number that may be fractional (58.5 = a quarter tone above A4); inputs take a name (`"C4"`) or a number 1..127. Degrees count from 1 (the root); `size + 1` is the root one period up, and 0 or less goes below the root.
+
+- Conversions: `music.ratioToCents(ratio)`, `music.centsToRatio(cents)`, `music.ratioToSemitones(ratio)`.
+- Tables: `music.SCALES` (major, minor, harmonicMinor, melodicMinor, dorian, phrygian, lydian, mixolydian, locrian, majorPentatonic, minorPentatonic, blues, wholeTone, chromatic) and `music.CHORDS` (maj, min, dim, aug, sus2, sus4, maj7, min7, dom7, dim7, m7b5, add9, power). Add your own entries if you like.
+- Scales: `music.newScale(root, kind)` (a `SCALES` name or ascending semitone steps starting at 0, fractional steps allowed), `music.newEdoScale(root, divisions[, periodRatio])` (19, 24, 31...; `periodRatio` 3 = Bohlen-Pierce tritave), `music.newRatioScale(root, ratios[, periodRatio])` (just intonation, e.g. `{1, 9/8, 5/4, 4/3, 3/2, 5/3, 15/8}`). Fields `root`, `steps`, `period`, `size`, and `ratios` for ratio scales.
+- Scale methods: `getNote(degree)`, `getFreq(degree)` (ratio scales: exact `rootHz * ratio * periodRatio^k`), `getNotes(fromDegree, count)`, `getChord(degree[, size])` (stacked scale thirds; 3 = triad, 4 = seventh), `snapNote(note)` → note, degree (ties go down), `hasNote(note[, toleranceCents])` (default 1 cent). A degree whose note falls outside 1..127 raises an error.
+- Chords: `music.getChord(root, quality[, inversion])` → notes, lowest first.
+- Playing: `music.playNote(proj, module, note[, vel[, track[, duration]]])` → track | `nil, err[, track]`; `music.playChord(proj, module, notes[, vel[, duration]])` → tracks | `nil, err`. If the engine refuses a chord note, the notes already started are released. A chord can have at most as many notes as the auto track pool (8..31 by default, at most 24).
+- Reference pitch: by default frequencies follow SunVox's own grid, where A4 is about 439.5 Hz. `music.setReference(440)` makes A4 exactly 440 Hz for `music.noteToFreq`, `getFreq` and both play functions; `music.setReference(nil)` returns to the grid; `music.getReference()` reads it. This is the module's only state. Under a reference, every played note (integer ones too) goes through `proj:noteFreq`, so whole and fractional notes agree. `sunvox.lua` and the clock are not changed by it.
+
+With the clock, stamped chords and microtonal notes are one clock action per note:
+
+```lua
+local scale = music.newScale("C4", "major")
+for _, n in ipairs(scale:getChord(1)) do clock:at(4, { module = "Pad", freq = music.noteToFreq(n), duration = 1 }) end
+for d = 1, 8 do clock:at(d - 1, { module = "Pluck", freq = scale:getFreq(d), duration = 0.3 }) end   -- just or EDO degrees
+```
+
+Microtonal playback needs a module that obeys `SET_PITCH` (the Generator does); a module that ignores it plays the nearest semitone. Try `love examples/music_scales` (the Scale bench).
+
 ## Gotchas
 
 1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored

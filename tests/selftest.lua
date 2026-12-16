@@ -36,6 +36,7 @@ local function snapshotG() local t = {}; for k in pairs(_G) do t[k] = true end; 
 -- ----- audio helpers -------------------------------------------------------------------------------------------
 local sunvox
 local clockMod
+local musicMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -72,6 +73,377 @@ local function step(proj, seconds, fps)       -- advance game time AND audio tim
   end
 end
 
+-- F2 music tests, in their own function (T.run is close to LuaJIT's 200-local limit).
+function T.musicTests(proj)
+  local function rms(blocks, frames)           -- render and return RMS of the stereo mix
+    frames = frames or 1024
+    local s, n = 0, 0
+    for _ = 1, blocks or 1 do
+      local buf = sunvox.render(frames)
+      for i = 0, frames * 2 - 1 do s = s + buf[i] * buf[i] end
+      n = n + frames * 2
+    end
+    return math.sqrt(s / n)
+  end
+  local function capture(frames)
+    local out, done = {}, 0
+    while done < frames do
+      local n = math.min(1024, frames - done)
+      local buf = sunvox.render(n)
+      for i = 0, n - 1 do out[done + i + 1] = buf[i * 2] end
+      done = done + n
+    end
+    return out
+  end
+  -- zero crossings interpolated between samples: whole-sample counting only resolves 1 Hz over one second
+  local function freqOf(samples, sr)
+    local c, first, last = 0, nil, nil
+    for i = 2, #samples do
+      if samples[i - 1] < 0 and samples[i] >= 0 then
+        local x = (i - 1) + (-samples[i - 1]) / (samples[i] - samples[i - 1])
+        c = c + 1
+        if not first then first = x end
+        last = x
+      end
+    end
+    if c < 2 then return 0 end
+    return (c - 1) / ((last - first) / sr)
+  end
+  local function settle(sec) rms(math.ceil((sec or 1) * 44100 / 1024)) end
+
+  section("music: scales, chords, tunings (F2)")
+  do
+    local music = musicMod
+    check("music.lua loads under the strict env", type(music) == "table" and music.newScale ~= nil and #violations == 0, table.concat(violations, "; "))
+    check("sunvox._args exposes the internal argument helpers", type(sunvox._args) == "table" and type(sunvox._args.intArg) == "function")
+    local function same(a, b)
+      if #a ~= #b then return false end
+      for i = 1, #a do if math.abs(a[i] - b[i]) > 1e-9 then return false end end
+      return true
+    end
+    local function list(a) local t = {}; for i = 1, #a do t[i] = ("%.4g"):format(a[i]) end; return "{" .. table.concat(t, ", ") .. "}" end
+    local function rejects(label, pats, fn, ...)
+      local e = errmsg(fn, ...)
+      local ok = e ~= nil
+      for _, p in ipairs(pats) do if not (e and e:find(p, 1, true)) then ok = false end end
+      check(label, ok, e or "no error")
+      return e
+    end
+    local inf, nan = math.huge, 0 / 0
+
+    -- conversions
+    check("ratioToCents(3/2) ~= 701.955", near(music.ratioToCents(3 / 2), 701.955, 1e-3), music.ratioToCents(3 / 2))
+    check("centsToRatio(1200) == 2", music.centsToRatio(1200) == 2)
+    check("cents/ratio round trip", near(music.centsToRatio(music.ratioToCents(5 / 4)), 5 / 4, 1e-12))
+    check("ratioToSemitones(2) == 12", near(music.ratioToSemitones(2), 12, 1e-12))
+    rejects("ratioToCents rejects 0 and NaN", { "ratio" }, music.ratioToCents, 0)
+    rejects("centsToRatio rejects inf", { "cents" }, music.centsToRatio, inf)
+
+    -- scales
+    local cmaj = music.newScale("C4", "major")
+    local got = cmaj:getNotes(1, 8)
+    check("C major getNotes(1, 8) = C4..C5", same(got, { 49, 51, 53, 54, 56, 58, 60, 61 }), list(got))
+    check("C4 as a number gives the same scale", music.newScale(49, "major"):getNote(3) == 53)
+    check("degree 8 = root + 12", cmaj:getNote(8) == 61)
+    check("degree 0 = root - 1 (B3)", cmaj:getNote(0) == 48, cmaj:getNote(0))
+    check("degree -6 = root - 12", cmaj:getNote(-6) == 37, cmaj:getNote(-6))
+    check("scale fields: root, size, period, steps copy", cmaj.root == 49 and cmaj.size == 7 and cmaj.period == 12 and #cmaj.steps == 7)
+    local mi = music.newScale("A3", "minor")
+    check("minor: size 7, third is 3 semitones", mi.size == 7 and mi:getNote(3) == mi.root + 3)
+    check("minorPentatonic size 5", music.newScale("A3", "minorPentatonic").size == 5)
+    check("blues size 6 with the flat fifth", music.newScale("A3", "blues").size == 6 and music.newScale("A3", "blues"):getNote(4) == music.newScale("A3", "blues").root + 6)
+    check("chromatic size 12", music.newScale("C4", "chromatic").size == 12)
+    check("wholeTone size 6", music.newScale("C4", "wholeTone").size == 6)
+    local all = true
+    for _, n in ipairs({ "major", "minor", "harmonicMinor", "melodicMinor", "dorian", "phrygian", "lydian", "mixolydian",
+        "locrian", "majorPentatonic", "minorPentatonic", "blues", "wholeTone", "chromatic" }) do
+      if not pcall(music.newScale, "C4", n) then all = false end
+    end
+    check("all 14 required scale names exist", all)
+    local cu = music.newScale("C4", { 0, 2, 3, 7, 8 })
+    check("custom steps {0, 2, 3, 7, 8}", cu.size == 5 and same(cu:getNotes(1, 6), { 49, 51, 52, 56, 57, 61 }), list(cu:getNotes(1, 6)))
+    local qt = music.newScale("C4", { 0, 3.5, 7 })
+    check("fractional step {0, 3.5, 7}", qt:getNote(2) == 52.5, qt:getNote(2))
+    rejects("unknown scale name lists the names", { "'nope'", "major", "dorian" }, music.newScale, "C4", "nope")
+    rejects("steps not ascending", { "ascending" }, music.newScale, "C4", { 0, 4, 2 })
+    rejects("steps not starting at 0", { "start at 0" }, music.newScale, "C4", { 1, 3, 5 })
+    rejects("step >= 12", { "outside 0..12" }, music.newScale, "C4", { 0, 12 })
+    rejects("NaN step", { "finite" }, music.newScale, "C4", { 0, nan })
+    rejects("root 0", { "root" }, music.newScale, 0, "major")
+    rejects("root 128", { "root" }, music.newScale, 128, "major")
+    rejects("root NaN", { "root" }, music.newScale, nan, "major")
+    rejects("root 'H4'", { "root" }, music.newScale, "H4", "major")
+
+    -- chords
+    local mc = music.getChord("C4", "maj")
+    check("getChord('C4', 'maj') = {49, 53, 56}", same(mc, { 49, 53, 56 }), list(mc))
+    check("getChord('C4', 'min7') = {49, 52, 56, 59}", same(music.getChord("C4", "min7"), { 49, 52, 56, 59 }), list(music.getChord("C4", "min7")))
+    local inv = music.getChord("C4", "maj", 1)
+    check("inversion 1 = {53, 56, 61}", same(inv, { 53, 56, 61 }), list(inv))
+    check("inversion 2 = {56, 61, 65}", same(music.getChord("C4", "maj", 2), { 56, 61, 65 }), list(music.getChord("C4", "maj", 2)))
+    check("power chord {0, 7}", same(music.getChord("C4", "power"), { 49, 56 }))
+    rejects("unknown chord quality lists the names", { "'nope'", "dom7", "m7b5" }, music.getChord, "C4", "nope")
+    rejects("inversion out of range", { "inversion" }, music.getChord, "C4", "maj", 3)
+    local d1, d2, d7, d14 = cmaj:getChord(1), cmaj:getChord(2), cmaj:getChord(7), cmaj:getChord(1, 4)
+    check("diatonic getChord(1) = C E G", same(d1, { 49, 53, 56 }), list(d1))
+    check("diatonic getChord(2) = D F A", same(d2, { 51, 54, 58 }), list(d2))
+    check("diatonic getChord(7) = B D F", same(d7, { 60, 63, 66 }), list(d7))
+    check("diatonic getChord(1, 4) adds B", same(d14, { 49, 53, 56, 60 }), list(d14))
+    rejects("getChord size out of range", { "size" }, cmaj.getChord, cmaj, 1, 8)
+
+    -- snapping
+    local s1, sd1 = cmaj:snapNote(50)
+    check("snapNote(50) ties down to 49", s1 == 49 and sd1 == 1, ("%s, degree %s"):format(s1, sd1))
+    local s2 = cmaj:snapNote(52.6)
+    check("snapNote(52.6) = 53", s2 == 53, s2)
+    check("hasNote(53) true, hasNote(50) false", cmaj:hasNote(53) == true and cmaj:hasNote(50) == false)
+    check("hasNote(53.005) true at the default 1 cent tolerance", cmaj:hasNote(53.005) == true)
+    check("hasNote(53.02) false at the default tolerance, true at 3 cents", cmaj:hasNote(53.02) == false and cmaj:hasNote(53.02, 3) == true)
+
+    -- EDO and ratios
+    local e19 = music.newEdoScale("C4", 19)
+    check("19-EDO: size 19, step 12/19", e19.size == 19 and near(e19.steps[2], 12 / 19, 1e-12) and e19:getNote(20) == 61,
+      ("%d, %s, %s"):format(e19.size, e19.steps[2], e19:getNote(20)))
+    local bp = music.newEdoScale("C4", 13, 3)
+    check("13-EDO tritave: period = 12*log2(3)", near(bp.period, 12 * math.log(3) / math.log(2), 1e-12) and near(bp:getNote(14), 49 + bp.period, 1e-9))
+    local e24 = music.newEdoScale("C4", 24)
+    check("24-EDO quarter tones: degree 2 = root + 0.5", e24:getNote(2) == 49.5)
+    rejects("EDO divisions 0", { "divisions" }, music.newEdoScale, "C4", 0)
+    rejects("EDO fractional divisions", { "divisions" }, music.newEdoScale, "C4", 19.5)
+    local just = music.newRatioScale("A3", { 1, 9 / 8, 5 / 4, 4 / 3, 3 / 2, 5 / 3, 15 / 8 })
+    local rootHz = sunvox.noteToFreq(just.root)
+    check("just major: getFreq(5) == rootHz * 1.5", near(just:getFreq(5), rootHz * 1.5, 1e-9), just:getFreq(5))
+    check("just major: getFreq(8) == rootHz * 2", near(just:getFreq(8), rootHz * 2, 1e-9))
+    check("just major: getFreq(0) == rootHz * 15/16", near(just:getFreq(0), rootHz * 15 / 16, 1e-9), just:getFreq(0))
+    check("ratio scale keeps its ratios", just.ratios ~= nil and #just.ratios == 7)
+    rejects("ratios unsorted", { "ascending" }, music.newRatioScale, "A3", { 1, 5 / 4, 9 / 8 })
+    rejects("ratios not starting at 1", { "start at 1" }, music.newRatioScale, "A3", { 9 / 8, 5 / 4 })
+    rejects("ratio >= period", { "period" }, music.newRatioScale, "A3", { 1, 2 })
+    rejects("ratio <= 0", { "> 0" }, music.newRatioScale, "A3", { 1, -1 })
+    local agree = true
+    for d = -6, 15 do if cmaj:getFreq(d) ~= sunvox.noteToFreq(cmaj:getNote(d)) then agree = false end end
+    check("12-TET getFreq == sunvox.noteToFreq(getNote(d)) for integer degrees", agree)
+    rejects("degree beyond note 127 errors", { "degree", "1..127" }, cmaj.getNote, cmaj, 200)
+    rejects("degree below note 1 errors", { "degree", "1..127" }, cmaj.getNote, cmaj, -100)
+    local function badDegree() local x = cmaj:getNote(1.5); return x end   -- not a tail call, so this frame stays on the stack
+    local _, fe = pcall(badDegree)
+    local info = debug.getinfo(badDegree, "S")
+    check("fractional degree errors", tostring(fe):find("degree", 1, true) ~= nil and tostring(fe):find("integer", 1, true) ~= nil, fe)
+    local want = info.short_src .. ":" .. tostring(info.linedefined)   -- the call is on the function's own line
+    check("...and the error points at the caller's line", type(fe) == "string" and fe:sub(1, #want) == want, tostring(fe) .. " (want " .. want .. ")")
+
+    -- reference pitch (section 2a)
+    check("default reference is nil (SunVox grid)", music.getReference() == nil)
+    check("grid: music.noteToFreq == sunvox.noteToFreq (A4 ~439.5 Hz)", music.noteToFreq(58) == sunvox.noteToFreq(58), music.noteToFreq(58))
+    music.setReference(440)
+    check("setReference(440): A4 (note 58) is exactly 440 Hz", music.getReference() == 440 and music.noteToFreq(58) == 440)
+    check("setReference(440): A5 is 880, A3 is 220, a quarter tone up is 440*2^(0.5/12)",
+      music.noteToFreq(70) == 880 and music.noteToFreq(46) == 220 and near(music.noteToFreq(58.5), 440 * 2 ^ (0.5 / 12), 1e-9))
+    for _, bad in ipairs({ 0, -1, inf, nan, "x" }) do
+      rejects("setReference rejects " .. tostring(bad), { "a4Hz" }, music.setReference, bad)
+    end
+    check("...and a rejected reference leaves 440 in place", music.getReference() == 440)
+    music.setReference(nil)
+    check("setReference(nil) restores the SunVox grid", music.getReference() == nil and music.noteToFreq(58) == sunvox.noteToFreq(58))
+
+    package.loaded["lib.sunvox"] = sunvox
+    local vend = loadStrict("sunvox/music.lua", "lib.sunvox.music")
+    check("vendored require('lib.sunvox.music') uses the parent module", type(vend) == "table" and vend.ratioToSemitones(2) == 12 and #violations == 0,
+      table.concat(violations, "; "))
+    package.loaded["lib.sunvox"] = nil
+  end
+
+  section("music: playing notes and chords (F2, offline audio)")
+  do
+    local music = musicMod
+    proj:ctl("VERB", "Wet", 0); proj:ctl("VERB", "Dry", 32768); proj:ctl("LEAD", "Waveform", 5, { scaled = 0 })
+    proj:ctl("FILTER", "Freq", 32768); proj:ctl("FILTER", "Resonance", 0); settle(0.3)
+    local function heard(play)
+      local t = play(); settle(0.2)
+      local f = freqOf(capture(44100), 44100)
+      if type(t) == "number" then proj:noteOff("LEAD", nil, t) end
+      proj:silence(); settle(0.3)
+      return f, t
+    end
+    local fA = heard(function() return music.playNote(proj, "LEAD", "A4", 0.8) end)
+    check("playNote integer note sounds at noteToFreq(58)", near(fA, sunvox.noteToFreq(58), 5), ("%.1f Hz"):format(fA))
+    local fQ = heard(function() return music.playNote(proj, "LEAD", 58.5, 0.8) end)
+    local lo, hi = sunvox.noteToFreq(58), sunvox.noteToFreq(59)
+    check("playNote(58.5) sounds between notes 58 and 59, within 4 Hz of noteToFreq(58.5)",
+      fQ > lo + 2 and fQ < hi - 2 and near(fQ, sunvox.noteToFreq(58.5), 4), ("%.1f Hz (58 = %.1f, 59 = %.1f)"):format(fQ, lo, hi))
+    local just = music.newRatioScale("A3", { 1, 9 / 8, 5 / 4, 4 / 3, 3 / 2, 5 / 3, 15 / 8 })
+    local want = just:getFreq(3)
+    local tet = music.noteToFreq(just.root) * 2 ^ (4 / 12)
+    local fJ = heard(function() return music.playNote(proj, "LEAD", just:getNote(3), 0.8) end)
+    check("just major degree 3 sounds at rootHz * 5/4, flatter than the 12-TET third",
+      near(fJ, want, 3) and math.abs(fJ - want) < math.abs(fJ - tet), ("%.2f Hz, 5/4 = %.2f, 12-TET = %.2f"):format(fJ, want, tet))
+    local e19 = music.newEdoScale("A3", 19)
+    local w19 = e19:getFreq(7)
+    local f19 = heard(function() return music.playNote(proj, "LEAD", e19:getNote(7), 0.8) end)
+    check("19-EDO degree 7 sounds at its frequency", near(f19, w19, 3), ("%.2f Hz, want %.2f"):format(f19, w19))
+
+    music.setReference(440)
+    local f440 = heard(function() return music.playNote(proj, "LEAD", "A4", 0.8) end)
+    check("under A4 = 440, playNote('A4') renders 440 +/- 1 Hz", near(f440, 440, 1), ("%.2f Hz"):format(f440))
+    do
+      local real = sunvox.raw()
+      local pitches = 0
+      sunvox._swapNative(setmetatable({ sv_send_event = function(slot, track, note, ...)
+        if note == sunvox.SET_PITCH then pitches = pitches + 1 end
+        return real.sv_send_event(slot, track, note, ...)
+      end }, { __index = function(_, k) return real[k] end }))
+      local t = music.playNote(proj, "LEAD", "C5", 0.8)
+      local tc = music.playChord(proj, "LEAD", music.getChord("C4", "maj"), 0.6)
+      sunvox._swapNative(real)
+      check("under a reference, integer playNote and playChord go through SET_PITCH", type(t) == "number" and pitches == 4, pitches .. " pitch sets")
+      proj:silence(); settle(0.2)
+    end
+    music.setReference(nil)
+    local fgrid = heard(function() return music.playNote(proj, "LEAD", "A4", 0.8) end)
+    check("back on the grid, playNote('A4') is SunVox's ~439.5 Hz", near(fgrid, sunvox.noteToFreq(58), 1) and fgrid < 439.9, ("%.2f Hz"):format(fgrid))
+
+    -- chords
+    proj:noteOff(); settle(0.1)
+    local before = proj:activeTracks()
+    local tracks = music.playChord(proj, "LEAD", music.getChord("C4", "maj"), 0.6)
+    settle(0.2)
+    local level = rms(4)
+    local distinct = type(tracks) == "table" and #tracks == 3 and tracks[1] ~= tracks[2] and tracks[2] ~= tracks[3] and tracks[1] ~= tracks[3]
+    local inPool = distinct
+    for _, t in ipairs(type(tracks) == "table" and tracks or {}) do if t < 8 or t > 31 then inPool = false end end
+    check("playChord returns 3 distinct auto tracks in 8..31 and the mix sounds", inPool and level > 0.005,
+      (type(tracks) == "table" and table.concat(tracks, ",") or tostring(tracks)) .. (" rms %.4f"):format(level))
+    for _, t in ipairs(type(tracks) == "table" and tracks or {}) do proj:noteOff("LEAD", nil, t) end
+    local cleared = true
+    for _, t in ipairs(type(tracks) == "table" and tracks or {}) do if proj._tracks[t] ~= nil then cleared = false end end
+    check("noteOff on the chord tracks clears them from proj._tracks", distinct and cleared)
+    proj:silence(); settle(0.3)
+    before = proj:activeTracks()
+    music.playChord(proj, "LEAD", music.getChord("C4", "maj7"), 0.6, 0.3)
+    step(proj, 0.8)
+    check("playChord with duration: auto note-offs bring activeTracks back", proj:activeTracks() == before, proj:activeTracks())
+    proj:silence(); settle(0.2)
+
+    do
+      local real = sunvox.raw()
+      local calls = 0
+      sunvox._swapNative(setmetatable({ sv_send_event = function(...)
+        calls = calls + 1
+        if calls == 3 then return -1 end
+        return real.sv_send_event(...)
+      end }, { __index = function(_, k) return real[k] end }))
+      local r, rerr = music.playChord(proj, "LEAD", music.getChord("C4", "maj"), 0.6)
+      sunvox._swapNative(real)
+      settle(0.2)
+      local after = rms(4)
+      check("playChord: engine failure on the 3rd note returns nil, err and releases the first two",
+        r == nil and rerr ~= nil and proj:activeTracks() == 0, tostring(rerr) .. " active " .. proj:activeTracks())
+      check("...and nothing is left sounding", after < 0.002, ("rms %.5f"):format(after))
+      proj:silence(); settle(0.2)
+    end
+    do
+      local p2 = assert(sunvox.new())
+      p2:setTrackRange(8, 9)
+      local sent = 0
+      local real = sunvox.raw()
+      sunvox._swapNative(setmetatable({ sv_send_event = function(...) sent = sent + 1; return real.sv_send_event(...) end },
+        { __index = function(_, k) return real[k] end }))
+      local e = errmsg(music.playChord, p2, 0, { 49, 53, 56 })
+      sunvox._swapNative(real)
+      check("playChord with more notes than the auto pool errors and sends nothing", e ~= nil and e:find("pool", 1, true) ~= nil and sent == 0, e)
+      local big = {}
+      for i = 1, 25 do big[i] = 40 + i end
+      check("playChord with more than 24 notes errors", (errmsg(music.playChord, proj, "LEAD", big) or ""):find("#notes", 1, true) ~= nil)
+      p2:close()
+    end
+
+    -- clock: stamped chord, one action per note
+    do
+      local c = assert(clockMod.new(proj, { bpm = 120, lpb = 4, lookahead = 0.1 }))
+      local sc = music.newScale("C4", "major")
+      c:start()
+      for _, n in ipairs(sc:getChord(1)) do c:at(2, { module = "LEAD", freq = music.noteToFreq(n), duration = 1 }) end
+      local sr = sunvox.getSampleRate()
+      local function run(seconds)
+        local peak = 0
+        for _ = 1, math.floor(seconds / 0.02 + 0.5) do
+          c:update(0.02)
+          local buf = sunvox.render(math.floor(sr * 0.02))
+          for i = 0, math.floor(sr * 0.02) * 2 - 1 do peak = math.max(peak, math.abs(buf[i])) end
+        end
+        return peak
+      end
+      local quiet = run(0.8)
+      local loud = run(0.6)
+      c:stop()
+      check("clock chord from scale:getFreq (3 freq actions at beat 2) is silent before and sounds after",
+        quiet < 0.002 and loud > 0.005, ("before %.5f after %.4f"):format(quiet, loud))
+      proj:silence(); settle(0.3)
+    end
+  end
+
+  section("music example smoke (examples/music_scales/main.lua, offline)")
+  do
+    local path = "examples/music_scales/main.lua"
+    if not love.filesystem.getInfo(path) then
+      check("examples/music_scales/main.lua is present", false)
+    else
+      -- the example calls sunvox.deinit() in love.quit; keep the suite's engine (and proj) alive
+      local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+      local envLove = setmetatable({}, { __index = love })
+      local env = setmetatable({
+        love = envLove,
+        require = function(n)
+          if n == "sunvox" then return envSunvox end
+          if n == "sunvox.clock" then return clockMod end
+          if n == "sunvox.music" then return musicMod end
+          return require(n)
+        end,
+        print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+        type = type, pairs = pairs, ipairs = ipairs, select = select,
+        pcall = pcall, error = error, unpack = unpack, next = next,
+        math = math, string = string, table = table,
+      }, { __index = _G })
+      local created = {}
+      local origNew = sunvox.new
+      envSunvox.new = function(...)
+        local pr, e = origNew(...)
+        if pr then created[#created + 1] = pr end
+        return pr, e
+      end
+      local chunk = assert(love.filesystem.load(path))
+      setfenv(chunk, env)
+      local okChunk, chunkErr = pcall(chunk)
+      local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+      check("Scale bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+      if okLoad then
+        local frames = math.floor(44100 / 60)
+        local heard, okRun, runErr = 0, true, nil
+        local function listen(n)
+          for _ = 1, n do
+            local ok, buf, sound = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+            if not ok then okRun, runErr = false, buf; return end
+            if sound then heard = heard + 1 end
+          end
+        end
+        listen(120)
+        for _, key in ipairs({ "tab", "tab", "tab", "tab", "tab", "3", "c", "right", "left", "r", "tab", "r" }) do
+          local ok, e = pcall(envLove.keypressed, key)
+          if not ok then okRun, runErr = false, e end
+          listen(60)
+        end
+        local okDraw, drawErr = pcall(envLove.draw)
+        check("Scale bench runs every tuning, plays degrees and chords, switches roots and reference, no error", okRun and okDraw, runErr or drawErr)
+        check("Scale bench makes sound", heard > 0, heard .. " blocks")
+        pcall(envLove.quit)
+        for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+        collectgarbage(); collectgarbage()
+      end
+    end
+  end
+
+end
+
 function T.run(ctx)
   local DEMO = "assets/demo.sunvox"
   local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
@@ -81,6 +453,7 @@ function T.run(ctx)
   sunvox = loadStrict("sunvox.lua", "sunvox")
   package.loaded["sunvox"] = sunvox
   clockMod = loadStrict("sunvox/clock.lua", "sunvox.clock")
+  musicMod = loadStrict("sunvox/music.lua", "sunvox.music")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -1468,6 +1841,8 @@ function T.run(ctx)
       ("id %d -> %d, volume %d/%d"):format(a, b, h:getCtl("B", "Volume", 0), v0))
     h:close()
   end
+
+  T.musicTests(proj)
 
   section("slots, GC cleanup, deinit")
   local held = {}

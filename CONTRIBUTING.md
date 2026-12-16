@@ -29,13 +29,14 @@ sunvox.lua               the whole library, one file, require("sunvox") -> lib; 
   6  module + controller lookup by name
 libs/<platform>/<arch>/  13 unmodified 2.1.4d binaries            licenses/  SunVox licence texts + moonvox MIT
 tests/selftest.lua       headless suite, love . --test            tools/run_tests.sh  runner; build_demo_sunvox.py
+sunvox/music.lua         F2 music: scales, chords, ratios, microtonal (require("sunvox.music"))
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```
 
 An earlier proof of concept (Fail Better, not in this repository) uses the same `sunvox.lua`. It also has Lua data packs, sandboxed mods in `mods/<name>/mod.lua`, and a SplitMix64 named-child RNG, which is a likely starting point for F4.
 
-**Where new v1.2 modules go:** each new module gets its own file beside `sunvox.lua` (for example `sunvox/clock.lua`, loaded with `require("sunvox.clock")`). The same pattern is `sunvox/music.lua`, `sunvox/rhythm.lua`, `sunvox/rng.lua`, `sunvox/units.lua`, and `sunvox/snapshot.lua`. `sunvox.lua` stays backwards compatible: add to it, don't rename or remove.
+**Where new v1.2 modules go:** each new module gets its own file beside `sunvox.lua` (for example `sunvox/clock.lua`, loaded with `require("sunvox.clock")`). The same pattern is `sunvox/music.lua`, `sunvox/rhythm.lua`, `sunvox/rng.lua`, `sunvox/units.lua`, and `sunvox/snapshot.lua`. `sunvox.lua` stays backwards compatible: add to it, don't rename or remove. `sunvox/music.lua` takes the shared argument checks from the internal table `lib._args` (`finiteArg`, `rangeArg`, `positiveArg`, `intArg`, `trackArg`) and calls them directly from its public functions, so errors blame the caller.
 
 F1 is that clock (`sv_set_event_t`). It requires the SunVox module it was loaded under, so a vendored `lib/sunvox.lua` with `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. Offline, a running clock installs `sunvox.setAudioTimeSource` and `sunvox.render` pulls `sunvox.AUDIO_SLICE` (16) frames at a time. That source is global: all running offline clocks share one timeline. The first to start installs it, later ones join it with a sample offset, and the last to stop clears it, and only if it is still the one the clocks installed (`sunvox.getAudioTimeSource()` returns the current source). With no clock running, render behaves as before.
 
