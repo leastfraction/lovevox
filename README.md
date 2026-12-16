@@ -284,11 +284,13 @@ Microtonal playback needs a module that obeys `SET_PITCH` (the Generator does); 
 - `rhythm.newVoice(clock, spec)` → voice. `spec.pattern` is a boolean array, a steps array or a parseSteps string; it is copied, so later edits by the caller do not change the voice. `spec.module` is required for voices with hits. `spec.step` is the step length as a clock subdivision (default `"1/8"`). `spec.note` or `spec.freq` is the default pitch: a name, a number, or `function(stepIndex, loopCount)` (`stepIndex` is the 1-based pattern position, `loopCount` starts at 0), called when the step is scheduled. A step's own `note` or `freq` wins. `spec.vel` (default: the module's default velocity), `spec.accentVel` (default 1), `spec.duration` in seconds (default 90% of the step at the tempo when the step is scheduled), `spec.swing` 0..1, `spec.rotate` (integer steps), `spec.rng`, `spec.offset` (beats before the first step, relative to the next boundary), `spec.onStep(voice, stepIndex, beat, played)`, `spec.onError(voice, err)`. Unknown keys raise an error listing the valid ones.
 - Voice methods: `voice:start([subdivision])` starts on the next boundary of `subdivision` (default the step length) and returns the pending handle; starting a running voice does nothing. `voice:stop()` stops scheduling; notes already sounding end at their own note-off. `voice:isPlaying()`. `voice:setSteps(pattern)`, `voice:setSwing(swing)` and `voice:setChance(chance)` take effect from the next step not yet scheduled (a voice schedules one step ahead). `setChance` multiplies every step's chance by a global 0..1 factor. `voice:getError()` returns the last error reported by the voice.
 
+Scheduling: each step is one clock table action (`{ module, note|freq, vel, duration, fn }` for a hit, `{ fn }` for a rest or skipped step), queued one step ahead. The clock hands it over inside its lookahead window and stamps the note; the action's `fn` queues the next step. A voice uses only public clock API plus `clock:getBeat()`. A clock created with `late = "drop"` is refused by `rhythm.newVoice`, because a skipped step would end the chain. `stop()` cannot pull back a step already handed over inside the lookahead window (at most 0.1 s by default); that step still plays and ends at its own note-off.
+
 Timing: step k (0-based since start) falls at `startBeat + k * stepBeats`, and odd steps are delayed by `swing * stepBeats / 3` beats. Swing 0 is straight, 1 is triplet feel, about 0.66 is a classic shuffle. Swing moves the note-on only. Each note is stamped by the clock at its step and gets a clock note-off after its duration, like a clock action with `duration`.
 
-Chance: when a step is scheduled, if `chance * globalChance < 1` the voice draws `rng()` once and plays the step if the draw is below that value. Chance 1 never draws; chance 0 never plays. The decision is made once per step, so a stall never re-rolls. `rng` is injectable and defaults to `math.random`; seeded, replayable streams are F4.
+Chance: when a step is scheduled, if `chance * globalChance < 1` the voice draws `rng()` once and plays the step if the draw is below that value. Chance 1 never draws; chance 0 never plays. The decision is made once per step, so a stall never re-rolls. `rng` is injectable and defaults to `math.random`; for replayable chance pass `stream:toFunction()` from `sunvox.rng`.
 
-Engine failures (a refused note) are reported through `onError`, or stored for `getError()`; they never raise out of `clock:update`, and the voice keeps going.
+An engine refusal of a voice note is reported like every clock action, as `nil, err` from `clock:update`; the voice keeps going. `onError`, or `getError()`, receives pitch-function, rng and `onStep` failures.
 
 ```lua
 local rhythm = require("sunvox.rhythm")
@@ -297,6 +299,32 @@ v:start("bar")
 ```
 
 Try `love examples/rhythm_garden` (the Rhythm bench).
+
+### Seeded streams
+
+`sunvox/rng.lua`, loaded with `require("sunvox.rng")` (vendored: `require("lib.sunvox.rng")`). SplitMix64 streams ported from Fail Better. The same seed gives the same sequence on every platform. Nothing here calls `math.random`.
+
+- `rng.newStream(seed)` → stream. `seed` is an integer 0..4294967295 or a seed string like `"A3F0-9C21"` (hex digits, separators ignored).
+- `stream:child(name)` → stream. A child depends only on its parent's original seed and the name, never on draws made so far.
+- `stream:float()` → [0,1); `stream:range(a, b)` → [a,b); `stream:int(a[, b])` → integer a..b (`int(n)` = 1..n); `stream:chance(p)` → boolean (always draws once, even for p 0 or 1).
+- `stream:pick(list)`, `stream:shuffle(list)` (in place), `stream:weighted(list[, key])` (numeric field `key`, default `"weight"`, missing = 1; all zero → nil).
+- `stream:reset()` starts again from the seed. `stream:getState()` / `stream:setState(state)` save and resume the 64-bit state as 16 hex digits. `stream:getSeed()`; a child also has `stream.name`. `stream:toFunction()` → `function() return stream:float() end`, for rhythm `spec.rng`.
+- `rng.formatSeed(n)` → `"A3F0-9C21"`; `rng.parseSeed(s)` → integer or `nil, err`; `rng.freshSeed()` → a new seed from the clock, only for picking a seed.
+- Walks: `rng.newWalk(stream, opts)` with `opts.min`/`opts.max` (required), `opts.start` (default 1), `opts.moves` (weights by integer step, default `{ [-2]=1, [-1]=3, [0]=1, [1]=3, [2]=1 }`), `opts.edge` `"reflect"` (default), `"clamp"` or `"wrap"`. `walk:next()` moves and returns the new value, `walk:get()`, `walk:reset()` (start value, and the stream back to its start), `walk:makeNoteFunction(scale)` → `function(stepIndex, loopCount)` returning `scale:getNote(walk:next())`, for rhythm `spec.note`. `rng.pickDegree(stream, scale[, from, to])`.
+
+Rule for replay: give each voice and each walk its own child stream, so adding a voice does not shift the others.
+
+```lua
+local rng = require("sunvox.rng")
+local root = rng.newStream("A3F0-9C21")
+local walk = rng.newWalk(root:child("walk"), { min = 1, max = 8 })
+local v = rhythm.newVoice(clock, { module = "Pluck", pattern = rhythm.euclid(5, 16), step = "1/16",
+  note = walk:makeNoteFunction(music.newScale("C4", "minorPentatonic")), rng = root:child("chance"):toFunction() })
+v:setChance(0.8)
+-- replay: reset the streams and the walk, then start the voice again on the next bar
+```
+
+Try `love examples/seed_garden` (the Seed bench).
 
 ## Gotchas
 
@@ -350,7 +378,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `531 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `629 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

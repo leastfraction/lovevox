@@ -38,6 +38,7 @@ local sunvox
 local clockMod
 local musicMod
 local rhythmMod
+local rngMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -745,7 +746,10 @@ function T.rhythmTests(proj)
     v:stop()
     check("12: stop() leaves the voice not playing", not v:isPlaying())
     local gap = runFrames(c, { 0.02 }, 0.31)
-    check("12: after stop() no onsets follow", #findOnsets(gap) == 0, #findOnsets(gap) .. " onsets")
+    local gapOns = findOnsets(gap)
+    -- a step already handed to SunVox inside the lookahead window still plays after stop() (PR A, accepted)
+    check("12: after stop() at most the step already inside the lookahead window plays, nothing later",
+      #gapOns <= 1 and (#gapOns == 0 or gapOns[1] <= math.ceil(0.1 * sr) + tol), #gapOns .. " onsets: " .. list(gapOns))
     local t0 = c:now()
     v:start("beat")
     local ons2 = findOnsets(runFrames(c, { 0.02 }, 0.5))
@@ -842,7 +846,7 @@ function T.rhythmTests(proj)
     check("16: the same rng sequence twice gives the same played steps", a == b and a:find("x", 1, true) ~= nil, a .. " / " .. b)
   end
 
-  -- 17. engine failure injection
+  -- 17. engine failure injection (PR A contract: a refused voice note comes back from clock:update)
   if sunvox._swapNative then
     local p = clickProject()
     local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
@@ -853,19 +857,29 @@ function T.rhythmTests(proj)
       if armed and refused == 0 and note < 128 then refused = refused + 1; return -1 end
       return real.sv_send_event(slot, track, note, ...)
     end }, { __index = function(_, k) return real[k] end }))
-    local errs, seen = {}, {}
+    local seen, updateErrs, luaErrors = {}, 0, 0
     local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/8", note = "C5", duration = 0.05,
-      onStep = function(_, pos, beat, played) seen[#seen + 1] = beat end,
-      onError = function(_, e) errs[#errs + 1] = e end })
+      onStep = function(_, pos, beat, played) seen[#seen + 1] = beat end })
     v:start()
     armed = true
-    local okRun = pcall(runFrames, c, { 0.02 }, 1.2)
+    local acc, t = 0, 0
+    while t < 1.2 do
+      local okCall, okUp, errUp = pcall(c.update, c, 0.02)
+      if not okCall then luaErrors = luaErrors + 1 elseif not okUp then updateErrs = updateErrs + 1 end
+      sunvox.update(0.02)
+      acc = acc + 0.02 * sr
+      local n = math.floor(acc); acc = acc - n
+      if n > 0 then sunvox.render(n) end
+      t = t + 0.02
+    end
     sunvox._swapNative(real)
-    check("17: a refused note send raises no Lua error out of clock:update", okRun)
-    check("17: the failure is reported through onError and getError()", #errs >= 1 and v:getError() ~= nil, tostring(v:getError()))
+    check("17: a refused note send raises no Lua error out of clock:update", luaErrors == 0, luaErrors .. " Lua errors")
+    check("17: the refused voice note is reported by clock:update (nil, err), once", refused == 1 and updateErrs == 1,
+      refused .. " refused, " .. updateErrs .. " failed updates")
     check("17: the voice keeps going after the failure", #seen >= 4 and v:isPlaying(), #seen .. " steps scheduled")
-    v:stop(); c:stop()
-    runFrames(c, { 0.02 }, 0.3)
+    v:stop()
+    runFrames(c, { 0.02 }, 0.3)          -- the clock keeps running so pending note-offs are sent
+    c:stop()
     check("17: no stuck notes after the failure", p:activeTracks() == 0, p:activeTracks())
     p:close()
   else
@@ -919,11 +933,14 @@ function T.rhythmTests(proj)
     local p = clickProject()
     local c = clockMod.new(p, { bpm = 120, lookahead = 0.1, late = "drop" })
     c:start()
-    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/16", note = "C5", duration = 0.05 })
-    v:start()
-    local ons = findOnsets(runFrames(c, { 0.25 }, 1.0))     -- frames longer than a step: callbacks arrive late
-    v:stop(); c:stop()
-    check("late = 'drop': a voice keeps its steps when frames are long (its callbacks are not dropped)", #ons == 8, #ons .. " onsets: " .. list(ons))
+    -- PR A (k): late = "drop" would skip a stale step and end the chain, so newVoice refuses such a clock
+    local function dropVoice() local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/16", note = "C5" }); return v end
+    local okD, eD = pcall(dropVoice)
+    local info = debug.getinfo(dropVoice, "S")
+    local want = info.short_src .. ":" .. tostring(info.linedefined)
+    check("19: newVoice on a clock with late = 'drop' errors with the explanatory message, at the caller's line",
+      not okD and tostring(eD):find('late = "keep"', 1, true) ~= nil and tostring(eD):sub(1, #want) == want, tostring(eD))
+    c:stop()
     p:close()
   end
 
@@ -985,9 +1002,17 @@ function T.rhythmTests(proj)
         local okDraw, drawErr = pcall(envLove.draw)
         check("Rhythm bench runs, mutes, changes pulses, swing and chance, restarts, no error", okRun and okDraw, runErr or drawErr)
         check("Rhythm bench makes sound", heard > 0, heard .. " blocks")
-        local stuck = 0
-        for _, pr in ipairs(created) do stuck = stuck + pr:activeTracks() end
-        check("Rhythm bench: no note left sounding after the keys and a rest", stuck == 0, stuck .. " active")
+        -- voices keep playing, so a single sample can land inside a note; notes are not stuck if the
+        -- tracks are free at some point during the next stretch
+        local stuck, lowest = 0, math.huge
+        for _ = 1, 60 do
+          listen(1)
+          local n = 0
+          for _, pr in ipairs(created) do n = n + pr:activeTracks() end
+          if n < lowest then lowest = n end
+        end
+        stuck = lowest
+        check("Rhythm bench: no note left sounding after the keys and a rest (tracks free at some point)", stuck == 0, stuck .. " active")
         pcall(envLove.quit)
         for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
         collectgarbage(); collectgarbage()
@@ -1052,6 +1077,539 @@ function T.rhythmTests(proj)
   end
 end
 
+-- PR A tests (F4 seeded streams, cleanup j/k/l/m/h), in their own function (T.run is near LuaJIT's 200-local limit).
+function T.rngTests(proj)
+  local rng = rngMod
+  local rhythm = rhythmMod
+  local bit = require("bit")
+  section("rng: seeded streams (F4)")
+
+  local function rejects(label, pats, fn, ...)
+    local e = errmsg(fn, ...)
+    local ok = e ~= nil
+    for _, p in ipairs(pats) do if not (e and e:find(p, 1, true)) then ok = false end end
+    check(label, ok, e or "no error")
+    return e
+  end
+  local function callerLine(f)
+    local _, fe = pcall(f)
+    local info = debug.getinfo(f, "S")
+    local want = info.short_src .. ":" .. tostring(info.linedefined)
+    return type(fe) == "string" and fe:sub(1, #want) == want, tostring(fe) .. " (want " .. want .. ")"
+  end
+  local function floats(s, n) local t = {}; for i = 1, n do t[i] = s:float() end; return t end
+  local function same(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do if a[i] ~= b[i] then return false end end
+    return true
+  end
+
+  -- 1
+  check("rng.lua loads under the strict env", type(rng) == "table" and rng.newStream ~= nil and #violations == 0, table.concat(violations, "; "))
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    local vend = loadStrict("sunvox/rng.lua", "lib.sunvox.rng")
+    package.loaded["lib.sunvox"] = nil
+    check("a vendored copy (lib.sunvox.rng) loads under the strict env", type(vend) == "table" and type(vend.newStream) == "function" and #violations == 0, table.concat(violations, "; "))
+  end
+
+  -- 2 reference vector
+  do
+    local s = rng.newStream(0)
+    s:_nextRaw()
+    check("2: newStream(0) first raw SplitMix64 value is 0xE220A8397B1DCDAF", s:getState() ~= nil and (function()
+      local t = rng.newStream(0)
+      local raw = t:_nextRaw()
+      return string.format("%016X", raw) == "E220A8397B1DCDAF"
+    end)(), (function() local t = rng.newStream(0); return string.format("%016X", t:_nextRaw()) end)())
+  end
+
+  -- 3
+  do
+    local a, b = floats(rng.newStream(123), 100), floats(rng.newStream(123), 100)
+    check("3: same seed twice gives identical first 100 floats", same(a, b))
+    check("3: different seeds differ", not same(a, floats(rng.newStream(124), 100)))
+    local s = rng.newStream(77)
+    local first = floats(s, 100)
+    s:reset()
+    check("3: reset() replays the same 100 floats", same(first, floats(s, 100)))
+    local inRange = true
+    for _, v in ipairs(a) do if not (v >= 0 and v < 1) then inRange = false end end
+    check("3: float() stays in [0,1)", inRange)
+    check("3: a seed string gives the same stream as its number", same(floats(rng.newStream("0000-007B"), 20), floats(rng.newStream(123), 20)))
+  end
+
+  -- 4
+  do
+    local p1 = rng.newStream(9)
+    local c1 = floats(p1:child("a"), 10)
+    local p2 = rng.newStream(9)
+    floats(p2, 50)
+    local c2 = floats(p2:child("a"), 10)
+    check("4: child('a') is the same whether or not the parent drew first", same(c1, c2))
+    check("4: child('a') differs from child('b')", not same(c1, floats(rng.newStream(9):child("b"), 10)))
+    check("4: a child reports the parent's seed and its name", p1:child("a"):getSeed() == 9 and p1:child("a").name == "a")
+    rejects("4: child with an empty name errors", { "stream:child", "name" }, p1.child, p1, "")
+  end
+
+  -- 5
+  do
+    local s = rng.newStream(555)
+    floats(s, 10)
+    local st = s:getState()
+    local after = floats(s, 20)
+    s:setState(st)
+    check("5: getState/setState resumes exactly mid-sequence", #st == 16 and same(after, floats(s, 20)), st)
+    rejects("5: bad state string errors", { "stream:setState", "16 hex" }, s.setState, s, "xyz")
+    rejects("5: short state string errors", { "stream:setState" }, s.setState, s, "ABC")
+    rejects("5: non-string state errors", { "stream:setState" }, s.setState, s, 12)
+    local big = rng.newStream(1)
+    big:setState("FFFFFFFFFFFFFFFF")
+    check("5: setState keeps all 64 bits", big:getState() == "FFFFFFFFFFFFFFFF", big:getState())
+  end
+
+  -- 6
+  do
+    local s = rng.newStream(42)
+    local seen, inRange = {}, true
+    for _ = 1, 6000 do
+      local v = s:int(1, 6)
+      if v < 1 or v > 6 or v ~= math.floor(v) then inRange = false end
+      seen[v] = true
+    end
+    local all = true
+    for i = 1, 6 do if not seen[i] then all = false end end
+    check("6: int(1, 6) stays in range and hits every face over 6000 draws", inRange and all)
+    local s2 = rng.newStream(42)
+    local okN = true
+    for _ = 1, 500 do local v = s2:int(6); if v < 1 or v > 6 then okN = false end end
+    check("6: int(n) is 1..n", okN)
+    local lo, hi = true, true
+    local s3 = rng.newStream(3)
+    for _ = 1, 500 do local v = s3:int(-3, -1); if v < -3 or v > -1 then lo = false end end
+    check("6: int(a, b) works with negative bounds", lo)
+    rejects("6: int(a, b) with a > b errors", { "stream:int", "a must be <= b" }, s3.int, s3, 5, 2)
+    rejects("6: int with a fraction errors", { "stream:int", "integer" }, s3.int, s3, 1.5)
+    local r = rng.newStream(4)
+    local okr = true
+    for _ = 1, 500 do local v = r:range(-1, 1); if not (v >= -1 and v < 1) then okr = false end end
+    check("6: range(a, b) stays in [a, b)", okr)
+    check("6: range(a, a) returns a", r:range(2, 2) == 2)
+    rejects("6: range with a > b errors", { "stream:range", "a must be <= b" }, r.range, r, 2, 1)
+    rejects("6: range with NaN errors", { "stream:range" }, r.range, r, 0 / 0, 1)
+  end
+
+  -- 7
+  do
+    local s = rng.newStream(8)
+    local t = rng.newStream(8)
+    local c0 = s:chance(0)
+    t:float()
+    check("7: chance(0) is false and consumes one draw", c0 == false and s:getState() == t:getState())
+    local c1 = s:chance(1)
+    t:float()
+    check("7: chance(1) is true and consumes one draw", c1 == true and s:getState() == t:getState())
+    rejects("7: chance outside 0..1 errors", { "stream:chance", "0..1" }, s.chance, s, 1.5)
+  end
+
+  -- 8
+  do
+    local s = rng.newStream(11)
+    rejects("8: pick from an empty list errors", { "stream:pick", "non-empty" }, s.pick, s, {})
+    local items = { "a", "b", "c" }
+    local okp = true
+    for _ = 1, 100 do local v = s:pick(items); if v ~= "a" and v ~= "b" and v ~= "c" then okp = false end end
+    check("8: pick returns items of the list", okp)
+    local function shuffled(seed)
+      local l = { 1, 2, 3, 4, 5, 6, 7, 8 }
+      rng.newStream(seed):shuffle(l)
+      return l
+    end
+    local sh = shuffled(5)
+    local sorted = {}
+    for i = 1, #sh do sorted[i] = sh[i] end
+    table.sort(sorted)
+    local perm = true
+    for i = 1, 8 do if sorted[i] ~= i then perm = false end end
+    check("8: shuffle returns a permutation of the input", perm, table.concat(sh, ","))
+    check("8: shuffle is deterministic per seed", table.concat(shuffled(5), ",") == table.concat(sh, ",") and table.concat(shuffled(6), ",") ~= "")
+    local changed = false
+    for seed = 1, 20 do if table.concat(shuffled(seed), ",") ~= "1,2,3,4,5,6,7,8" then changed = true end end
+    check("8: shuffle actually reorders", changed)
+    local w = { { weight = 0, id = "zero" }, { weight = 1, id = "one" }, { weight = 0, id = "zero2" }, { id = "missing" } }
+    local zeroChosen, missingChosen = false, false
+    for _ = 1, 500 do
+      local v = s:weighted(w)
+      if v.id == "zero" or v.id == "zero2" then zeroChosen = true end
+      if v.id == "missing" then missingChosen = true end
+    end
+    check("8: weighted never chooses zero weights; a missing weight counts as 1", not zeroChosen and missingChosen)
+    check("8: weighted with all weights 0 returns nil", s:weighted({ { weight = 0 }, { weight = 0 } }) == nil)
+    local keyed = s:weighted({ { w = 1, id = 1 }, { w = 0, id = 2 } }, "w")
+    check("8: weighted honours a custom key", keyed.id == 1)
+  end
+
+  -- 9
+  do
+    check("9: formatSeed(0xA3F09C21) == 'A3F0-9C21'", rng.formatSeed(0xA3F09C21) == "A3F0-9C21", rng.formatSeed(0xA3F09C21))
+    check("9: formatSeed(0) == '0000-0000'", rng.formatSeed(0) == "0000-0000")
+    local rt = true
+    for _, n in ipairs({ 0, 1, 0xA3F09C21, 4294967295, 65536 }) do if rng.parseSeed(rng.formatSeed(n)) ~= n then rt = false end end
+    check("9: parseSeed round trip", rt)
+    check("9: parseSeed ignores separators and case", rng.parseSeed("a3f0 9c21") == 0xA3F09C21 and rng.parseSeed("A3F0:9C21") == 0xA3F09C21)
+    local v, e = rng.parseSeed("zz")
+    check("9: parseSeed('zz') returns nil, err", v == nil and type(e) == "string" and e:find("zz", 1, true) ~= nil, tostring(e))
+    local v2, e2 = rng.parseSeed("123456789")
+    check("9: parseSeed with more than 8 hex digits returns nil, err", v2 == nil and type(e2) == "string")
+    for _, bad in ipairs({ -1, 2 ^ 32, 1.5, "zz" }) do
+      rejects("9: newStream(" .. tostring(bad) .. ") errors", { "rng.newStream" }, rng.newStream, bad)
+    end
+    for _, bad in ipairs({ -1, 2 ^ 32, 1.5, "zz" }) do
+      local ok, d = callerLine(function() local x = rng.newStream(bad); return x end)
+      check("9: newStream(" .. tostring(bad) .. ") error points at the caller's line", ok, d)
+    end
+    local f = rng.freshSeed()
+    check("9: freshSeed returns a 32-bit integer", type(f) == "number" and f >= 0 and f <= 4294967295 and f == math.floor(f), f)
+  end
+
+  -- 10
+  do
+    local a, b = rng.newStream(321), rng.newStream(321)
+    local f = a:toFunction()
+    local ok = true
+    for _ = 1, 100 do
+      local x, y = f(), b:float()
+      if x ~= y or not (x >= 0 and x < 1) then ok = false end
+    end
+    check("10: toFunction() returns floats in [0,1) matching float() on a twin stream", ok)
+  end
+
+  section("rng: walks and scale degrees (F4)")
+  -- 11
+  do
+    for _, edge in ipairs({ "reflect", "clamp", "wrap" }) do
+      local w = rng.newWalk(rng.newStream(5), { start = 3, min = 1, max = 5, edge = edge, moves = { [-2] = 1, [-1] = 1, [1] = 1, [2] = 1, [3] = 1 } })
+      local ok = true
+      for _ = 1, 1000 do local v = w:next(); if v < 1 or v > 5 then ok = false end end
+      check("11: walk stays within min..max for 1000 steps (" .. edge .. ")", ok)
+    end
+    -- hand-checked edge behaviour with moves that always step by +2 or -2
+    local function edgeSeq(edge, start, step, n)
+      local w = rng.newWalk(rng.newStream(1), { start = start, min = 1, max = 5, edge = edge, moves = { [step] = 1 } })
+      local out = {}
+      for i = 1, n do out[i] = w:next() end
+      return table.concat(out, ",")
+    end
+    check("11: clamp holds at the edge", edgeSeq("clamp", 4, 2, 3) == "5,5,5" and edgeSeq("clamp", 2, -2, 3) == "1,1,1", edgeSeq("clamp", 4, 2, 3))
+    check("11: wrap goes round to the other edge", edgeSeq("wrap", 4, 2, 3) == "1,3,5" and edgeSeq("wrap", 2, -2, 2) == "5,3", edgeSeq("wrap", 4, 2, 3) .. " / " .. edgeSeq("wrap", 2, -2, 2))
+    -- 4 + 2 = 6 reflects to 4; 2 - 2 = 0 reflects to 2
+    check("11: reflect bounces off the edge", edgeSeq("reflect", 4, 2, 3) == "4,4,4" and edgeSeq("reflect", 2, -2, 3) == "2,2,2", edgeSeq("reflect", 4, 2, 3) .. " / " .. edgeSeq("reflect", 2, -2, 3))
+    check("11: reflect with step 1 turns back at the edge", (function()
+      local w = rng.newWalk(rng.newStream(1), { start = 4, min = 1, max = 5, edge = "reflect", moves = { [1] = 1 } })
+      local out = {}
+      for i = 1, 4 do out[i] = w:next() end
+      return table.concat(out, ",") == "5,4,5,4"
+    end)())
+    local w = rng.newWalk(rng.newStream(1), { min = 1, max = 5 })
+    check("11: default start is 1 and get() reads it", w:get() == 1)
+  end
+
+  -- 12
+  do
+    local function seq(seed)
+      local w = rng.newWalk(rng.newStream(seed), { start = 4, min = 1, max = 8 })
+      local out = {}
+      for i = 1, 50 do out[i] = w:next() end
+      return out, w
+    end
+    local a = seq(99)
+    local b = seq(99)
+    check("12: same seed gives the same walk", same(a, b))
+    check("12: different seeds give different walks", not same(a, (seq(100))))
+    local s = rng.newStream(7)
+    local w = rng.newWalk(s, { start = 4, min = 1, max = 8 })
+    local first = {}
+    for i = 1, 30 do first[i] = w:next() end
+    w:reset()
+    local again = {}
+    for i = 1, 30 do again[i] = w:next() end
+    check("12: reset() replays the walk from its start", same(first, again) and true)
+    rejects("12: min > max errors", { "rng.newWalk", "min" }, rng.newWalk, rng.newStream(1), { min = 5, max = 1 })
+    rejects("12: start outside min..max errors", { "rng.newWalk", "start" }, rng.newWalk, rng.newStream(1), { min = 2, max = 4, start = 9 })
+    rejects("12: all-zero moves errors", { "rng.newWalk", "moves" }, rng.newWalk, rng.newStream(1), { min = 1, max = 4, moves = { [1] = 0 } })
+    rejects("12: bad edge name errors listing valid options", { "rng.newWalk", "edge", "'reflect', 'clamp', 'wrap'" }, rng.newWalk, rng.newStream(1), { min = 1, max = 4, edge = "bounce" })
+    rejects("12: missing min/max errors", { "rng.newWalk", "required" }, rng.newWalk, rng.newStream(1), {})
+    rejects("12: a non-stream errors", { "rng.newWalk", "stream" }, rng.newWalk, 5, { min = 1, max = 4 })
+  end
+
+  -- 13
+  do
+    local scale = musicMod.newScale("C4", "major")
+    local w = rng.newWalk(rng.newStream(17), { start = 1, min = 1, max = scale.size })
+    local nf = w:makeNoteFunction(scale)
+    local ok, n = true, 0
+    for i = 1, 300 do
+      local note = nf(1, 0)
+      n = n + 1
+      if not scale:hasNote(note) then ok = false end
+    end
+    check("13: makeNoteFunction(C major) returns only C-major notes", ok and n == 300)
+    local s = rng.newStream(2)
+    local inr = true
+    for _ = 1, 500 do local d = rng.pickDegree(s, scale); if d < 1 or d > scale.size then inr = false end end
+    for _ = 1, 500 do local d = rng.pickDegree(s, scale, 3, 4); if d < 3 or d > 4 then inr = false end end
+    check("13: pickDegree stays in range (defaults 1..scale.size)", inr)
+    rejects("13: pickDegree with from > to errors", { "rng.pickDegree" }, rng.pickDegree, s, scale, 5, 2)
+  end
+  -- ---------------------------------------------------------------------------------------------
+  section("rhythm on seeded streams, public clock actions, cleanup (PR A)")
+  local sr = sunvox.getSampleRate()
+  local function clickProject()
+    local p = assert(sunvox.new())
+    p:buildGraph({
+      modules = {{ name = "Click", type = "Generator", ctls = {
+        Volume = 32768, Waveform = { 0, scaled = "real" }, Attack = 0, Release = 400, Sustain = 0,
+      }}},
+      routes = {{ "Click", "Output" }},
+    })
+    return p
+  end
+  local function runFrames(c, dt, total, each)
+    local acc, t = 0, 0
+    while t < total - 1e-12 do
+      local d = math.min(dt, total - t)
+      c:update(d)
+      sunvox.update(d)
+      t = t + d
+      if each then each(t) end
+      acc = acc + d * sr
+      local n = math.floor(acc); acc = acc - n
+      if n > 0 then sunvox.render(n) end
+    end
+  end
+
+  -- 14. a voice with chance 0.5 driven by a stream
+  do
+    local function run(seed)
+      local p = clickProject()
+      local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+      c:start()
+      local played = {}
+      local stream = rng.newStream(seed):child("chance")
+      local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/8", note = "C5", duration = 0.05,
+        rng = stream:toFunction(), onStep = function(_, pos, beat, played_) played[#played + 1] = played_ and "x" or "." end })
+      v:setChance(0.5)
+      v:start()
+      runFrames(c, 0.02, 4.0)
+      v:stop(); c:stop(); p:close()
+      return table.concat(played)
+    end
+    local a, b, c = run(1000), run(1000), run(2000)
+    check("14: chance 0.5 with rng = stream:toFunction(): same seed plays the same steps", a == b and #a >= 12, a .. " / " .. b)
+    check("14: a different seed plays a different set of steps", a ~= c and c:find("x", 1, true) ~= nil, c)
+    check("14: chance 0.5 plays some and skips some", a:find("x", 1, true) ~= nil and a:find(".", 1, true) ~= nil, a)
+  end
+
+  -- 15. source scan
+  do
+    local src = love.filesystem.read("sunvox/rhythm.lua") or ""
+    local found = {}
+    for _, name in ipairs({ "_withTimestamp", "_flushOffs", "_secondsAt", "_beatsAt", "_subdivisionBeats", "clock%.events", "clock%._id", "%.events%[", "%._id" }) do
+      if src:find(name) then found[#found + 1] = name end
+    end
+    check("15: rhythm.lua no longer uses clock internals (_withTimestamp, _flushOffs, _secondsAt, _beatsAt, _subdivisionBeats, events, _id)",
+      #src > 0 and #found == 0, table.concat(found, ", "))
+  end
+
+  -- 17. lookahead: stamps are handed over before the frame that reaches the step
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1, debugStamps = true })
+    c:start()
+    local seen, early, total = {}, 0, 0
+    -- wrap _stamps recording: compare each stamp time with clock time at the moment it is recorded
+    local stamps = c._stamps
+    local seenStamp = {}
+    setmetatable(stamps, { __newindex = function(t, k, v)
+      rawset(t, k, v)
+      if type(v) == "table" and v.time then seenStamp[#seenStamp + 1] = { time = v.time, now = c.seconds } end
+    end })
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "xxxxxxxx", step = "1/8", note = "C5", duration = 0.05 })
+    v:start()
+    runFrames(c, 0.02, 2.0)
+    v:stop(); c:stop()
+    -- note-ons are on eighth notes (0.25 s); their note-offs (0.05 s later) are sent when due
+    local ons, onsEarly, worst = 0, 0, math.huge
+    for _, st in ipairs(seenStamp) do
+      local k = st.time / 0.25
+      if math.abs(k - math.floor(k + 0.5)) < 1e-9 and st.time > 0 then   -- the step at time 0 cannot be ahead
+        ons = ons + 1
+        local ahead = st.time - st.now
+        if ahead > 1e-9 then onsEarly = onsEarly + 1 end
+        if ahead < worst then worst = ahead end
+      end
+    end
+    check("17: a voice's note-on stamps are handed over before the frame that reaches the step (inside the lookahead window)",
+      ons >= 7 and onsEarly == ons, ("%d of %d note-ons ahead, smallest lead %.3f s"):format(onsEarly, ons, worst))
+    p:close()
+  end
+
+  -- 18. getBeat
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    check("18: getBeat() is 0 at the start", c:getBeat() == 0, c:getBeat())
+    runFrames(c, 0.02, 1.0)
+    check("18: getBeat() equals the beat position after a few updates (1 s at 120 bpm = 2 beats)", math.abs(c:getBeat() - 2) < 1e-3
+      and math.abs(c:getBeat() - c:_beatsAt(c:now())) < 1e-12, c:getBeat())
+    c:setBpm(60)
+    runFrames(c, 0.02, 1.0)
+    check("18: getBeat() stays right after setBpm (1 s more at 60 bpm = 1 beat)", math.abs(c:getBeat() - 3) < 1e-3, c:getBeat())
+    c:stop()
+    p:close()
+  end
+
+  -- 20 (m). caller-line regression tests for bc9d251
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120 })
+    local v = rhythm.newVoice(c, { module = "Click", pattern = "x", note = "C5" })
+    local cases = {
+      { "rhythm.steps({ 'q' })", function() local x = rhythm.steps({ "q" }); return x end },
+      { "rhythm.steps({ { zz = 1 } })", function() local x = rhythm.steps({ { zz = 1 } }); return x end },
+      { "rhythm.steps({})", function() local x = rhythm.steps({}); return x end },
+      { "rhythm.parseSteps('x?')", function() local x = rhythm.parseSteps("x?"); return x end },
+      { "newVoice pattern text 'x?'", function() local x = rhythm.newVoice(c, { module = "Click", pattern = "x?" }); return x end },
+      { "newVoice step '1/3'", function() local x = rhythm.newVoice(c, { module = "Click", pattern = "x", step = "1/3" }); return x end },
+      { "newVoice(nil, {})", function() local x = rhythm.newVoice(nil, {}); return x end },
+      { "voice:start('1/3')", function() local x = v:start("1/3"); return x end },
+      { "voice:setSteps('x?')", function() local x = v:setSteps("x?"); return x end },
+    }
+    for _, case in ipairs(cases) do
+      local ok, d = callerLine(case[2])
+      check("(m) " .. case[1] .. " error carries the selftest file and the calling line", ok and d:find("selftest", 1, true) ~= nil, d)
+    end
+    p:close()
+  end
+
+  -- 21 (h). playChord rollback report
+  if sunvox._swapNative then
+    local music = musicMod
+    local real = sunvox.raw()
+    local notes, offs = 0, 0
+    sunvox._swapNative(setmetatable({ sv_send_event = function(slot, track, note, ...)
+      if note == 128 then
+        offs = offs + 1
+        return -1                                   -- refuse every rollback note-off
+      elseif note < 128 then
+        notes = notes + 1
+        if notes == 3 then return -1 end            -- refuse the 3rd chord note
+      end
+      return real.sv_send_event(slot, track, note, ...)
+    end }, { __index = function(_, k) return real[k] end }))
+    local tracks, err = music.playChord(proj, "LEAD", { "C4", "E4", "G4" }, 0.6)
+    sunvox._swapNative(real)
+    check("(h) playChord with the 3rd note and the rollback note-offs refused returns nil, err", tracks == nil and type(err) == "string", tostring(err))
+    check("(h) ...and err mentions the refused rollback", type(err) == "string" and err:find("rollback", 1, true) ~= nil
+      and err:find("refused", 1, true) ~= nil, tostring(err) .. " (offs refused: " .. offs .. ")")
+    proj:silence()
+  else
+    check("(h) native failure injection is available (sunvox._swapNative)", false)
+  end
+
+  -- 22. example smoke: examples/seed_garden
+  section("seed example smoke (examples/seed_garden/main.lua, offline)")
+  do
+    local path = "examples/seed_garden/main.lua"
+    if not love.filesystem.getInfo(path) then
+      check("examples/seed_garden/main.lua is present", false)
+    else
+      local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+      local envLove = setmetatable({}, { __index = love })
+      local env = setmetatable({
+        love = envLove,
+        require = function(n)
+          if n == "sunvox" then return envSunvox end
+          if n == "sunvox.clock" then return clockMod end
+          if n == "sunvox.music" then return musicMod end
+          if n == "sunvox.rhythm" then return rhythm end
+          if n == "sunvox.rng" then return rng end
+          return require(n)
+        end,
+        print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+        type = type, pairs = pairs, ipairs = ipairs, select = select,
+        pcall = pcall, error = error, unpack = unpack, next = next,
+        math = math, string = string, table = table,
+      }, { __index = _G })
+      local created = {}
+      local origNew = sunvox.new
+      envSunvox.new = function(...)
+        local pr, e = origNew(...)
+        if pr then created[#created + 1] = pr end
+        return pr, e
+      end
+      local chunk = assert(love.filesystem.load(path))
+      setfenv(chunk, env)
+      local okChunk, chunkErr = pcall(chunk)
+      local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+      check("Seed bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+      if okLoad and type(envLove.getLog) == "function" then
+        local frames = math.floor(44100 / 60)
+        local heard, okRun, runErr = 0, true, nil
+        local function listen(n)
+          for _ = 1, n do
+            local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+            if not ok then okRun, runErr = false, buf; return end
+            local peak = 0
+            for i = 0, frames * 2 - 1 do local a = math.abs(buf[i]); if a > peak then peak = a end end
+            if peak > 0.01 then heard = heard + 1 end
+          end
+        end
+        local function press(key)
+          local ok, e = pcall(envLove.keypressed, key)
+          if not ok then okRun, runErr = false, e end
+        end
+        -- one phrase = 2 bars at 100 bpm = 4.8 s = 288 frames; log the first bars after each restart
+        local function phrase()
+          envLove.clearLog()
+          listen(290)
+          return envLove.getLog()
+        end
+        local first = phrase()
+        press("r")
+        local replay1 = phrase()
+        press("r")
+        local replay2 = phrase()
+        press("n")
+        local fresh = phrase()
+        local freshSeed = envLove.getSeed()
+        press("1")
+        local preset = phrase()
+        press("up"); press("down")
+        listen(60)
+        local okDraw, drawErr = pcall(envLove.draw)
+        check("Seed bench runs replay, new seed, presets and chance keys, draws, no error", okRun and okDraw, runErr or drawErr)
+        check("Seed bench makes sound", heard > 0, heard .. " blocks")
+        local function diffAt(a, b)
+          local i = 1
+          while i <= #a and i <= #b and a:sub(i, i) == b:sub(i, i) do i = i + 1 end
+          return ("%d vs %d chars; first difference at %d\n        A: %s\n        B: %s"):format(#a, #b, i, a, b)
+        end
+        -- a replay starts on the next bar, so its log is a prefix of the first run's log
+        local function prefix(a, b) return #b >= 200 and a:sub(1, #b) == b end
+        check("22: replaying a seed reproduces the same played-step log", #first > 0 and prefix(first, replay1) and prefix(first, replay2),
+          diffAt(first, replay1) .. " | " .. diffAt(first, replay2))
+        check("22: preset 1 returns the first seed's phrase", prefix(first, preset), diffAt(first, preset))
+        check("22: a new seed gives a different phrase", fresh ~= first and #fresh > 0, tostring(freshSeed))
+        pcall(envLove.quit)
+        for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+        collectgarbage(); collectgarbage()
+      end
+    end
+  end
+end
+
 function T.run(ctx)
   local DEMO = "assets/demo.sunvox"
   local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
@@ -1063,6 +1621,7 @@ function T.run(ctx)
   clockMod = loadStrict("sunvox/clock.lua", "sunvox.clock")
   musicMod = loadStrict("sunvox/music.lua", "sunvox.music")
   rhythmMod = loadStrict("sunvox/rhythm.lua", "sunvox.rhythm")
+  rngMod = loadStrict("sunvox/rng.lua", "sunvox.rng")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -2453,6 +3012,7 @@ function T.run(ctx)
 
   T.musicTests(proj)
   T.rhythmTests(proj)
+  T.rngTests(proj)
 
   section("slots, GC cleanup, deinit")
   local held = {}
