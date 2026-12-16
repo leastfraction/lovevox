@@ -298,6 +298,61 @@ v:start("bar")
 
 Try `love examples/rhythm_garden` (the Rhythm bench).
 
+### Units: human units for controllers
+
+`sunvox/units.lua`, loaded with `require("sunvox.units")`. Controller values in percent, Hz, dB or semitones instead of raw numbers.
+
+```lua
+local units = require("sunvox.units")
+units.setCtl(proj, "Filter", "Freq", 500, "hz")        -- true | nil, err
+units.setCtl(proj, "Amp", "Volume", -6, "db")
+units.getCtl(proj, "Amp", "Volume", "db")              -- reads the last written value when lovevox wrote it
+units.rampCtl(proj, "Amp", "Volume", -12, 1, "db", "db") -- curve "db": moves evenly in dB
+units.toReal(proj, m, c, value, unit); units.fromReal(proj, m, c, real, unit)
+units.getUnits(proj, m, c)                             -- e.g. { "pct", "real", "display", "db" }
+units.define("MyModule", "Gain", { db = 256 })         -- add a mapping: { hz = true } | { db = unityReal } | { semitones = perSemitone }
+```
+
+Units: `pct` (0..100 across the controller's whole real range; 50 is the centre of a bipolar controller such as Panning), `real`, `display`, and `hz`, `db`, `semitones` only where the table below knows the controller. Values are converted to a real integer (rounded to the nearest step) and written with `scaled = 0`. A value outside the controller's range raises an error naming the range in that unit; nothing is clamped silently. Enum controllers accept only `real` and `display`. Reads come back rounded to the real step.
+
+The verified table (checked against lib 2.1.4d):
+
+| Unit | Controllers |
+|---|---|
+| hz (real = Hz) | Filter `Freq`, Filter Pro `Freq`, Analog generator `F.freq`, Echo `F.freq`, Distortion `Freq` |
+| db (0 dB = real) | Amplifier `Volume` (256), Filter Pro `Volume` (32768), EQ `Low`/`Middle`/`High` (256), Delay `Dry`/`Wet` (256), Echo `Dry` (256), Reverb `Dry` (256) |
+| semitones | Pitch shifter `Pitch` (10 display units per semitone, range -60..60) |
+
+Not in the table: Filter `Volume` is not unity at 0 dB by the sound check (about -0.3 dB, and it depends on the filter), Echo and Reverb `Wet` are not unity gains, and LFO `Transpose` is an enum controller (enums take only real/display). `units.define` adds any of these if you want them.
+
+dB: `real = unity * 10^(dB/20)`. Reading 0 gives `-inf`; writing `-inf` or a dB value below the smallest step gives real 0. `units.rampCtl` with curve `"db"` ramps linearly in dB (even loudness change); any other curve ramps linearly in real gain. If the start or the target is silence, the dB curve falls back to linear gain.
+
+Two additive `Project` methods support this: `proj:getLastWritten(module, ctl)` returns `v, scaled` of the last write that landed, or `nil`; `proj:getModuleType(module)` returns the type string.
+
+### Snapshots: capture and restore controllers
+
+`sunvox/snapshot.lua`, loaded with `require("sunvox.snapshot")`.
+
+```lua
+local snapshot = require("sunvox.snapshot")
+local s = snapshot.capture(proj)                       -- every module except Output; or capture(proj, { "Amp", "Filter" })
+snapshot.restore(proj, s)                              -- true, skipped | nil, err
+snapshot.restore(proj, s, { seconds = 2, curve = "smooth", modules = { "Amp" } })
+local mid = snapshot.blend(a, b, 0.5)
+love.filesystem.write("slot1.txt", snapshot.toString(s))
+local back = snapshot.fromString(love.filesystem.read("slot1.txt"))
+```
+
+A snapshot is plain data: `{ version = 1, modules = { [moduleName] = { { index, name, type, v, scaled, min, max, offset }, ... } } }`. Each controller stores the last value lovevox wrote, exactly and in the scaled mode it was written in; a controller lovevox never wrote stores its real readback. Controllers are matched by index and name, so modules with duplicate controller names (Echo has two `Right channel offset`) restore correctly. If the project has two modules with the same name, `capture` returns `nil, err`.
+
+`restore` writes normal controllers with `proj:ctl`, or ramps them with `proj:ctlRamp` when `opts.seconds` is above 0; enum controllers switch at the start. A missing module, or a controller whose index or name no longer matches, is listed in `skipped` (`"Module"` or `"Module/Ctl"`) and is not an error. If the engine refuses writes, restore keeps going and returns `nil, err` listing every refused controller.
+
+`blend(a, b, t)` interpolates normal controllers in real units (using each stored min/max/offset, so mixed scaled modes blend correctly) and stores the result as real; enums take `a` below 0.5 and `b` from 0.5; controllers present in only one snapshot are kept.
+
+Text format, for `love.filesystem.write`: a header line `lovevox-snapshot 1`, then one line per controller: module, index, name, type, v, scaled, min, max, offset, separated by tabs. `%`, tabs, newlines and other control characters in names are escaped as `%XX`. The round trip is lossless. `fromString` returns `nil, err` for text that is not a snapshot. Snapshots do not store rng stream state.
+
+Example: `love examples/dial_bench` (Dial bench).
+
 ## Gotchas
 
 1. **Notes vs controllers.** A *note* is a transient event that starts a voice on a generator. A *controller* is a stored
@@ -350,7 +405,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `531 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `620 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

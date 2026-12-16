@@ -1052,6 +1052,497 @@ function T.rhythmTests(proj)
   end
 end
 
+-- F5 units and F6 snapshots, in their own function (T.run is close to LuaJIT's 200-local limit).
+local unitsMod, snapshotMod
+function T.unitsSnapshotTests(proj)
+  local units, snapshot = unitsMod, snapshotMod
+  local function where(err) return tonumber(tostring(err):match(":(%d+):")) end
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(1, "l").currentline
+    local ok, err = pcall(fn, ...)
+    check(name, not ok and (needle == nil or tostring(err):find(needle, 1, true) ~= nil),
+      tostring(err) .. " (expected line " .. line .. ")")
+  end
+
+  section("F5/F6: loading, getLastWritten, getModuleType")
+  check("units.lua loads", type(units) == "table" and type(units.setCtl) == "function")
+  check("snapshot.lua loads", type(snapshot) == "table" and type(snapshot.capture) == "function")
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    local vu = loadStrict("sunvox/units.lua", "lib.sunvox.units")
+    local vs = loadStrict("sunvox/snapshot.lua", "lib.sunvox.snapshot")
+    check("vendored units/snapshot attach to the parent module, no globals", type(vu) == "table" and type(vs) == "table"
+      and #violations == 0, table.concat(violations, "; "))
+    package.loaded["lib.sunvox"] = nil
+  end
+  check("getModuleType('FILTER') on demo.sunvox", proj:getModuleType("FILTER") == "Filter", proj:getModuleType("FILTER"))
+
+  local p = sunvox.new()
+  p:buildGraph({
+    modules = {
+      { name = "Gen", type = "Generator" }, { name = "AGen", type = "Analog generator" },
+      { name = "Amp", type = "Amplifier" }, { name = "FP", type = "Filter Pro" }, { name = "Flt", type = "Filter" },
+      { name = "Eq", type = "EQ" }, { name = "Dly", type = "Delay" }, { name = "Ech", type = "Echo" },
+      { name = "Vrb", type = "Reverb" }, { name = "PS", type = "Pitch shifter" }, { name = "Dst", type = "Distortion" },
+      { name = "Lfo", type = "LFO" },
+    },
+    routes = {},
+  })
+  p:ctl("Gen", "Waveform", 1, { scaled = 0 }); p:ctl("Gen", "Volume", 100, { scaled = 0 })
+
+  check("getLastWritten is nil before any write", p:getLastWritten("Amp", "Volume") == nil)
+  p:ctl("Amp", "Volume", 12345)
+  local lv, ls = p:getLastWritten("Amp", "Volume")
+  check("getLastWritten after proj:ctl(..., 12345) returns 12345, 1", lv == 12345 and ls == 1, tostring(lv) .. ", " .. tostring(ls))
+  if sunvox._swapNative then
+    local real = sunvox.raw()
+    sunvox._swapNative(setmetatable({ sv_set_module_ctl_value = function() return -1 end },
+      { __index = function(_, k) return real[k] end }))
+    local r = p:ctl("Amp", "Volume", 999)
+    sunvox._swapNative(real)
+    lv, ls = p:getLastWritten("Amp", "Volume")
+    check("a refused write returns nil, err and leaves getLastWritten unchanged", r == nil and lv == 12345 and ls == 1,
+      tostring(lv) .. ", " .. tostring(ls))
+  else
+    check("native failure injection is available", false)
+  end
+
+  -- ---------------------------------------------------------------------------------------------------
+  section("F5: units")
+  local w
+  units.setCtl(p, "Amp", "Volume", 0, "pct"); local r0 = p:getLastWritten("Amp", "Volume")
+  units.setCtl(p, "Amp", "Volume", 50, "pct"); local r50 = p:getLastWritten("Amp", "Volume")
+  units.setCtl(p, "Amp", "Volume", 100, "pct"); local r100, sc100 = p:getLastWritten("Amp", "Volume")
+  check("pct 0 / 50 / 100 on Amplifier Volume (0..1024) write real 0 / 512 / 1024 as scaled 0",
+    r0 == 0 and r50 == 512 and r100 == 1024 and sc100 == 0, ("%s %s %s"):format(r0, r50, r100))
+  units.setCtl(p, "Flt", "Volume", 50, "pct")
+  check("pct 50 on a 0..256 controller writes real 128", p:getLastWritten("Flt", "Volume") == 128)
+  units.setCtl(p, "Flt", "Volume", 25, "pct")
+  check("getCtl pct round trip", math.abs(units.getCtl(p, "Flt", "Volume", "pct") - 25) < 1e-9, units.getCtl(p, "Flt", "Volume", "pct"))
+  rejects("pct 101 errors at the caller's line naming 0..100", "0..100", units.setCtl, p, "Flt", "Volume", 101, "pct")
+  do
+    local function callerLine(f)
+      local _, fe = pcall(f)
+      local info = debug.getinfo(f, "S")
+      local want = info.short_src .. ":" .. tostring(info.linedefined)
+      return type(fe) == "string" and fe:sub(1, #want) == want, tostring(fe) .. " (want " .. want .. ")"
+    end
+    check("units.setCtl range errors point at the caller's line", callerLine(function() local r = units.setCtl(p, "Flt", "Volume", 101, "pct") end))
+    check("units.setCtl unit errors point at the caller's line", callerLine(function() local r = units.setCtl(p, "Vrb", "Wet", 1, "hz") end))
+    check("units.toReal errors point at the caller's line", callerLine(function() local r = units.toReal(p, "Flt", "Volume", "x", "pct") end))
+    check("units.rampCtl errors point at the caller's line", callerLine(function() local r = units.rampCtl(p, "Flt", "Volume", 101, 1, nil, "pct") end))
+    check("units.define errors point at the caller's line", callerLine(function() local r = units.define("X", "Y", {}) end))
+    check("snapshot.blend errors point at the caller's line", callerLine(function() local r = snapshot.blend({}, {}, 0) end))
+  end
+  rejects("pct -1 errors at the caller's line naming 0..100", "0..100", units.setCtl, p, "Flt", "Volume", -1, "pct")
+  units.setCtl(p, "AGen", "Panning", 50, "pct")
+  check("pct 50 on bipolar Panning is the centre (real 128)", p:getLastWritten("AGen", "Panning") == 128)
+
+  units.setCtl(p, "FP", "Freq", 1000, "hz")
+  check("hz: Filter Pro Freq 1000 Hz writes real 1000", p:getLastWritten("FP", "Freq") == 1000, p:getLastWritten("FP", "Freq"))
+  rejects("hz above 22000 errors naming the range", "0..22000 hz", units.setCtl, p, "FP", "Freq", 22001, "hz")
+  rejects("'hz' on Reverb Wet errors listing its valid units", "'pct', 'real', 'display', 'db'", units.setCtl, p, "Vrb", "Wet", 100, "hz")
+  check("getUnits lists pct, real, display, hz for Filter Pro Freq",
+    table.concat(units.getUnits(p, "FP", "Freq"), ",") == "pct,real,display,hz", table.concat(units.getUnits(p, "FP", "Freq"), ","))
+
+  units.setCtl(p, "Amp", "Volume", 0, "db"); local d0 = p:getLastWritten("Amp", "Volume")
+  units.setCtl(p, "Amp", "Volume", -6.0206, "db"); local d6 = p:getLastWritten("Amp", "Volume")
+  units.setCtl(p, "Amp", "Volume", 12.041199826559248, "db"); local d12 = p:getLastWritten("Amp", "Volume")
+  check("dB: Amplifier Volume 0 / -6.0206 / +12.0412 dB write real 256 / 128 / 1024", d0 == 256 and d6 == 128 and d12 == 1024,
+    ("%s %s %s"):format(d0, d6, d12))
+  rejects("dB above the maximum errors", "db", units.setCtl, p, "Amp", "Volume", 13, "db")
+  units.setCtl(p, "Amp", "Volume", -math.huge, "db")
+  check("writing -inf dB gives real 0", p:getLastWritten("Amp", "Volume") == 0)
+  check("getCtl dB is -inf when the real value is 0", units.getCtl(p, "Amp", "Volume", "db") == -math.huge)
+  units.setCtl(p, "Amp", "Volume", -200, "db")
+  check("a dB value below the smallest step writes real 0", p:getLastWritten("Amp", "Volume") == 0)
+
+  -- sound checks
+  local function rms(sec)
+    local s, n = 0, 0
+    local frames = math.floor(sec * 44100)
+    while n < frames do
+      local buf = sunvox.render(1024)
+      for i = 0, frames * 2 - 1 do if i < 2048 then s = s + buf[i] * buf[i] end end
+      n = n + 1024
+    end
+    return math.sqrt(s / (n * 2))
+  end
+  local function chain(effect, setup)
+    local q = sunvox.new()
+    q:addModule("Generator", "Gen"); q:ctl("Gen", "Waveform", 1, { scaled = 0 }); q:ctl("Gen", "Volume", 100, { scaled = 0 })
+    q:addModule(effect, "FX"); q:connect("Gen", "FX"); q:connect("FX", "Output")
+    if setup then setup(q) end
+    return q
+  end
+  local function direct(q) q:disconnect("FX", "Output"); q:connect("Gen", "Output"); rms(0.3) end
+  do
+    local q = chain("Amplifier")
+    q:note("Gen", "C4", 1); rms(0.3)
+    units.setCtl(q, "FX", "Volume", 0, "db"); local a0 = rms(1)
+    units.setCtl(q, "FX", "Volume", -6, "db"); rms(0.2); local a6 = rms(1)
+    direct(q); local ad = rms(1)
+    check("sound: Amplifier -6 dB vs 0 dB has RMS ratio 0.5 +/- 2%", math.abs(a6 / a0 - 0.5) <= 0.01, ("%.4f"):format(a6 / a0))
+    check("sound: Amplifier 0 dB vs bypassed (direct) has the same RMS +/- 2%", math.abs(a0 / ad - 1) <= 0.02, ("%.4f"):format(a0 / ad))
+    q:close()
+  end
+  local unity = {
+    { "Filter Pro", "Volume" }, { "EQ", "Low" }, { "EQ", "Middle" }, { "EQ", "High" },
+    { "Delay", "Dry", function(q) q:ctl("FX", "Wet", 0, { scaled = 0 }) end },
+    { "Echo", "Dry", function(q) q:ctl("FX", "Wet", 0, { scaled = 0 }) end },
+    { "Reverb", "Dry", function(q) q:ctl("FX", "Wet", 0, { scaled = 0 }) end },
+    { "Delay", "Wet", function(q) q:ctl("FX", "Dry", 0, { scaled = 0 }) end },
+  }
+  for _, c in ipairs(unity) do
+    local q = chain(c[1], c[3])
+    q:note("Gen", "C4", 1); rms(0.3)
+    units.setCtl(q, "FX", c[2], 0, "db"); local x = rms(1.5)
+    direct(q); local y = rms(1)
+    check(("sound: %s %s at 0 dB vs the module bypassed, RMS +/- 2%%"):format(c[1], c[2]), math.abs(x / y - 1) <= 0.02, ("%.4f"):format(x / y))
+    q:close()
+  end
+  do
+    local function peak(sec)
+      local out, n, frames = {}, 0, math.floor(sec * 44100)
+      while n < frames do local buf = sunvox.render(1024); for i = 0, 1023 do out[#out + 1] = buf[i * 2] end; n = n + 1024 end
+      local best, bh = 0, 0
+      for hz = 50, 3000, 2 do
+        local re, im = 0, 0
+        for i = 1, 8192 do local a = 2 * math.pi * hz * i / 44100; re = re + out[i] * math.cos(a); im = im + out[i] * math.sin(a) end
+        local m = re * re + im * im
+        if m > best then best, bh = m, hz end
+      end
+      return bh
+    end
+    -- notes other than C5: incoming notes (relative to C5) move the Pitch shifter's Pitch controller
+    local q = chain("Pitch shifter")
+    q:note("Gen", "C4", 1); rms(0.3)
+    units.setCtl(q, "FX", "Pitch", 0, "semitones"); rms(0.3); local f0 = peak(1)
+    units.setCtl(q, "FX", "Pitch", 5, "semitones"); rms(0.5); local f5 = peak(1)
+    local ratio = f5 / f0
+    check("sound: Pitch shifter +5 semitones moves the pitch by 2^(5/12) +/- 3%", math.abs(ratio / 2 ^ (5 / 12) - 1) <= 0.03,
+      ("%d -> %d Hz, ratio %.4f"):format(f0, f5, ratio))
+    q:close()
+    check("semitones: Pitch shifter +5 st is real 650 (10 display units per semitone, offset -600)",
+      units.toReal(p, "PS", "Pitch", 5, "semitones") == 650 and units.toReal(p, "PS", "Pitch", -60, "semitones") == 0)
+    rejects("semitones beyond -60..60 error", "-60..60 semitones", units.setCtl, p, "PS", "Pitch", 61, "semitones")
+  end
+  do
+    local q = chain("Filter Pro")
+    q:note("Gen", "B6", 1); rms(0.3)
+    units.setCtl(q, "FX", "Freq", 500, "hz"); rms(0.3); local lo = rms(1)
+    units.setCtl(q, "FX", "Freq", 8000, "hz"); rms(0.3); local hi = rms(1)
+    check("sound: Filter Pro low-pass at 500 Hz vs 8000 Hz attenuates a high sine (RMS ratio < 0.3)", lo / hi < 0.3, ("%.4f"):format(lo / hi))
+    q:close()
+  end
+  local hzEntries = { { "Flt", "Freq", 14000 }, { "AGen", "F.freq", 14000 }, { "Ech", "F.freq", 22000 }, { "Dst", "Freq", 44100 } }
+  for _, e in ipairs(hzEntries) do
+    units.setCtl(p, e[1], e[2], 1234, "hz")
+    local top = units.toReal(p, e[1], e[2], e[3], "hz")
+    check(("hz arithmetic: %s %s 1234 Hz writes real 1234, top of range %d"):format(e[1], e[2], e[3]),
+      p:getLastWritten(e[1], e[2]) == 1234 and top == e[3])
+  end
+
+  -- dB ramp curve
+  do
+    units.setCtl(p, "Amp", "Volume", 0, "db")
+    units.rampCtl(p, "Amp", "Volume", -12, 1, "db", "db")
+    step(p, 0.5)
+    local mid = p:getLastWritten("Amp", "Volume")
+    local want = 256 * 10 ^ (-6 / 20)
+    check("rampCtl curve 'db': halfway the value is the dB midpoint (-6 dB) +/- one real step", math.abs(mid - want) <= 1.0,
+      ("%s vs %.2f"):format(tostring(mid), want))
+    step(p, 0.6)
+    check("rampCtl curve 'db': ends at the target", p:getLastWritten("Amp", "Volume") == units.toReal(p, "Amp", "Volume", -12, "db"),
+      p:getLastWritten("Amp", "Volume"))
+    units.setCtl(p, "Amp", "Volume", 0, "db")
+    units.rampCtl(p, "Amp", "Volume", -12, 1, nil, "db")
+    step(p, 0.5)
+    local lin = p:getLastWritten("Amp", "Volume")
+    step(p, 0.6)
+    check("rampCtl without curve 'db' moves linearly in real gain", math.abs(lin - (256 + units.toReal(p, "Amp", "Volume", -12, "db")) / 2) <= 2,
+      tostring(lin))
+    rejects("curve 'db' on a controller without dB errors", "curve 'db'", units.rampCtl, p, "FP", "Freq", 1000, 1, "db", "hz")
+  end
+
+  -- define
+  do
+    rejects("'semitones' on LFO Transpose (an enum) is refused", "enum", units.setCtl, p, "Lfo", "Transpose", 1, "semitones")
+    units.define("Amplifier", "Balance", { semitones = 1 })
+    check("units.define adds a mapping usable at once", table.concat(units.getUnits(p, "Amp", "Balance"), ","):find("semitones", 1, true) ~= nil
+      and units.toReal(p, "Amp", "Balance", 2, "semitones") == 130)
+    units.define("Distortion", "Power", { db = 256 })
+    check("units.define: a dB mapping is usable at once", units.toReal(p, "Dst", "Power", 0, "db") == 256)
+    rejects("define rejects a bad spec listing the valid forms", "valid forms", units.define, "X", "Y", { foo = 1 })
+    rejects("define rejects an empty spec", "valid forms", units.define, "X", "Y", {})
+    rejects("define rejects a non-positive unity", "valid forms", units.define, "X", "Y", { db = 0 })
+  end
+
+  -- enums
+  rejects("enum controller refuses pct", "enum", units.setCtl, p, "FP", "Type", 50, "pct")
+  rejects("enum controller refuses db", "enum", units.setCtl, p, "FP", "Type", 0, "db")
+  check("enum controller accepts real", units.setCtl(p, "FP", "Type", 2, "real") == true and p:getLastWritten("FP", "Type") == 2)
+  units.setCtl(p, "FP", "Type", 0, "real")
+
+  -- ---------------------------------------------------------------------------------------------------
+  section("F6: snapshots")
+  local function entry(snap, mod, idx)
+    for _, e in ipairs(snap.modules[mod] or {}) do if e.index == idx then return e end end
+  end
+  p:ctl("FP", "Freq", 7777, { scaled = 1 })
+  local snap = snapshot.capture(p)
+  local e = entry(snap, "FP", 2)
+  check("capture stores a scaled write exactly (7777, scaled 1), not the quantised readback", e and e.v == 7777 and e.scaled == 1,
+    e and (e.v .. ", " .. e.scaled))
+  local eu = entry(snap, "FP", 0)
+  check("an untouched controller stores its real readback (scaled 0)", eu and eu.scaled == 0 and eu.v == p:getCtl("FP", "Volume", 0),
+    eu and eu.v)
+  check("capture leaves out Output", snap.modules.Output == nil)
+  check("capture covers every other module", snap.modules.Ech ~= nil and snap.modules.Lfo ~= nil)
+
+  -- change everything, restore, compare
+  local before = snapshot.capture(p)
+  for _, m in ipairs(p:getModules()) do
+    if m.index ~= 0 then
+      for _, c in ipairs(p:getCtls(m.name)) do
+        if c.type == "normal" then p:ctl(m.name, c.index, math.floor((c.min + c.max) / 3), { scaled = 0 })
+        else p:ctl(m.name, c.index, c.max, { scaled = 0 }) end
+      end
+    end
+  end
+  p:ctl("Ech", 4, 0, { scaled = 0 }); p:ctl("Ech", 6, 1000, { scaled = 0 })
+  local ok, skipped = snapshot.restore(p, before)
+  local bad = {}
+  for name, list in pairs(before.modules) do
+    for _, s in ipairs(list) do
+      local v, sc = p:getLastWritten(name, s.index)
+      if v ~= s.v or sc ~= s.scaled then bad[#bad + 1] = name .. "/" .. s.name .. " " .. tostring(v) .. "/" .. tostring(sc) end
+    end
+  end
+  check("restore brings every captured controller back exactly (getLastWritten equals stored v/scaled), enums too",
+    ok == true and #skipped == 0 and #bad == 0, table.concat(bad, "; "))
+
+  -- ramped restore
+  do
+    local a = snapshot.capture(p)
+    p:ctl("FP", "Freq", 2000, { scaled = 0 })
+    p:ctl("Amp", "Volume", 100, { scaled = 0 })
+    p:ctl("FP", "Type", 0, { scaled = 0 })
+    local target = entry(a, "FP", 2)
+    snapshot.restore(p, a, { seconds = 0.5 })
+    step(p, 0.25)
+    local mid = p:getCtl("FP", "Freq", 0)
+    local lo, hi = math.min(2000, target.v), math.max(2000, target.v)
+    check("ramped restore: midway the value is between start and target", mid > lo and mid < hi, ("%s in %s..%s"):format(mid, lo, hi))
+    step(p, 0.4)
+    local v = p:getLastWritten("FP", "Freq")
+    check("ramped restore: after 0.5 s the target is exact", v == target.v, tostring(v) .. " vs " .. target.v)
+  end
+
+  -- duplicate controller names
+  do
+    p:ctl("Ech", 4, 1, { scaled = 0 })
+    p:ctl("Ech", 6, 20000, { scaled = 0 })
+    local s = snapshot.capture(p)
+    local a, b = entry(s, "Ech", 4), entry(s, "Ech", 6)
+    p:ctl("Ech", 4, 0, { scaled = 0 }); p:ctl("Ech", 6, 5, { scaled = 0 })
+    snapshot.restore(p, s)
+    check("Echo's two 'Right channel offset' controllers survive capture/restore by index",
+      a.name == b.name and a.v == 1 and b.v == 20000 and p:getLastWritten("Ech", 4) == 1 and p:getLastWritten("Ech", 6) == 20000,
+      ("%s %s"):format(a.v, b.v))
+  end
+
+  -- removed module
+  do
+    local s = snapshot.capture(p)
+    p:removeModule("Dst")
+    local ok2, sk = snapshot.restore(p, s)
+    local found = false
+    for _, x in ipairs(sk or {}) do if x == "Dst" then found = true end end
+    check("a snapshot taken before a module was removed restores the rest and lists it in skipped", ok2 == true and found,
+      table.concat(sk or {}, ","))
+  end
+
+  -- blend
+  do
+    p:ctl("FP", "Freq", 4000, { scaled = 0 })
+    p:ctl("FP", "Type", 0, { scaled = 0 })
+    local a = snapshot.capture(p)
+    p:ctl("FP", "Freq", 8000, { scaled = 1 })
+    p:ctl("FP", "Type", 2, { scaled = 0 })
+    local b = snapshot.capture(p)
+    local function same(x, y)
+      for n, list in pairs(x.modules) do
+        for _, s in ipairs(list) do
+          local o = entry(y, n, s.index)
+          if not o or o.v ~= s.v or o.scaled ~= s.scaled then return false, n .. "/" .. s.name end
+        end
+      end
+      return true
+    end
+    local b0, b1, bh = snapshot.blend(a, b, 0), snapshot.blend(a, b, 1), snapshot.blend(a, b, 0.5)
+    check("blend(a, b, 0) equals a", same(a, b0))
+    local ok1 = true
+    for n, list in pairs(b.modules) do for _, s in ipairs(list) do
+      local o = entry(b1, n, s.index)
+      local real = s.scaled == 0 and s.v or (s.scaled == 2 and s.v - s.offset or s.min + s.v * (s.max - s.min) / 32768)
+      if not o or math.abs(o.v - real) > 1e-9 then ok1 = false end
+    end end
+    check("blend(a, b, 1) equals b (in real units)", ok1)
+    local h = entry(bh, "FP", 2)
+    local rb = 8000 * 22000 / 32768
+    check("blend(a, b, 0.5) is the real midpoint across mixed scaled modes", h.scaled == 0 and math.abs(h.v - (4000 + rb) / 2) < 1e-6,
+      h.v .. " vs " .. (4000 + rb) / 2)
+    check("blend: enum takes a's value below 0.5", entry(snapshot.blend(a, b, 0.49), "FP", 1).v == 0)
+    check("blend: enum takes b's value from 0.5", entry(bh, "FP", 1).v == 2)
+    rejects("blend t outside 0..1 errors", "t", snapshot.blend, a, b, 1.5)
+  end
+
+  -- text
+  do
+    p:ctl("FP", "Freq", 7777, { scaled = 1 })
+    local s = snapshot.capture(p)
+    s.modules.FP[1].name = "Vol\tume%50\n"          -- awkward characters must survive
+    local text = snapshot.toString(s)
+    local back, err = snapshot.fromString(text)
+    local okAll = back ~= nil
+    if back then
+      for n, list in pairs(s.modules) do
+        for _, x in ipairs(list) do
+          local o = entry(back, n, x.index)
+          if not o then okAll = false else for _, k in ipairs({ "name", "type", "v", "scaled", "min", "max", "offset" }) do
+            if o[k] ~= x[k] then okAll = false end end end
+        end
+      end
+    end
+    check("toString / fromString round trip is lossless, including tab, % and newline in a name", okAll, err)
+    check("the text starts with the header", text:sub(1, 18) == "lovevox-snapshot 1")
+    for _, g in ipairs({ "", "hello", "lovevox-snapshot 2\n", "lovevox-snapshot 1\na\tb\n", "lovevox-snapshot 1\nA\tx\tB\tnormal\t1\t0\t0\t1\t0\n" }) do
+      local r, e2 = snapshot.fromString(g)
+      check("garbage text -> nil, err: " .. ("%q"):format(g), r == nil and type(e2) == "string", tostring(e2))
+    end
+  end
+
+  -- duplicate module names
+  do
+    local q = sunvox.new()
+    q:addModule("Amplifier", "Same")
+    q:addModule("Amplifier", "Same2")
+    sunvox.raw().sv_set_module_name(q.slot, q:module("Same2"), "Same")
+    q:refresh()
+    local s, err = snapshot.capture(q)
+    check("duplicate module names -> capture returns nil, err naming them", s == nil and tostring(err):find("Same", 1, true) ~= nil, tostring(err))
+    q:close()
+  end
+
+  -- engine refusal during restore
+  if sunvox._swapNative then
+    local s = snapshot.capture(p)
+    p:ctl("Amp", "Volume", 10, { scaled = 0 }); p:ctl("FP", "Freq", 10, { scaled = 0 })
+    local real = sunvox.raw()
+    local amp = p:module("Amp")
+    sunvox._swapNative(setmetatable({ sv_set_module_ctl_value = function(slot, m, c, ...)
+      if m == amp and c == 0 then return -1 end
+      return real.sv_set_module_ctl_value(slot, m, c, ...)
+    end }, { __index = function(_, k) return real[k] end }))
+    local okr, err = snapshot.restore(p, s)
+    sunvox._swapNative(real)
+    local fv = p:getLastWritten("FP", "Freq")
+    local want = entry(s, "FP", 2)
+    check("engine refusal during restore: nil, err lists the refused controller", okr == nil and tostring(err):find("Amp/Volume", 1, true) ~= nil, tostring(err))
+    check("...and the other controllers were still written", fv == want.v, tostring(fv))
+  end
+
+  -- 21. example smoke: examples/dial_bench
+  section("Dial bench smoke (examples/dial_bench/main.lua, offline)")
+  do
+    local path = "examples/dial_bench/main.lua"
+    if not love.filesystem.getInfo(path) then
+      check("examples/dial_bench/main.lua is present", false)
+    else
+      local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+      local envLove = setmetatable({}, { __index = love })
+      local env = setmetatable({
+        love = envLove,
+        require = function(n)
+          if n == "sunvox" then return envSunvox end
+          if n == "sunvox.clock" then return clockMod end
+          if n == "sunvox.music" then return musicMod end
+          if n == "sunvox.units" then return unitsMod end
+          if n == "sunvox.snapshot" then return snapshotMod end
+          return require(n)
+        end,
+        print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+        type = type, pairs = pairs, ipairs = ipairs, select = select,
+        pcall = pcall, error = error, unpack = unpack, next = next,
+        math = math, string = string, table = table,
+      }, { __index = _G })
+      local created = {}
+      local origNew = sunvox.new
+      envSunvox.new = function(...)
+        local pr, e = origNew(...)
+        if pr then created[#created + 1] = pr end
+        return pr, e
+      end
+      local chunk = assert(love.filesystem.load(path))
+      setfenv(chunk, env)
+      local okChunk, chunkErr = pcall(chunk)
+      local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+      check("Dial bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+      if okLoad then
+        local frames = math.floor(44100 / 60)
+        local heard, okRun, runErr = 0, true, nil
+        local function listen(n)
+          for _ = 1, n do
+            local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+            if not ok then okRun, runErr = false, buf; return end
+            local peak = 0
+            for i = 0, frames * 2 - 1 do local a = math.abs(buf[i]); if a > peak then peak = a end end
+            if peak > 0.01 then heard = heard + 1 end
+          end
+        end
+        local shiftDown = false
+        envLove.keyboard = setmetatable({ isDown = function(...)
+          for i = 1, select("#", ...) do local k = select(i, ...); if k == "lshift" or k == "rshift" then return shiftDown end end
+          return false
+        end }, { __index = love.keyboard })
+        local function key(k, shift)
+          shiftDown = shift and true or false
+          local ok, e = pcall(envLove.keypressed, k)
+          shiftDown = false
+          if not ok then okRun, runErr = false, e end
+        end
+        listen(120)
+        key("1", true); listen(10)
+        for _, k in ipairs({ "left", "left", "down", "down", "[", ",", "right" }) do key(k); listen(10) end
+        key("2", true); listen(10)
+        key("1"); listen(60)                      -- recall slot 1, midway through the 2 s morph
+        local okDraw1, drawErr1 = pcall(envLove.draw)
+        listen(120)
+        key("2"); listen(150)
+        key("b"); listen(150)
+        key("b"); listen(150)
+        key("s"); listen(5)
+        local saved = love.filesystem.read("dial_bench_slot1.txt")
+        key("l"); listen(150)
+        for _ = 1, 5 do key("3"); listen(5); key("1", true); key("1"); listen(130) end
+        local okDraw, drawErr = pcall(envLove.draw)
+        check("Dial bench runs, moves dials, stores, recalls, morphs, blends, saves and loads, no error",
+          okRun and okDraw and okDraw1, runErr or drawErr or drawErr1)
+        check("Dial bench makes sound", heard > 0, heard .. " blocks")
+        check("Dial bench saved slot 1 as snapshot text", type(saved) == "string" and saved:sub(1, 18) == "lovevox-snapshot 1")
+        local slots = envLove.getSlots and envLove.getSlots()
+        check("Dial bench has slots 1 and 2 stored", slots ~= nil and slots[1] ~= nil and slots[2] ~= nil)
+        love.filesystem.remove("dial_bench_slot1.txt")
+        pcall(envLove.quit)
+        for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+        collectgarbage(); collectgarbage()
+      end
+    end
+  end
+  p:close()
+end
+
 function T.run(ctx)
   local DEMO = "assets/demo.sunvox"
   local radioPath = os.getenv("RADIO_SUNVOX") or "assets/radio/wireless_set13_am.sunvox"
@@ -1063,6 +1554,8 @@ function T.run(ctx)
   clockMod = loadStrict("sunvox/clock.lua", "sunvox.clock")
   musicMod = loadStrict("sunvox/music.lua", "sunvox.music")
   rhythmMod = loadStrict("sunvox/rhythm.lua", "sunvox.rhythm")
+  unitsMod = loadStrict("sunvox/units.lua", "sunvox.units")
+  snapshotMod = loadStrict("sunvox/snapshot.lua", "sunvox.snapshot")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -2453,6 +2946,7 @@ function T.run(ctx)
 
   T.musicTests(proj)
   T.rhythmTests(proj)
+  T.unitsSnapshotTests(proj)
 
   section("slots, GC cleanup, deinit")
   local held = {}
