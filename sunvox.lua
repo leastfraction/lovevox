@@ -1,6 +1,6 @@
 --[[
 sunvox.lua  -  SunVox bindings for LOVE 11.x (LuaJIT FFI), single file.
-Version 1.1.0 - targets the official SunVox Library 2.1.4d (headers/sunvox.h, all 96 sv_* functions declared).
+Version 1.2.0 - targets the official SunVox Library 2.1.4d (headers/sunvox.h, all 96 sv_* functions declared).
 NO MIDI, NO OSC: the SunVox engine runs inside your game's process; you talk to it by function calls.
 Adds a first-class graph builder (addModule/connect/buildGraph) so synth patches can live as plain Lua tables.
 
@@ -63,7 +63,7 @@ local MODNAME = ...                      -- the name we were required as, e.g. "
 local unpack = table.unpack or unpack
 
 local lib = {
-  VERSION     = "1.1.0",
+  VERSION     = "1.2.0",
   LIB_VERSION = "2.1.4d",                -- the SunVox Library build this file and libs/ were made for
   MAX_SLOTS   = 16,                      -- the engine accepts slots 0..15
   MAX_TRACKS  = 32,                      -- sv_send_event tracks 0..31 sound; higher ones are silently dead

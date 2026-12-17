@@ -1,6 +1,6 @@
 <img width="621" height="574" alt="Neon Pixel Lovevox Badge_export" src="https://github.com/user-attachments/assets/632cb595-6b3e-425f-ae57-088284c5a945" />
 
-A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI), in one file. **v0.1** is a pre-release of library version **1.1.0** (`sunvox.VERSION`). lovevox is an independent project for LÖVE 11.5.
+A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current library version is **1.2.0** (`sunvox.VERSION`): the v1.2 Foundations are complete, and v1.3 is in progress. lovevox is an independent project for LÖVE 11.5.
 
 `sunvox.lua` binds the official **SunVox Library 2.1.4d** (all 96 `sv_*` functions) and adds a small, game-oriented
 layer on top: projects as objects, modules and controllers **by name**, notes with automatic track allocation,
@@ -8,9 +8,11 @@ layer on top: projects as objects, modules and controllers **by name**, notes wi
 whole synth patch can live as a plain Lua table (or mod data) with no `.sunvox` file.
 
 **No MIDI, no OSC.** The engine runs inside your game's process; the game talks to it with function calls (`sv_send_event`,
-`sv_set_module_ctl_value`): no ports, no drivers, no latency to speak of.
+`sv_set_module_ctl_value`): no ports, no drivers, direct C calls into the engine.
 
-Contributor conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Planned v1.2 work is listed, without dates, in [ROADMAP.md](ROADMAP.md). The test suite runs on Linux x64. The other builds in `libs/` are unmodified upstream binaries and are not executed by those tests.
+**Latency.** Calling the engine directly adds no delay of its own, but sound still reaches the speakers later. In real-time mode, SunVox's own output buffer sets that delay; set its size with `config = "buffer=..."` in `sunvox.init`. `sunvox/clock.lua` can compensate for a known output latency with `opts.latency` (seconds) when it schedules quantized events through `sv_set_event_t`. If a game pulls audio offline and feeds it to LÖVE's own output queue (the optional `sunvox/output.lua` path coming in v1.3), the queue depth adds its own buffer latency on top.
+
+Contributor conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Planned v1.3 work is listed, without dates, in [ROADMAP.md](ROADMAP.md). The test suite runs on Linux x64. The other builds in `libs/` are unmodified upstream binaries and are not executed by those tests.
 
 ## Quick start
 
@@ -391,6 +393,10 @@ Example: `love examples/dial_bench` (Dial bench).
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
+
+### Skipjack (example game)
+
+Skipjack / Pirate Radio is a small arcade game built on lovevox. Its source lives in `examples/Skipjack src/` (from the repo root, `love "examples/Skipjack src/game"`). The packaged `.love`, the source zip and the gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0).
 
 ## Gotchas
 
