@@ -132,6 +132,10 @@ Notes go to **generator** modules via `sv_send_event`. A note sounds until its n
   (CLEAN_SYNTHS: cuts reverb/echo tails dead). Both return `true`, or `nil, err` (note records kept).
 - `proj:noteFreq(module, hz, vel, track, duration)`, `proj:bend(track, hz [, module])` (NOTECMD_SET_PITCH: exact Hz on a playing note).
   `bend` returns `true` or `nil, err`; if the bend fails, `noteFreq` returns `nil, err, track` (the note is playing at the nearest semitone).
+  Since D0b, `bend` only bends a note lovevox holds on that track (started by `proj:note`/`noteFreq` and not yet released).
+  On any other track it sends nothing and returns `nil, "bend: no note held on track N"`, because SunVox's SET_PITCH on an
+  idle track starts the module sounding with no note-off to follow (the stuck scratch found in UpBeat). To bend notes played
+  by a song's own patterns, use `proj:send`.
 
 Numbers that reach the engine are checked first: NaN, infinity, non-positive frequencies, fractional frame counts or
 tracks, and tracks outside 0..31 raise an error naming the function and argument (`render`, `audioCallback`, the
@@ -198,6 +202,47 @@ proj:note("Drone", "C2", 0.55, 0)
   The error message counts the modules that were actually removed (`rolled back X of Y module(s)`) and names any
   link or module the cleanup could not remove. Rollback undoes the structure it added, not controller values: a
   controller that an earlier step of the same call changed on an existing module keeps its new value.
+- `buildGraph{ scaled = "real", ... }` (D0b) sets the units of controller values that don't give their own `scaled`
+  (`"real"`, `"display"`, `0`, `1`, `2`, ... as in `proj:ctl`). A value's own `scaled` still wins. Without it, bare numbers
+  stay 0..32768. A bad `scaled` raises an error before anything is created.
+
+### Patterns (D0b)
+
+Thin wrappers over SunVox's pattern calls, for building or exporting `.sunvox` songs from code. Pattern numbers are
+0-based slot numbers; a slot holds a pattern when its line count is above 0. Tracks and lines inside a pattern are
+0-based. Structural edits (`newPattern`, `clonePattern`, `removePattern`, `setPatternName`, `setPatternXY`,
+`setPatternSize`, `mutePattern`) take the slot lock themselves and are safe inside `withLock`. Engine or lock failures
+return `nil, err`; bad arguments and empty or missing patterns raise an error.
+
+```lua
+local pat = proj:newPattern{ tracks = 4, lines = 32, name = "Bass", y = 0 }   -- or proj:newPattern(4, 32, { name = "Bass" })
+proj:setPatternEvent(pat, 0, 0, { note = "C3", vel = 100, module = "Bass" })  -- module: name or 0-based id
+proj:setPatternEvent(pat, 0, 4, { note = "off" })
+local e = proj:getPatternEvent(pat, 0, 0)   -- { note = 37, vel = 100, module = 2, ctl = 0, ctlVal = 0 }
+```
+
+- `proj:newPattern(opts)` / `proj:newPattern(tracks, lines[, opts])` → pattern number. `opts`: `tracks` (default 4),
+  `lines` (default 32), `x`, `y`, `name`, `iconSeed`.
+- `proj:clonePattern(pat[, x, y])` → new pattern number.
+- `proj:removePattern(pat)` → `true`.
+- `proj:patternCount()` → number of pattern slots, empty ones included.
+- `proj:findPattern(name)` → pattern number, or `nil`.
+- `proj:patternInfo(pat)` → `{ id, name, x, y, tracks, lines, muted }`.
+- `proj:setPatternName(pat, name)`, `proj:setPatternXY(pat, x, y)` → `true`.
+- `proj:setPatternSize(pat, tracks, lines)` → resulting tracks, lines. SunVox only grows patterns; a smaller value leaves that side as it is.
+- `proj:mutePattern(pat[, mute])` → previous state (`true` = was muted). `mute` defaults to `true`.
+- `proj:setPatternEvent(pat, track, line, ev)` → `true`. `ev = { note, vel, module, ctl, ctlVal }`; a field left out stays
+  unchanged. `note`: a name or 1..127, `0` to clear, `128` or `"off"` for a note-off, 129..255 for a note command.
+  `vel`: 0..129 (SunVox's pattern velocity, 0 = default). `module`: a name or 0-based id (`0` = Output), or `false` to clear.
+  `ctl` (0xCCEE) and `ctlVal` (0xXXYY): 0..65535.
+- `proj:getPatternEvent(pat, track, line)` → `{ note, vel, module, ctl, ctlVal }`; `module` is the 0-based id, or `nil` when the cell names no module.
+
+### Scope (D0b)
+
+- `proj:scope(module[, samples[, channel[, buf]]])` → `buf, n`. The waveform a module last produced, as int16 samples.
+  `samples` defaults to 256; `channel` is 0 (left, default) or 1 (right). `buf` is an `int16_t` array of at least `samples`;
+  without it a shared buffer is used, which the next `scope` call overwrites. `n` is the number of samples written, which
+  can be fewer than asked, or 0. An unknown module raises an error.
 
 ### Events
 
@@ -256,6 +301,26 @@ end
 ```
 
 `c:at(beat, action)` and `c:quantize(subdivision, action)` take an event table (`module`, `note` or `freq`, `vel`, `track`, `duration`, `ctl`, `value`, `scaled`) or a function. `scaled` matches `proj:ctl` (`0` real, `1` the default 0..32768, `2` the SunVox app's display value). Functions run on the first frame that reaches their time, as `fn(step, time)`. Sends made inside a function action are not stamped: they go out when that frame runs (offline, about one frame early or late against the grid). For stamped notes use table actions; a table action can also carry `fn`, which runs under that action's stamp, inside the lookahead window. Timestamped notes are sent once they fall inside the lookahead window. `c:every` repeats. `c:cancel(handle)` drops the event only if it has not yet been handed to SunVox; a note already stamped still sounds, and its note-off (from `duration`) is kept so it still ends. A note-off releases only the note it was armed for. When a later clock event is about to reuse or release that track, a pending note-off due at or before it is sent first, so the older note still ends on time and the newer one is untouched. A one-shot event with `off=` is a release too: `cancel` keeps it (and returns `false`), and `late = "drop"` never skips it; cancelling an `every` with `off=` stops the repeat. A controller action calls `proj:ctl` when it is dispatched, so any ramp on that controller stops then, up to one lookahead before the stamped value is applied. `c:setBpm(bpm)` retimes future beats from now, without moving what already played; pending note-offs keep their note-on time plus `duration` (seconds). A stall catches up (up to 64 events per update). `c:stop()` releases the notes this clock started and still holds: their pending note-offs are sent at once (without a timestamp), and their tracks are freed. If the engine refuses one, `stop()` returns `nil, err` and the note-off stays queued for a later `stop()` or `update()`. A voice step that was already handed to SunVox may still play, up to one lookahead (0.1 s by default) after `stop()`; that rule is unchanged. `c:cancel(handle)` only cancels a handle that belongs to that clock, so a handle from one clock cannot cancel another clock's event. A table action is shallow-copied when it is scheduled, so editing the table afterwards does not change the event. An action is never replayed once any of its side effects has gone out (its `fn`, a note, a note-off or a controller write): a one-shot event is consumed and a repeating event moves on to its next step, while `c:update` still returns `nil, err` and the events after it still fire. An event whose first step failed, before anything went out, stays queued and is tried again on the next update. A `ctl` action with neither `value=` nor `to=` is rejected when it is scheduled. `opts.late = "drop"` skips notes and callbacks whose time already passed before that frame, but never note-offs or `off=` actions (a stale repeating `off=` fires once, late); the default `"keep"` still fires them. `c:now()`, `c:position()` (bar and beat are 1-based, line is 0-based), `c:barProgress()`, `c:beatProgress()`. `beatsToSeconds`, `linesToSeconds`, and `secondsToBeats` are methods and plain functions (`clock.beatsToSeconds(beats, bpm)` needs no project).
+
+D0b additions:
+
+- `c:everyAhead(subdivision, fn)` repeats `fn(step, time, beat)` on every `subdivision`, like `c:every`, but fires it one
+  lookahead window early (a step already inside the window, such as beat 0 at start, fires on the next update). Notes `fn`
+  queues with `c:at(beat, ...)` for that step are stamped and sent in the same `c:update`. Returns a handle for `c:cancel`.
+
+  ```lua
+  c:everyAhead("1/16", function(step, time, beat)
+    if step % 4 == 1 then c:at(beat, { module = "Bass", note = "C2", durationBeats = 0.5 }) end
+  end)
+  ```
+
+- Beat durations: a clock action can use `durationBeats = n` (beats), or a subdivision name in `duration` (`"bar"`, `"beat"`,
+  `"line"`, `"1/4"`, `"1/8"`, `"1/16"`). Both are turned into seconds at the tempo when the note is sent, so they follow
+  `setBpm` changes made before the note starts. A numeric `duration` is still seconds. Giving both `duration` and
+  `durationBeats` raises an error.
+- `c:quantize(subdivision)` without an action schedules nothing and returns the next boundary beat at or after now.
+- If the clock's project is closed, `c:update(dt)` returns `nil, "clock: project is closed"`. Plain function callbacks still run;
+  events that would reach the engine stay queued.
 
 Vendored layout: `lib/sunvox.lua` plus `lib/sunvox/clock.lua` is `require("lib.sunvox.clock")`. The clock requires whichever module name it was loaded under. See `examples/clock_metronome` (`love examples/clock_metronome`, or `--offline`).
 

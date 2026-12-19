@@ -4549,6 +4549,7 @@ function T.run(ctx)
   check("_G has no new keys after exercising the whole API", #leaked == 0, table.concat(leaked, ","))
 
   T.outputTests()
+  T.d0bTests()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -4561,6 +4562,357 @@ function T.run(ctx)
   lib2.deinit()
 
   return T.finish(ctx)
+end
+
+-- D0b: small binding gaps, in their own function (T.run is close to LuaJIT's 200-local limit).
+function T.d0bTests()
+  local clock = clockMod
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+  local function genProject()
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "G", type = "Generator" }, { name = "H", type = "Generator" } },
+      routes = { { "G", "Output" }, { "H", "Output" } } })
+    return p
+  end
+  local lastPeak = 0
+  local function render(seconds)
+    local sr = sunvox.getSampleRate()
+    local left, pk = math.floor(seconds * sr + 0.5), 0
+    while left > 0 do
+      local n = math.min(left, 1024)
+      local buf = sunvox.render(n)
+      for i = 0, n * 2 - 1 do pk = math.max(pk, math.abs(buf[i])) end
+      left = left - n
+    end
+    lastPeak = pk
+    return pk
+  end
+
+  check("offline init for the D0b tests", sunvox.init{ offline = true } == true)
+
+  section("D0b: pattern wrappers")
+  do
+    local p = genProject()
+    local raw = sunvox.raw()
+    local base = p:patternCount()
+    check("patternCount: a new project has pattern slots", type(base) == "number" and base >= 1, base)
+    local a = p:newPattern{ tracks = 3, lines = 16, x = 2, y = 5, name = "Lead" }
+    check("newPattern{...} returns a pattern number", type(a) == "number" and a >= 0, a)
+    local info = p:patternInfo(a)
+    check("patternInfo: id, name, x, y, tracks, lines, muted", info.id == a and info.name == "Lead" and info.x == 2 and info.y == 5
+      and info.tracks == 3 and info.lines == 16 and info.muted == false,
+      info and (info.name .. " " .. info.x .. "," .. info.y .. " " .. info.tracks .. "x" .. info.lines))
+    local b = p:newPattern(2, 8, { name = "Bass", y = 40 })
+    info = p:patternInfo(b)
+    check("newPattern(tracks, lines, opts)", info.tracks == 2 and info.lines == 8 and info.name == "Bass" and info.y == 40)
+    local d = p:newPattern()
+    info = p:patternInfo(d)
+    check("newPattern() defaults to 4 tracks x 32 lines", info.tracks == 4 and info.lines == 32, info.tracks .. "x" .. info.lines)
+    check("findPattern by name", p:findPattern("Bass") == b)
+    check("findPattern: unknown name returns nil", p:findPattern("nothing here") == nil)
+    check("setPatternName", p:setPatternName(b, "Bass2") == true and p:findPattern("Bass2") == b and p:findPattern("Bass") == nil)
+    check("setPatternXY", p:setPatternXY(b, -3, 12) == true and p:patternInfo(b).x == -3 and p:patternInfo(b).y == 12)
+    local tr, ln = p:setPatternSize(b, 4, 16)
+    check("setPatternSize grows", tr == 4 and ln == 16, tostring(tr) .. "x" .. tostring(ln))
+    tr, ln = p:setPatternSize(b, 1, 4)
+    check("setPatternSize: SunVox does not shrink; returns the resulting size", tr == 4 and ln == 16, tostring(tr) .. "x" .. tostring(ln))
+
+    check("setPatternEvent by module name", p:setPatternEvent(a, 0, 0, { note = "C5", vel = 100, module = "G", ctl = 0x0100, ctlVal = 0x2000 }) == true)
+    local e = p:getPatternEvent(a, 0, 0)
+    check("getPatternEvent round trip (name -> 0-based id)", e.note == 61 and e.vel == 100 and e.module == p:module("G")
+      and e.ctl == 0x0100 and e.ctlVal == 0x2000, e.note .. " " .. e.vel .. " " .. tostring(e.module))
+    check("setPatternEvent by 0-based id, Output = 0", p:setPatternEvent(a, 1, 0, { note = 64, module = 0 }) == true
+      and p:getPatternEvent(a, 1, 0).module == 0)
+    check("setPatternEvent by 0-based id H", p:setPatternEvent(a, 1, 1, { note = 64, module = p:module("H") }) == true
+      and p:getPatternEvent(a, 1, 1).module == p:module("H"))
+    check("omitted fields stay unchanged", p:setPatternEvent(a, 0, 0, { vel = 50 }) == true
+      and (function() local g = p:getPatternEvent(a, 0, 0); return g.note == 61 and g.vel == 50 and g.module == p:module("G") and g.ctl == 0x0100 end)())
+    check("module = false clears the module", p:setPatternEvent(a, 0, 0, { module = false }) == true and p:getPatternEvent(a, 0, 0).module == nil)
+    check("empty cell: module is nil", p:getPatternEvent(a, 2, 9).module == nil and p:getPatternEvent(a, 2, 9).note == 0)
+    check("note-off as 128 and as 'off'", p:setPatternEvent(a, 0, 4, { note = 128 }) == true and p:getPatternEvent(a, 0, 4).note == 128
+      and p:setPatternEvent(a, 0, 5, { note = "off" }) == true and p:getPatternEvent(a, 0, 5).note == 128)
+    check("note 0 clears", p:setPatternEvent(a, 0, 5, { note = 0 }) == true and p:getPatternEvent(a, 0, 5).note == 0)
+    check("note command 129..255", p:setPatternEvent(a, 0, 6, { note = 131 }) == true and p:getPatternEvent(a, 0, 6).note == 131)
+
+    local c = p:clonePattern(a, 7, 9)
+    check("clonePattern copies size, position as given, and cells", type(c) == "number" and c ~= a
+      and p:patternInfo(c).tracks == 3 and p:patternInfo(c).lines == 16 and p:patternInfo(c).x == 7 and p:patternInfo(c).y == 9
+      and p:getPatternEvent(c, 0, 0).note == 61)
+    check("mutePattern returns the previous state", p:mutePattern(a, true) == false and p:patternInfo(a).muted == true
+      and p:mutePattern(a) == true and p:mutePattern(a, false) == true and p:patternInfo(a).muted == false)
+    check("removePattern", p:removePattern(c) == true)
+    check("a removed pattern's slot is empty", raw.sv_get_pattern_lines(p.slot, c) == 0)
+
+    check("pattern edits leave the project unlocked", p._lockDepth == nil or p._lockDepth == 0, p._lockDepth)
+    check("pattern edits nest inside withLock", p:withLock(function()
+      local x = p:newPattern(1, 4)
+      return p:setPatternName(x, "Nested") == true and p:removePattern(x) == true and p._lockDepth == 1
+    end) == true and (p._lockDepth or 0) == 0)
+    do
+      local unlock = p.unlock
+      p.unlock = function() error("simulated unlock failure") end
+      local ok = pcall(p.newPattern, p, 1, 4)
+      p.unlock = unlock
+      p._lockDepth = 0
+      pcall(raw.sv_unlock_slot, p.slot)
+      check("newPattern still unlocks when something inside raises", ok == false and p:setPatternName(a, "Lead") == true)
+    end
+
+    rejects("newPattern tracks 0 errors at the caller", "tracks", function() local x = p:newPattern(0, 4) end)
+    rejects("newPattern fractional lines errors at the caller", "lines", function() local x = p:newPattern{ lines = 2.5 } end)
+    rejects("newPattern non-string name errors at the caller", "name", function() local x = p:newPattern{ name = 5 } end)
+    local empty = p:newPattern(1, 2)
+    p:removePattern(empty)
+    rejects("removePattern on an empty slot errors at the caller", "empty", function() local x = p:removePattern(empty) end)
+    rejects("patternInfo on a missing pattern errors at the caller", "empty", function() local x = p:patternInfo(999) end)
+    rejects("negative pattern number errors at the caller", "pattern", function() local x = p:patternInfo(-1) end)
+    rejects("setPatternEvent outside the pattern errors at the caller", "outside", function() local x = p:setPatternEvent(a, 3, 0, { note = 60 }) end)
+    rejects("setPatternEvent line outside errors at the caller", "outside", function() local x = p:getPatternEvent(a, 0, 16) end)
+    rejects("setPatternEvent unknown key errors at the caller", "unknown event key", function() local x = p:setPatternEvent(a, 0, 0, { velocity = 3 }) end)
+    rejects("setPatternEvent vel 130 errors at the caller", "vel", function() local x = p:setPatternEvent(a, 0, 0, { vel = 130 }) end)
+    rejects("setPatternEvent unknown module errors at the caller", "not found", function() local x = p:setPatternEvent(a, 0, 0, { module = "Nope" }) end)
+    rejects("setPatternEvent bad note errors at the caller", "note", function() local x = p:setPatternEvent(a, 0, 0, { note = "H9" }) end)
+    rejects("setPatternEvent non-table ev errors at the caller", "ev must be a table", function() local x = p:setPatternEvent(a, 0, 0, 60) end)
+    rejects("mutePattern non-boolean errors at the caller", "mute", function() local x = p:mutePattern(a, 1) end)
+    rejects("findPattern non-string errors at the caller", "name", function() local x = p:findPattern(3) end)
+    rejects("clonePattern bad x errors at the caller", "x", function() local x = p:clonePattern(a, 0.5, 0) end)
+    p:close()
+    rejects("pattern call on a closed project errors", "closed", function() local x = p:patternCount() end)
+  end
+
+  section("D0b: buildGraph scaled default")
+  do
+    local p = sunvox.new()
+    p:buildGraph{ scaled = "real", modules = {
+      { name = "G", type = "Generator", ctls = { Volume = 100, Pan = { 64, scaled = 1 } } },
+      { name = "H", type = "Generator", ctls = { Volume = { 90, scaled = "display" } } },
+    }, routes = { { "G", "Output" } }, ctls = { G = { Pan = 10 } } }
+    render(0.05)
+    check("spec.scaled = 'real': bare numbers are real values", p:getCtl("G", "Volume", 0) == 100, p:getCtl("G", "Volume", 0))
+    check("a value's own scaled wins over spec.scaled (display 90)", p:getCtl("H", "Volume", 2) == 90, p:getCtl("H", "Volume", 2))
+    local q = sunvox.new()
+    q:buildGraph{ scaled = "real", modules = { { name = "G", type = "Generator" } },
+      ctls = { { module = "G", ctl = "Volume", value = 77 }, { "G", "Pan", 20, scaled = 1 } } }
+    render(0.05)
+    check("spec.scaled applies to the list form of ctls", q:getCtl("G", "Volume", 0) == 77, q:getCtl("G", "Volume", 0))
+    local r = sunvox.new()
+    r:buildGraph{ modules = { { name = "G", type = "Generator", ctls = { Volume = 16384 } } } }
+    render(0.05)
+    check("without spec.scaled, bare numbers stay 0..32768", r:getCtl("G", "Volume", 1) == 16384, r:getCtl("G", "Volume", 1))
+    rejects("bad spec.scaled errors at the caller", "scaled must be", function() local x = p:buildGraph{ scaled = "loud", modules = { { name = "Z", type = "Generator" } } } end)
+    check("bad spec.scaled creates nothing", (function()
+      for _, m in ipairs(p:getModules()) do if m.name == "Z" then return false end end return true end)())
+    p:close(); q:close(); r:close()
+  end
+
+  section("D0b: proj:scope")
+  do
+    local p = genProject()
+    p:ctl("G", "Volume", 200, { scaled = "real" })
+    local buf, n = p:scope("Output")
+    check("scope returns a buffer and a count (default 256)", type(buf) == "cdata" and n == 256, tostring(n))
+    p:note("G", "C4", nil, 5)
+    render(0.2)
+    buf, n = p:scope("G")
+    local pk = 0
+    for i = 0, n - 1 do pk = math.max(pk, math.abs(buf[i])) end
+    check("scope of a sounding module is not silent", n > 0 and pk > 1000, "n=" .. n .. " peak=" .. pk)
+    local mine = ffi.new("int16_t[512]")
+    local b2, n2 = p:scope("Output", 512, 1, mine)
+    local pk2 = 0
+    for i = 0, n2 - 1 do pk2 = math.max(pk2, math.abs(mine[i])) end
+    check("scope into a caller buffer, right channel", b2 == mine and n2 == 512 and pk2 > 500, "n=" .. n2 .. " peak=" .. pk2)
+    local _, n3 = p:scope("Output", 64, 0)
+    check("scope with a sample count", n3 == 64, n3)
+    p:noteOff(nil, nil, 5)
+    render(1.0)
+    buf, n = p:scope("G")
+    pk = 0
+    for i = 0, n - 1 do pk = math.max(pk, math.abs(buf[i])) end
+    check("scope of a silent module is silent", pk == 0, pk)
+    rejects("scope unknown module errors at the caller", "not found", function() local x = p:scope("Nope") end)
+    rejects("scope samples 0 errors at the caller", "samples", function() local x = p:scope("G", 0) end)
+    rejects("scope fractional samples errors at the caller", "samples", function() local x = p:scope("G", 1.5) end)
+    rejects("scope channel 2 errors at the caller", "channel", function() local x = p:scope("G", 64, 2) end)
+    rejects("scope non-cdata buf errors at the caller", "buf", function() local x = p:scope("G", 64, 0, {}) end)
+    rejects("scope float buffer errors at the caller", "buf", function() local x = p:scope("G", 64, 0, ffi.new("float[64]")) end)
+    rejects("scope too-small buffer errors at the caller", "buf holds", function() local x = p:scope("G", 64, 0, ffi.new("int16_t[32]")) end)
+    p:close()
+    rejects("scope on a closed project errors", "closed", function() local x = p:scope("G") end)
+  end
+
+  section("D0b: Project:bend guard")
+  do
+    local p = genProject()
+    p:ctl("G", "Volume", 200, { scaled = "real" })
+    local ok, err = p:bend(9, 220, "G")
+    render(0.3)
+    check("bend on a never-played track returns nil, err", ok == nil and err == "bend: no note held on track 9", tostring(err))
+    check("...and starts no sound", lastPeak == 0, lastPeak)
+    p:note("G", "C4", nil, 9)
+    check("bend on a held track works", p:bend(9, 330, "G") == true)
+    render(0.1)
+    check("...and sounds", lastPeak > 0.01, lastPeak)
+    check("noteFreq still bends its own new note", p:noteFreq("H", 300, nil, 10) == 10)
+    p:noteOff()
+    ok, err = p:bend(9, 330, "G")
+    check("bend after noteOff returns nil, err", ok == nil and err == "bend: no note held on track 9", tostring(err))
+    p:allNotesOff()
+
+    render(1.0)
+    p:note("G", "C4", nil, 6, 0.1)
+    render(0.05)
+    sunvox.update(0.2)
+    render(0.5)
+    check("auto note-off: silent and not held", lastPeak == 0 and p._tracks[6] == nil, lastPeak)
+    ok, err = p:bend(6, 200, "G")
+    render(0.3)
+    check("bend after the automatic note-off returns nil, err", ok == nil and err == "bend: no note held on track 6", tostring(err))
+    check("...and the note stays silent (no re-trigger)", lastPeak == 0, lastPeak)
+
+    local c = clock.new(p, { bpm = 120 })
+    c:start()
+    c:at(0, { module = "G", note = "C4", track = 7, duration = 0.1 })
+    for _ = 1, 40 do c:update(0.01); sunvox.update(0.01); render(0.01) end
+    check("clock note-off: silent and not held", lastPeak == 0 and p._tracks[7] == nil, lastPeak)
+    ok, err = p:bend(7, 200, "G")
+    render(0.3)
+    check("bend after the clock note-off returns nil, err", ok == nil and err == "bend: no note held on track 7", tostring(err))
+    check("...and the note stays silent (no re-trigger)", lastPeak == 0, lastPeak)
+
+    c:at(c:getBeat() + 0.05, { module = "H", freq = 300, track = 11, duration = 0.5 })
+    local cerr
+    for _ = 1, 10 do local u, e = c:update(0.01); cerr = cerr or e; sunvox.update(0.01); render(0.01) end
+    check("clock freq action still bends (record exists right after its note)", cerr == nil and p._tracks[11] ~= nil and lastPeak > 0.01,
+      tostring(cerr) .. " peak " .. lastPeak)
+    c:stop()
+    p:close()
+  end
+
+  section("D0b: clock lookahead step hook")
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120, lookahead = 0.1, debugStamps = true })
+    c:start()
+    local calls = {}
+    local h = c:everyAhead("1/8", function(step, time, beat)
+      calls[#calls + 1] = { step = step, time = time, beat = beat, now = c:getBeat() }
+      c:at(beat, { module = "G", note = "C4", track = 4, durationBeats = 0.2 })
+    end)
+    check("everyAhead returns a handle", type(h) == "table")
+    local dt = 1 / 60
+    local function frame() c:update(dt); sunvox.update(dt); render(dt) end
+    frame()
+    check("everyAhead fires step 1 on the first update (beat 0 is inside the window)", #calls == 1 and calls[1].step == 1 and calls[1].beat == 0,
+      #calls)
+    local stamped = false
+    for _, s in ipairs(c._stamps) do if math.abs(s.time - 0) < 1e-9 then stamped = true end end
+    check("the note queued by the hook is stamped in the same update", stamped)
+    for _ = 1, 40 do frame() end
+    local early = #calls >= 3
+    for i = 1, #calls do
+      if calls[i].step ~= i or math.abs(calls[i].beat - (i - 1) * 0.5) > 1e-9 then early = false end
+      if i > 1 and calls[i].now > calls[i].beat + 1e-9 then early = false end   -- step 1 (beat 0) is already due at start
+      if calls[i].beat - calls[i].now > 0.1 * 2 + 0.05 then early = false end
+    end
+    check("everyAhead fires each 1/8 step once, in order, at most one lookahead before its beat", early and #calls >= 3, #calls)
+    local allStamped = true
+    for i = 0, 2 do
+      local f = false
+      for _, s in ipairs(c._stamps) do if math.abs(s.time - i * 0.25) < 1e-9 then f = true end end
+      allStamped = allStamped and f
+    end
+    check("each step's note was stamped at its own time", allStamped)
+    check("cancel stops the repeat", c:cancel(h) == true)
+    local n = #calls
+    for _ = 1, 60 do frame() end
+    check("no more hook calls after cancel", #calls == n, #calls - n)
+    rejects("everyAhead with a table action errors at the caller", "fn must be a function", function() local x = c:everyAhead("beat", {}) end)
+    rejects("everyAhead bad subdivision errors at the caller", "subdivision", function() local x = c:everyAhead("8n", function() end) end)
+    local late = {}
+    c:every("1/8", function(step, time) late[#late + 1] = { time = time, now = c.seconds } end)
+    for _ = 1, 60 do frame() end
+    check("plain every(fn) still fires at frame time", #late > 0 and late[1].now >= late[1].time - 1e-9)
+    c:stop()
+    p:close()
+  end
+
+  section("D0b: beat and subdivision durations")
+  do
+    local function offDelay(bpm, action)
+      local p = genProject()
+      local c = clock.new(p, { bpm = bpm, lookahead = 0 })
+      c:start()
+      action.module, action.note, action.track = "G", "C4", 3
+      c:at(1, action)
+      local onSeen, onT, offT
+      for _ = 1, 400 do
+        c:update(0.005); sunvox.update(0.005); render(0.005)
+        if not onSeen and p._tracks[3] then onSeen, onT = true, c.seconds end
+        if onSeen and not p._tracks[3] then offT = c.seconds; break end
+      end
+      c:stop(); p:close()
+      return onT and offT and (offT - onT) or nil
+    end
+    local d
+    d = offDelay(120, { durationBeats = 0.5 })
+    check("durationBeats = 0.5 at 120 BPM lasts about 0.25 s", d and math.abs(d - 0.25) < 0.02, d)
+    d = offDelay(60, { durationBeats = 0.5 })
+    check("durationBeats = 0.5 at 60 BPM lasts about 0.5 s", d and math.abs(d - 0.5) < 0.02, d)
+    d = offDelay(120, { duration = "1/8" })
+    check("duration = '1/8' at 120 BPM lasts about 0.25 s", d and math.abs(d - 0.25) < 0.02, d)
+    d = offDelay(60, { duration = "1/16" })
+    check("duration = '1/16' at 60 BPM lasts about 0.25 s", d and math.abs(d - 0.25) < 0.02, d)
+    d = offDelay(120, { duration = "beat" })
+    check("duration = 'beat' at 120 BPM lasts about 0.5 s", d and math.abs(d - 0.5) < 0.02, d)
+    d = offDelay(120, { duration = 0.3 })
+    check("numeric duration stays seconds (0.3 s at 120 BPM)", d and math.abs(d - 0.3) < 0.02, d)
+    d = offDelay(60, { duration = 0.3 })
+    check("numeric duration stays seconds (0.3 s at 60 BPM)", d and math.abs(d - 0.3) < 0.02, d)
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120 })
+    rejects("duration and durationBeats together error at the caller", "not both", function() local x = c:at(0, { module = "G", note = "C4", duration = 0.2, durationBeats = 1 }) end)
+    rejects("negative durationBeats errors at the caller", "durationBeats", function() local x = c:every("beat", { module = "G", note = "C4", durationBeats = -1 }) end)
+    rejects("unknown subdivision duration errors at the caller", "bad subdivision", function() local x = c:quantize("beat", { module = "G", note = "C4", duration = "8n" }) end)
+    rejects("duration table errors at the caller", "duration", function() local x = c:at(0, { module = "G", note = "C4", duration = {} }) end)
+    p:close()
+  end
+
+  section("D0b: clock:quantize without action (r), closed project (H4)")
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    check("quantize('bar') at beat 0 returns 0", c:quantize("bar") == 0, c:quantize("bar"))
+    for _ = 1, 15 do c:update(0.01); render(0.01) end
+    local q = c:quantize("1/4")
+    check("quantize('1/4') with no action returns the next beat boundary", q == 1, q)
+    check("quantize('1/16') with no action returns the next 16th", math.abs(c:quantize("1/16") - 0.5) < 1e-9, c:quantize("1/16"))
+    check("quantize with no action schedules nothing", #c.events == 0, #c.events)
+    local hh = c:quantize("beat", { module = "G", note = "C4" })
+    check("quantize with an action still returns a handle", type(hh) == "table")
+    rejects("quantize bad subdivision errors at the caller", "subdivision", function() local x = c:quantize("8n") end)
+    c:stop()
+    p:close()
+    local ok, err = c:update(0.01)
+    check("H4: update on a closed project returns nil, 'clock: project is closed'", ok == nil and err == "clock: project is closed", tostring(err))
+    local p2 = genProject()
+    local c2 = clock.new(p2, { bpm = 120 })
+    c2:start()
+    local fired = 0
+    c2:at(0.05, function() fired = fired + 1 end)
+    c2:at(0.05, { module = "G", note = "C4", track = 2 })
+    p2:close()
+    ok, err = c2:update(0.1)
+    check("H4: running clock on a closed project returns nil, err", ok == nil and err == "clock: project is closed", tostring(err))
+    check("H4: plain function callbacks still run on a closed project", fired == 1, fired)
+  end
 end
 
 function T.finish(ctx)
