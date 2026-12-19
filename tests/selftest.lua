@@ -2351,6 +2351,311 @@ function T.gardenSmoke()
   sunvox.new = origNew
 end
 
+-- D0: sunvox/output.lua, in its own function (T.run is close to LuaJIT's 200-local limit).
+local outputMod
+function T.outputTests()
+  local output = outputMod
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)   -- not a tail call, so the caller's frame stays
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+
+  -- fake LÖVE source and SoundData: deterministic, no audio device
+  local function fakeSoundData(n)
+    local mem = ffi.new("int16_t[?]", math.max(n, 1) * 2)
+    return { mem = mem, frames = n, getFFIPointer = function() return mem end }
+  end
+  local function fakeSource(capacity)
+    local s = { capacity = capacity, queued = {}, playing = false, stopped = false, released = false, refuse = false }
+    function s:getFreeBufferCount() return self.capacity - #self.queued end
+    function s:queue(sd) if self.refuse or #self.queued >= self.capacity then return false end self.queued[#self.queued + 1] = sd; return true end
+    function s:play() self.playing = true; return true end
+    function s:pause() self.playing = false end
+    function s:stop() self.playing = false; self.queued = {}; self.stopped = true end
+    function s:release() self.released = true end
+    function s:isPlaying() return self.playing end
+    function s:consume(k) for _ = 1, math.min(k, #self.queued) do table.remove(self.queued, 1) end end   -- the device plays k blocks
+    return s
+  end
+  local function newOut(opts, src)
+    opts = opts or {}
+    src = src or fakeSource(opts.buffers or 7)
+    opts._source, opts._newSoundData = src, fakeSoundData
+    local o, err = output.new(opts)
+    return o, err, src
+  end
+  local function copy(sd, n) local t = {}; for i = 0, n * 2 - 1 do t[i] = sd.mem[i] end; return t end
+
+  section("D0: output loading and arguments")
+  check("output.lua loads", type(output) == "table" and type(output.new) == "function")
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    local v = loadStrict("sunvox/output.lua", "lib.sunvox.output")
+    check("vendored output attaches to the parent module, no globals", type(v) == "table" and type(v.new) == "function"
+      and #violations == 0, table.concat(violations, "; "))
+    package.loaded["lib.sunvox"] = nil
+  end
+  sunvox.deinit()
+  check("output.new starts an offline engine when none runs", (function()
+    local o = newOut()
+    local ok = o ~= nil and sunvox.isInitialized() and sunvox.isOffline() and o:getSampleRate() == 48000
+    if o then o:close() end
+    sunvox.deinit()
+    return ok
+  end)())
+  do
+    local o = newOut{ sampleRate = 44100 }
+    check("output.new{sampleRate = 44100} starts the engine at 44100", o ~= nil and sunvox.getSampleRate() == 44100 and o:getSampleRate() == 44100)
+    if o then o:close() end
+    sunvox.deinit()
+  end
+  check("sunvox.init{offline = true} for the D0 tests", sunvox.init{ offline = true } == true)
+  do
+    local o = newOut()
+    check("defaults: 44100 (running engine), block 480, 7 buffers, gain 1, limiter off",
+      o and o:getSampleRate() == 44100 and o:getBlockSize() == 480 and o:getBufferCount() == 7 and o:getGain() == 1 and o:getLimiter() == false)
+    if o then o:close() end
+    local o2, e2 = newOut{ sampleRate = 48000 }
+    check("sampleRate that disagrees with the running offline engine returns nil, err", o2 == nil and tostring(e2):find("does not match", 1, true) ~= nil, e2)
+    local o3 = newOut{ sampleRate = 44100 }
+    check("sampleRate that matches the running engine is accepted", o3 ~= nil)
+    if o3 then o3:close() end
+  end
+  rejects("output.new with non-table opts errors at the caller", "opts must be a table", function() local x = output.new(5); return x end)
+  rejects("output.new block 0 errors at the caller", "block", function() local x = output.new{ block = 0, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new block 1.5 errors at the caller", "block", function() local x = output.new{ block = 1.5, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new buffers 1 errors at the caller", "buffers", function() local x = output.new{ buffers = 1, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new gain -1 errors at the caller", "gain", function() local x = output.new{ gain = -1, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new gain NaN errors at the caller", "gain", function() local x = output.new{ gain = 0 / 0, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new limiter 1 errors at the caller", "limiter", function() local x = output.new{ limiter = 1, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new sampleRate 'fast' errors at the caller", "sampleRate", function() local x = output.new{ sampleRate = "fast", _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  rejects("output.new onBlock 3 errors at the caller", "onBlock", function() local x = output.new{ onBlock = 3, _source = fakeSource(7), _newSoundData = fakeSoundData }; return x end)
+  do
+    local o = newOut()
+    rejects("out:setGain(-0.5) errors at the caller", "gain", function() local x = o:setGain(-0.5); return x end)
+    rejects("out:setLimiter('yes') errors at the caller", "true or false", function() local x = o:setLimiter("yes"); return x end)
+    rejects("out:onBlock('x') errors at the caller", "callback", function() local x = o:onBlock("x"); return x end)
+    rejects("out:tap(3) errors at the caller", "callback", function() local x = o:tap(3); return x end)
+    o:close()
+  end
+  do
+    -- the repo's conf.lua turns love.audio and love.sound off, so the real modules are absent here
+    local o, e = output.new{}
+    check("without love.audio/love.sound and no test source, output.new returns nil, err",
+      (love.sound ~= nil) or (o == nil and tostring(e):find("love.sound", 1, true) ~= nil), tostring(e) .. " love.sound=" .. tostring(love.sound))
+    if o then o:close() end
+    local o2, e2 = output.new{ _newSoundData = fakeSoundData }
+    check("without love.audio and no test source, output.new returns nil, err",
+      (love.audio ~= nil) or (o2 == nil and tostring(e2):find("love.audio", 1, true) ~= nil), tostring(e2))
+    if o2 then o2:close() end
+  end
+  sunvox.deinit()
+  check("real-time init for the D0 rejection test", true)
+  do
+    local ok = sunvox.init{}
+    if ok and not sunvox.isOffline() then
+      local o, e = newOut()
+      check("output.new with a real-time engine returns nil, err", o == nil and tostring(e):find("real-time", 1, true) ~= nil, e)
+      sunvox.deinit()
+    else
+      check("output.new with a real-time engine returns nil, err (skipped: no audio device)", true, tostring(ok))
+      if ok then sunvox.deinit() end
+    end
+  end
+  check("offline init again", sunvox.init{ offline = true } == true)
+
+  section("D0: conversion, gain, limiter")
+  -- a fake render: replace sunvox.render for these checks
+  local realRender = sunvox.render
+  local pattern
+  sunvox.render = function(frames)
+    local buf = ffi.new("float[?]", frames * 2)
+    for i = 0, frames * 2 - 1 do buf[i] = pattern(i) end
+    return buf, true
+  end
+  local function renderInto(opts, pat)
+    pattern = pat
+    local o, _, src = newOut(opts)
+    local tapped
+    o:tap(function(ptr, frames, sd) tapped = { copy(sd, frames), frames, sd } end)
+    o:update()
+    return o, src, tapped
+  end
+  do
+    local o, _, t = renderInto({}, function() return 0 end)
+    local zero = true
+    for i = 0, 959 do if t[1][i] ~= 0 then zero = false end end
+    check("silence stays silence", zero)
+    check("tap receives frames and the SoundData", t[2] == 480 and t[3] ~= nil)
+    o:close()
+    o, _, t = renderInto({}, function(i) return i % 2 == 0 and 0.5 or -0.25 end)
+    check("float 0.5 -> 16384, -0.25 -> -8192 (polarity kept)", t[1][0] == 16384 and t[1][1] == -8192, t[1][0] .. ", " .. t[1][1])
+    check("full scale 1.0 maps to 32767", (function()
+      local p, _, tt = renderInto({}, function() return 1 end)
+      local r = tt[1][0] == 32767
+      local p2, _, tt2 = renderInto({}, function() return -1 end)
+      r = r and tt2[1][0] == -32767
+      p:close(); p2:close()
+      return r
+    end)())
+    o:close()
+    o, _, t = renderInto({}, function(i) return i % 2 == 0 and 3.0 or -2.5 end)
+    check("without limiter, |v| > 1 is clamped, never wrapped", t[1][0] == 32767 and t[1][1] == -32767, t[1][0] .. ", " .. t[1][1])
+    o:close()
+    o, _, t = renderInto({}, function(i) local k = i % 4; return k == 0 and 0 / 0 or k == 1 and math.huge or k == 2 and -math.huge or 0.1 end)
+    check("NaN -> 0, +inf -> 32767, -inf -> -32767", t[1][0] == 0 and t[1][1] == 32767 and t[1][2] == -32767, t[1][0] .. ", " .. t[1][1] .. ", " .. t[1][2])
+    o:close()
+    o, src, t = renderInto({ gain = 0.5 }, function() return 0.5 end)
+    check("gain 0.5 halves the sample (0.25 -> 8192)", t[1][0] == 8192, t[1][0])
+    o:setGain(2)
+    src:consume(7)
+    o:update()
+    check("setGain(2) doubles it (1.0 -> 32767)", o:getGain() == 2 and t[3].mem[0] == 32767, t[3].mem[0])
+    o:close()
+    o, _, t = renderInto({ limiter = true }, function() return 0.5 end)
+    check("limiter leaves |v| <= 0.77 untouched", t[1][0] == math.floor(0.5 * 32767 + 0.5), t[1][0])
+    o:close()
+    o, src, t = renderInto({ limiter = true }, function(i) return i % 2 == 0 and 1.5 or -1.5 end)
+    local a = 1.5 - 0.77
+    local want = math.floor((0.77 + 0.225 * a / (a + 0.225)) * 32767 + 0.5)
+    check("limiter soft-clips 1.5 to the knee curve, symmetrically", t[1][0] == want and t[1][1] == -want, t[1][0] .. ", " .. t[1][1] .. " want " .. want)
+    o:setLimiter(false)
+    src:consume(7)
+    o:update()
+    check("setLimiter(false) goes back to the hard clamp", o:getLimiter() == false and t[3].mem[0] == 32767, t[3].mem[0])
+    o:close()
+  end
+  sunvox.render = realRender
+
+  section("D0: AUDIO_INT16 offline render")
+  sunvox.deinit()
+  check("init offline with AUDIO_INT16", sunvox.init{ offline = true, flags = { "AUDIO_INT16" } } == true)
+  do
+    local saved = sunvox.render
+    sunvox.render = function(frames)
+      local buf = ffi.new("int16_t[?]", frames * 2)
+      for i = 0, frames * 2 - 1 do buf[i] = (i % 2 == 0) and 16384 or -8192 end
+      return buf, true
+    end
+    local o, _, src = newOut()
+    local got
+    o:tap(function(ptr) got = { ptr[0], ptr[1] } end)
+    local n = o:update()
+    check("int16 render is copied through (16384, -8192)", n == 7 and got and got[1] == 16384 and got[2] == -8192, got and (got[1] .. ", " .. got[2]))
+    o:close()
+    sunvox.render = saved
+  end
+  sunvox.deinit()
+  sunvox.init{ offline = true }
+
+  section("D0: queue, timing, pause, underruns")
+  do
+    local src = fakeSource(4)
+    local calls = {}
+    local o = newOut({ buffers = 4, block = 441, onBlock = function(dt, i) calls[#calls + 1] = { dt, i } end }, src)
+    check("fresh output: 4 free, depth 0, times 0", o:getFreeBuffers() == 4 and o:getQueueDepth() == 0 and o:getRenderTime() == 0 and o:getPlaybackTime() == 0)
+    local n = o:update()
+    check("first update fills all 4 slots and starts playback", n == 4 and #src.queued == 4 and src:isPlaying() and o:getUnderruns() == 0,
+      tostring(n) .. " blocks, " .. #src.queued .. " queued")
+    check("onBlock(blockSeconds, blockIndex) ran once per block, in order",
+      #calls == 4 and near(calls[1][1], 441 / 44100, 1e-12) and calls[1][2] == 1 and calls[4][2] == 4, #calls .. " calls")
+    check("queue depth 4, latency 4 * 441 / 44100, render time 0.04 s, playback time 0",
+      o:getQueueDepth() == 4 and o:getFreeBuffers() == 0 and near(o:getLatency(), 0.04, 1e-12) and near(o:getRenderTime(), 0.04, 1e-12) and o:getPlaybackTime() == 0)
+    check("a full queue renders nothing", o:update() == 0 and o:getUnderruns() == 0)
+    src:consume(2)
+    check("after 2 blocks played: depth 2, playback time 0.02 s", o:getQueueDepth() == 2 and near(o:getPlaybackTime(), 0.02, 1e-12), o:getPlaybackTime())
+    check("update refills the 2 free slots", o:update() == 2 and o:getQueueDepth() == 4 and calls[6][2] == 6)
+    check("getSource returns the source", o:getSource() == src)
+
+    -- pause / resume
+    check("pause returns true and pauses the source", o:pause() == true and o:isPaused() and not src:isPlaying())
+    check("paused update renders 0 and counts no underrun", o:update() == 0 and o:getUnderruns() == 0 and o:getQueueDepth() == 4)
+    check("resume returns true and restarts playback", o:resume() == true and not o:isPaused() and src:isPlaying())
+    src:consume(1)
+    check("update after resume refills without an underrun", o:update() == 1 and o:getUnderruns() == 0, o:getUnderruns())
+
+    -- underrun: the device ran dry
+    src:consume(4)
+    src.playing = false
+    local r = o:update()
+    check("source stopped after starting counts one underrun and restarts", o:getUnderruns() == 1 and r == 4 and src:isPlaying(), o:getUnderruns())
+    check("the next healthy update adds none", (src:consume(1)) == nil and o:update() == 1 and o:getUnderruns() == 1)
+
+    -- callbacks can be replaced and cleared
+    local seen = 0
+    o:onBlock(function() seen = seen + 1 end)
+    src:consume(2); o:update()
+    o:onBlock(nil)
+    src:consume(2); o:update()
+    check("onBlock can be replaced and cleared with nil", seen == 2, seen)
+    o:tap(nil)
+
+    -- queue refusal stops refilling
+    src:consume(4)
+    src.refuse = true
+    check("a refused queue stops refilling", o:update() == 0)
+    src.refuse = false
+
+    -- close
+    check("close returns true and stops/releases the source", o:close() == true and src.stopped and src.released and o:isClosed())
+    check("close is idempotent", o:close() == true)
+    local u, e = o:update()
+    check("update after close returns nil, err", u == nil and tostring(e):find("closed", 1, true) ~= nil, e)
+    check("pause/resume after close return nil, err", select(1, o:pause()) == nil and select(1, o:resume()) == nil)
+    check("queries after close are safe", o:getQueueDepth() == 0 and o:getFreeBuffers() == 0 and o:getSource() == nil)
+    check("close does not deinit SunVox", sunvox.isInitialized() and sunvox.isOffline())
+  end
+  do
+    local o = newOut()
+    o:update()
+    sunvox.deinit()
+    local u, e = o:update()
+    check("update after sunvox.deinit returns nil, err", u == nil and tostring(e):find("offline", 1, true) ~= nil, e)
+    o:close()
+    sunvox.init{ offline = true }
+  end
+
+  section("D0: clock + output render real audio")
+  do
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "G", type = "Generator" } }, routes = { { "G", "Output" } } })
+    p:ctl("G", "Volume", 100, { scaled = 0 })
+    local c = clock.new(p, { bpm = 120 })
+    c:start()
+    for b = 0, 15 do c:at(b * 0.5, { module = "G", note = 60, vel = 1, duration = 0.2 }) end
+    local src = fakeSource(7)
+    local o = newOut({ block = 441, buffers = 7 }, src)
+    local order, peak, blocks = {}, 0, 0
+    o:onBlock(function(dt)
+      order[#order + 1] = "clock"
+      c:update(dt)
+      sunvox.update(dt)
+    end)
+    o:tap(function(ptr, frames)
+      order[#order + 1] = "tap"
+      blocks = blocks + 1
+      for i = 0, frames * 2 - 1 do local a = math.abs(ptr[i]); if a > peak then peak = a end end
+    end)
+    local total = 0
+    for _ = 1, 200 do                      -- 200 frames of 1/60 s: the device plays about 1.67 blocks per frame
+      src:consume(math.floor(_ * 44100 / 60 / 441) - math.floor((_ - 1) * 44100 / 60 / 441))
+      total = total + (o:update() or 0)
+    end
+    local ordered = true
+    for i = 1, #order, 2 do if order[i] ~= "clock" or order[i + 1] ~= "tap" then ordered = false end end
+    check("clock driven from onBlock renders blocks through output", total > 100 and blocks == total, total .. " blocks")
+    check("onBlock runs before each block's tap", ordered and #order == 2 * blocks)
+    check("the Generator is heard in the queued int16 audio", peak > 1000, "peak " .. peak)
+    check("render time follows the rendered blocks", near(o:getRenderTime(), total * 441 / 44100, 1e-9))
+    o:close()
+    c:stop()
+    p:close()
+  end
+end
+
 -- Reliability PR (R4) regression tests, in their own function (T.run is close to LuaJIT's 200-local limit).
 function T.reliabilityTests(proj)
   local clock, rhythm, music, rng = clockMod, rhythmMod, musicMod, rngMod
@@ -2745,6 +3050,7 @@ function T.run(ctx)
   rngMod = loadStrict("sunvox/rng.lua", "sunvox.rng")
   unitsMod = loadStrict("sunvox/units.lua", "sunvox.units")
   snapshotMod = loadStrict("sunvox/snapshot.lua", "sunvox.snapshot")
+  outputMod = loadStrict("sunvox/output.lua", "sunvox.output")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -4241,6 +4547,8 @@ function T.run(ctx)
   local after, leaked = snapshotG(), {}
   for k in pairs(after) do if not before[k] then leaked[#leaked + 1] = tostring(k) end end
   check("_G has no new keys after exercising the whole API", #leaked == 0, table.concat(leaked, ","))
+
+  T.outputTests()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()

@@ -390,9 +390,37 @@ Text format, for `love.filesystem.write`: a header line `lovevox-snapshot 1`, th
 
 Example: `love examples/dial_bench` (Dial bench).
 
+### LÖVE output (D0)
+
+`sunvox/output.lua`, loaded with `require("sunvox.output")`. Optional: it renders SunVox offline and streams the audio into a LÖVE `QueueableSource`, so the sound goes through LÖVE's audio system (LÖVE volume, effects, recording taps). SunVox's own audio device stays the default. It needs `t.modules.audio = true` and `t.modules.sound = true` in `conf.lua`.
+
+```lua
+local output = require("sunvox.output")
+local out = assert(output.new{ sampleRate = 48000, block = 480, buffers = 7 })   -- starts an offline engine if none runs
+
+out:onBlock(function(dt, blockIndex)   -- before each 10 ms block: advance clocks in step with the rendered audio
+  clock:update(dt)
+  sunvox.update(dt)
+end)
+out:tap(function(samples, frames, soundData) end)   -- each finished block, int16 stereo, after gain and limiter
+
+function love.update(dt) out:update() end          -- fills every free queue slot, starts playback, counts underruns
+function love.quit() out:close(); sunvox.deinit() end
+```
+
+`output.new(opts)` returns `nil, err` if SunVox is running in real time, if `love.audio` or `love.sound` is off, or if the source cannot be created. If an offline engine is already running, its sample rate is used, and a different `opts.sampleRate` is an error. Options: `block` (frames per block, 480), `buffers` (queue slots, 7, at least 2), `gain` (1), `limiter` (false), `onBlock`, `tap`. Every block is converted to 16-bit stereo, because LÖVE cannot queue 32-bit stereo sources; float and `AUDIO_INT16` offline renders both work. Samples are multiplied by `gain`, optionally soft-clipped by the limiter (knee at 0.77), and always clamped to [-1, 1], so loud, infinite or NaN samples never wrap. `setGain`/`getGain` and `setLimiter`/`getLimiter` change them live.
+
+Queries: `getRenderTime()` (seconds rendered), `getPlaybackTime()` (estimated time heard now), `getLatency()` (seconds queued), `getQueueDepth()`, `getFreeBuffers()`, `getUnderruns()`, `getSource()`. `pause()` and `resume()` hold and continue playback; starting, pausing and resuming never count as underruns. `close()` stops and releases the source, is safe to call twice, and does not call `sunvox.deinit()`. The clock stays separate: drive it from `onBlock`.
+
+Example: `love examples/love_output` (LÖVE output).
+
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
+
+### LÖVE output (D0)
+
+`examples/love_output` plays a slow generative loop (bass, pad chords and a melody in D dorian) with an offline SunVox engine, `sunvox/clock.lua` and `sunvox/output.lua`. The HUD shows queue depth, latency, render and playback time, underruns, peak level and a scope. Keys: Space pause/resume, L limiter, Up/Down gain, Esc quit. From the repo root: `love examples/love_output`.
 
 ### Skipjack (example game)
 
@@ -452,7 +480,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `815 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `881 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,
