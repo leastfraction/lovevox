@@ -1607,12 +1607,18 @@ function Project:send(track, note, vel, module, ctl, ctlVal)
 end
 
 --- Bend a playing note (on `track`) to an exact frequency in Hz (NOTECMD_SET_PITCH). true, or nil + message.
+--- Only a note lovevox holds on that track (started with proj:note / noteFreq, not yet released) can be bent:
+--- otherwise nil, "bend: no note held on track N" and nothing is sent, because SET_PITCH on an idle track starts
+--- the module sounding. To bend notes played by a song's patterns, use proj:send.
 function Project:bend(track, hz, module)
   live(self)
   trackArg(track, "bend")
   positiveArg(hz, "bend", "hz")
   local rec = self._tracks[track]
-  local m = module ~= nil and self:module(module) or (rec and rec.module)
+  -- D0b: SET_PITCH on a track with no held note starts the module sounding, with no note-off to follow
+  -- (UpBeat's stuck scratch). Only bend a note lovevox holds.
+  if not rec then return nil, ("bend: no note held on track %d"):format(track) end
+  local m = module ~= nil and self:module(module) or rec.module
   local pitch = math.max(0, math.min(0x7800, math.floor(lib.freqToPitch(hz) + 0.5)))
   local rc = sv.sv_send_event(self.slot, track, lib.SET_PITCH, 0, m and (m + 1) or 0, 0, pitch)
   if rc ~= 0 then return nil, "sv_send_event (pitch bend) failed (" .. rc .. ")" end
@@ -1987,15 +1993,21 @@ function Project:disconnect(src, dst)
 end
 
 -- Controller values from a buildGraph spec. A refused write raises (buildGraph then rolls back).
-local function applyCtlMap(self, mod, map)
+local function applyCtlMap(self, mod, map, defaultScaled)
   if not map then return end
   for ctl, val in pairs(map) do
     local ok, err
     if type(val) == "table" then
       local v = val[1] or val.value or val.to
+      if val.scaled == nil and defaultScaled ~= nil then
+        local copy = {}
+        for k, x in pairs(val) do copy[k] = x end
+        copy.scaled = defaultScaled
+        val = copy
+      end
       ok, err = self:ctl(mod, ctl, v, val)
     else
-      ok, err = self:ctl(mod, ctl, val)
+      ok, err = self:ctl(mod, ctl, val, defaultScaled ~= nil and { scaled = defaultScaled } or nil)
     end
     if ok == nil then error(("buildGraph: %s.%s: %s"):format(tostring(mod), tostring(ctl), tostring(err)), 0) end
   end
@@ -2015,6 +2027,8 @@ end
 
 --- Build a whole synth graph in one call. Creates modules and wires them inside a single withLock,
 --- refreshes the name cache once, then applies controllers. Returns a map { [name] = moduleId }.
+--- scaled = "real" (or any scaled value proj:ctl accepts) sets the units of controller values that do not
+--- give their own scaled; a value's own scaled still wins. Default: 0..32768, as in proj:ctl.
 ---
 ---   proj:buildGraph({
 ---     modules = {
@@ -2032,6 +2046,10 @@ function Project:buildGraph(spec)
   if type(mods) ~= "table" then error("buildGraph: modules must be a list", 2) end
   if type(routes) ~= "table" then error("buildGraph: routes must be a list of { src, dst } pairs", 2) end
   if spec.ctls ~= nil and type(spec.ctls) ~= "table" then error("buildGraph: ctls must be a table", 2) end
+  local defaultScaled = spec.scaled
+  if defaultScaled ~= nil and not (defaultScaled == true or SCALED[defaultScaled] ~= nil) then
+    error("buildGraph: scaled must be 0 (real), 1 (0..32768, default) or 2 (display); got " .. tostring(defaultScaled), 2)
+  end
 
   -- 1. Validate everything that can be checked before the project is touched.
   local seen, existing = {}, {}
@@ -2132,18 +2150,24 @@ function Project:buildGraph(spec)
     end, 1)
     self:refresh()
     for _, m in ipairs(mods) do
-      if m.ctls then applyCtlMap(self, m.name, m.ctls) end
+      if m.ctls then applyCtlMap(self, m.name, m.ctls, defaultScaled) end
     end
     local extra = spec.ctls
     if type(extra) == "table" then
       if extra[1] then
         for _, item in ipairs(extra) do
           local v = item.value or item.to or item[3]
+          if item.scaled == nil and defaultScaled ~= nil then
+            local copy = {}
+            for k, x in pairs(item) do copy[k] = x end
+            copy.scaled = defaultScaled
+            item = copy
+          end
           local cok, cerr = self:ctl(item.module or item[1], item.ctl or item[2], v, item)
           if cok == nil then error("buildGraph: " .. tostring(cerr), 0) end
         end
       else
-        for mod, map in pairs(extra) do applyCtlMap(self, mod, map) end
+        for mod, map in pairs(extra) do applyCtlMap(self, mod, map, defaultScaled) end
       end
     end
   end)
@@ -2172,6 +2196,251 @@ function Project:buildGraph(spec)
   local note = ("buildGraph rolled back %d of %d module(s)"):format(removed, #created)
   if #cleanupFailed > 0 then note = note .. "; cleanup failed for " .. table.concat(cleanupFailed, ", ") end
   error(("%s (%s; rollback undoes the modules and links it added, not controller values)"):format(tostring(err), note), 2)
+end
+
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 10. Patterns (D0b). Thin wrappers over the sv_*pattern* calls, for building or exporting .sunvox songs.
+--    Pattern numbers are 0-based slot numbers; a slot is empty when it holds no pattern (lines == 0).
+--    Tracks and lines inside a pattern are 0-based, as in SunVox. Structural edits (new, clone, remove,
+--    rename, move, resize, mute) run under the slot lock.
+-- ---------------------------------------------------------------------------------------------------------
+local PATTERN_NOTE_OFF = 128
+
+-- A pattern number that holds a pattern. Bad numbers and empty slots are programmer mistakes: error().
+local function patternArg(self, pat, fn)
+  local slot = live(self)
+  intArg(pat, fn, "pattern", 0, nil, 4)                   -- through patternArg: blame the public caller's line
+  if pat >= sv.sv_get_number_of_patterns(slot) or sv.sv_get_pattern_lines(slot, pat) <= 0 then
+    error(("%s: pattern %s is empty or does not exist (a slot holds a pattern when its line count is > 0)"):format(fn, tostring(pat)), 3)
+  end
+  return slot
+end
+
+local function patternInt(v, fn, name, lo, hi)
+  intArg(v, fn, name, lo, hi, 4)                       -- through patternInt: blame the public caller's line
+  return v
+end
+
+--- Create a pattern. proj:newPattern{ tracks = 4, lines = 32, x = 0, y = 0, name = "...", iconSeed = 0 }
+--- or proj:newPattern(tracks, lines[, opts]) with the same opts (tracks/lines in opts are ignored then).
+--- tracks defaults to 4, lines to 32. Returns the new pattern number, or nil, err if the lock or the engine fails.
+function Project:newPattern(tracks, lines, opts)
+  live(self)
+  if type(tracks) == "table" and lines == nil then tracks, lines, opts = nil, nil, tracks end
+  if opts ~= nil and type(opts) ~= "table" then error("newPattern: opts must be a table", 2) end
+  opts = opts or {}
+  tracks = tracks or opts.tracks or 4
+  lines = lines or opts.lines or 32
+  patternInt(tracks, "newPattern", "tracks", 1)
+  patternInt(lines, "newPattern", "lines", 1)
+  local x, y = opts.x or 0, opts.y or 0
+  patternInt(x, "newPattern", "x"); patternInt(y, "newPattern", "y")
+  local seed = opts.iconSeed or 0
+  patternInt(seed, "newPattern", "iconSeed")
+  if opts.name ~= nil and type(opts.name) ~= "string" then error("newPattern: name must be a string", 2) end
+  local id, err = self:withLock(function()
+    return sv.sv_new_pattern(self.slot, -1, x, y, tracks, lines, seed, opts.name)
+  end)
+  if id == nil and err then return nil, err end
+  if id < 0 then return nil, "sv_new_pattern failed (" .. tostring(id) .. ")" end
+  return id
+end
+
+--- Copy pattern `pat` to a new pattern at x, y (default 0, 0). Returns the new pattern number, or nil, err.
+function Project:clonePattern(pat, x, y)
+  patternArg(self, pat, "clonePattern")
+  x, y = x or 0, y or 0
+  patternInt(x, "clonePattern", "x"); patternInt(y, "clonePattern", "y")
+  local id, err = self:withLock(function()
+    if sv.sv_get_pattern_lines(self.slot, pat) <= 0 then return -1 end
+    return sv.sv_new_pattern(self.slot, pat, x, y, 0, 0, 0, nil)
+  end)
+  if id == nil and err then return nil, err end
+  if id < 0 then return nil, "sv_new_pattern (clone) failed (" .. tostring(id) .. ")" end
+  return id
+end
+
+--- Remove a pattern. true, or nil, err.
+function Project:removePattern(pat)
+  patternArg(self, pat, "removePattern")
+  local rc, err = self:withLock(function() return sv.sv_remove_pattern(self.slot, pat) end)
+  if rc == nil and err then return nil, err end
+  if rc ~= 0 then return nil, "sv_remove_pattern failed (" .. tostring(rc) .. ")" end
+  return true
+end
+
+--- Number of pattern slots, empty ones included.
+function Project:patternCount()
+  return sv.sv_get_number_of_patterns(live(self))
+end
+
+--- Pattern number with this name, or nil if none has it.
+function Project:findPattern(name)
+  local slot = live(self)
+  if type(name) ~= "string" then error("findPattern: name must be a string, got " .. type(name), 2) end
+  local id = sv.sv_find_pattern(slot, name)
+  if id < 0 then return nil end
+  return id
+end
+
+--- { id, name, x, y, tracks, lines, muted } for a pattern.
+function Project:patternInfo(pat)
+  local slot = patternArg(self, pat, "patternInfo")
+  local muted, err = self:withLock(function() return sv.sv_pattern_mute(slot, pat, -1) end)   -- -1: query only
+  if muted == nil and err then return nil, err end
+  return {
+    id = pat,
+    name = str(sv.sv_get_pattern_name(slot, pat)),
+    x = sv.sv_get_pattern_x(slot, pat),
+    y = sv.sv_get_pattern_y(slot, pat),
+    tracks = sv.sv_get_pattern_tracks(slot, pat),
+    lines = sv.sv_get_pattern_lines(slot, pat),
+    muted = muted == 1,
+  }
+end
+
+local function patternEdit(self, pat, fn, call)
+  patternArg(self, pat, fn)
+  local rc, err = self:withLock(function() return call(self.slot) end)
+  if rc == nil and err then return nil, err end
+  if rc < 0 then return nil, fn .. " failed (" .. tostring(rc) .. ")" end
+  return true
+end
+
+--- Rename a pattern. true, or nil, err.
+function Project:setPatternName(pat, name)
+  if type(name) ~= "string" then error("setPatternName: name must be a string, got " .. type(name), 2) end
+  return patternEdit(self, pat, "setPatternName", function(slot) return sv.sv_set_pattern_name(slot, pat, name) end)
+end
+
+--- Move a pattern on the timeline. true, or nil, err.
+function Project:setPatternXY(pat, x, y)
+  patternInt(x, "setPatternXY", "x"); patternInt(y, "setPatternXY", "y")
+  return patternEdit(self, pat, "setPatternXY", function(slot) return sv.sv_set_pattern_xy(slot, pat, x, y) end)
+end
+
+--- Resize a pattern. SunVox only grows patterns: a smaller tracks or lines value leaves that side as it is.
+--- Returns the resulting tracks, lines, or nil, err.
+function Project:setPatternSize(pat, tracks, lines)
+  patternArg(self, pat, "setPatternSize")
+  patternInt(tracks, "setPatternSize", "tracks", 1)
+  patternInt(lines, "setPatternSize", "lines", 1)
+  local rc, err = self:withLock(function() return sv.sv_set_pattern_size(self.slot, pat, tracks, lines) end)
+  if rc == nil and err then return nil, err end
+  if rc < 0 then return nil, "sv_set_pattern_size failed (" .. tostring(rc) .. ")" end
+  return sv.sv_get_pattern_tracks(self.slot, pat), sv.sv_get_pattern_lines(self.slot, pat)
+end
+
+--- Mute (true) or unmute (false) a pattern. Returns the previous state (true = was muted), or nil, err.
+function Project:mutePattern(pat, mute)
+  if mute == nil then mute = true end
+  if type(mute) ~= "boolean" then error("mutePattern: mute must be true or false, got " .. type(mute), 2) end
+  patternArg(self, pat, "mutePattern")
+  local prev, err = self:withLock(function() return sv.sv_pattern_mute(self.slot, pat, mute and 1 or 0) end)
+  if prev == nil and err then return nil, err end
+  if prev < 0 then return nil, "sv_pattern_mute failed (" .. tostring(prev) .. ")" end
+  return prev == 1
+end
+
+-- Cell coordinates inside a pattern.
+local function cellArgs(self, pat, track, line, fn)
+  local slot = patternArg(self, pat, fn)
+  patternInt(track, fn, "track", 0)
+  patternInt(line, fn, "line", 0)
+  if track >= sv.sv_get_pattern_tracks(slot, pat) or line >= sv.sv_get_pattern_lines(slot, pat) then
+    error(("%s: cell track %d, line %d is outside pattern %d (%d tracks x %d lines)"):format(
+      fn, track, line, pat, sv.sv_get_pattern_tracks(slot, pat), sv.sv_get_pattern_lines(slot, pat)), 3)
+  end
+  return slot
+end
+
+local PATTERN_EVENT_KEYS = { note = true, vel = true, module = true, ctl = true, ctlVal = true }
+
+--- Write a pattern cell. ev = { note, vel, module, ctl, ctlVal }; a field left out (nil) stays unchanged.
+--- note: "C5" / 1..127, 0 to clear, 128 or "off" for a note-off, 129..255 for a note command.
+--- vel: 0..129 (SunVox's pattern velocity; 0 = default). module: a name or 0-based id (Output = 0), or false to
+--- clear it. ctl: 0..65535 (0xCCEE), ctlVal: 0..65535 (0xXXYY). true, or nil, err.
+function Project:setPatternEvent(pat, track, line, ev)
+  local slot = cellArgs(self, pat, track, line, "setPatternEvent")
+  if type(ev) ~= "table" then error("setPatternEvent: ev must be a table { note, vel, module, ctl, ctlVal }", 2) end
+  for k in pairs(ev) do
+    if not PATTERN_EVENT_KEYS[k] then
+      error("setPatternEvent: unknown event key '" .. tostring(k) .. "'. Valid keys: ctl, ctlVal, module, note, vel", 2)
+    end
+  end
+  local nn, vv, mm, cc, xx = -1, -1, -1, -1, -1
+  if ev.note ~= nil then
+    if ev.note == "off" then nn = PATTERN_NOTE_OFF
+    elseif type(ev.note) == "number" and ev.note == math.floor(ev.note) and (ev.note == 0 or ev.note >= 128 and ev.note <= 255) then
+      nn = ev.note
+    else nn = lib.noteNumber(ev.note) end
+  end
+  if ev.vel ~= nil then vv = patternInt(ev.vel, "setPatternEvent", "vel", 0, 129) end
+  if ev.module ~= nil then
+    if ev.module == false then mm = 0
+    else
+      local ok, m = pcall(self.module, self, ev.module)
+      if not ok then error((tostring(m):gsub("^.-:%d+: ", "")), 2) end
+      mm = m + 1
+    end
+  end
+  if ev.ctl ~= nil then cc = patternInt(ev.ctl, "setPatternEvent", "ctl", 0, 0xFFFF) end
+  if ev.ctlVal ~= nil then xx = patternInt(ev.ctlVal, "setPatternEvent", "ctlVal", 0, 0xFFFF) end
+  local rc = sv.sv_set_pattern_event(slot, pat, track, line, nn, vv, mm, cc, xx)
+  if rc ~= 0 then return nil, "sv_set_pattern_event failed (" .. tostring(rc) .. ")" end
+  return true
+end
+
+--- Read a pattern cell: { note, vel, module, ctl, ctlVal }. module is the 0-based module id, or nil when the
+--- cell names no module.
+function Project:getPatternEvent(pat, track, line)
+  local slot = cellArgs(self, pat, track, line, "getPatternEvent")
+  local mm = sv.sv_get_pattern_event(slot, pat, track, line, 2)
+  return {
+    note = sv.sv_get_pattern_event(slot, pat, track, line, 0),
+    vel = sv.sv_get_pattern_event(slot, pat, track, line, 1),
+    module = mm > 0 and (mm - 1) or nil,
+    ctl = sv.sv_get_pattern_event(slot, pat, track, line, 3),
+    ctlVal = sv.sv_get_pattern_event(slot, pat, track, line, 4),
+  }
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Scope (D0b): the waveform a module last produced.
+-- ---------------------------------------------------------------------------------------------------------
+local scopeBuf, scopeCap = nil, 0
+
+--- Waveform of a module's output, as SunVox last rendered it. samples: how many to read (default 256).
+--- channel: 0 = left (default), 1 = right. buf: an int16_t buffer of at least `samples` to fill; without it a
+--- shared buffer is used, which the next scope() call overwrites. Returns buf, n (n = samples written, which can
+--- be fewer than asked, or 0), or nil, err.
+function Project:scope(module, samples, channel, buf)
+  local slot = live(self)
+  local okm, m = pcall(self.module, self, module)
+  if not okm then error((tostring(m):gsub("^.-:%d+: ", "")), 2) end
+  samples = samples or 256
+  intArg(samples, "scope", "samples", 1)
+  channel = channel or 0
+  intArg(channel, "scope", "channel", 0, 1)
+  if buf ~= nil then
+    -- LuaJIT: ffi.istype("int16_t*", vla) is false, so check the ctype name (short = int16_t)
+    local ct = type(buf) == "cdata" and tostring(ffi.typeof(buf)) or ""
+    if not (ct:sub(1, 13) == "ctype<short [" or ct == "ctype<short *>") then
+      error("scope: buf must be an int16_t array (ffi.new('int16_t[?]', samples)), got " .. type(buf), 2)
+    end
+    if ffi.sizeof(buf) < samples * 2 then
+      error(("scope: buf holds %d bytes, less than %d samples x 2"):format(ffi.sizeof(buf), samples), 2)
+    end
+  else
+    if not scopeBuf or scopeCap < samples then
+      scopeCap = samples
+      scopeBuf = ffi.new("int16_t[?]", samples)
+    end
+    buf = scopeBuf
+  end
+  local n = tonumber(sv.sv_get_module_scope2(slot, m, channel, buf, samples))
+  return buf, n or 0
 end
 
 return lib

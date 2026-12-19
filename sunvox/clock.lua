@@ -186,22 +186,27 @@ local function badSubdivision(fn, sub)
   error(("%s: bad subdivision %s. Valid: %s"):format(fn, tostring(sub), SUBDIVISION_LIST), 4)
 end
 
-function Clock:_subdivisionBeats(sub, fn)
+-- Shared by Clock:_subdivisionBeats and beat-length durations.
+local function subdivisionBeats(self, sub, fn)
   if type(sub) == "number" then
     if not isFinite(sub) or sub <= 0 then badSubdivision(fn, sub) end
     return sub
   end
-  if sub == "bar" then return self.beatsPerBar end
+  if sub == "bar" then return self and self.beatsPerBar or 4 end
   if sub == "beat" then return 1 end
-  if sub == "line" then return 1 / self.lpb end
+  if sub == "line" then return self and 1 / self.lpb or 1 end
   if sub == "1/4" then return 1 end
   if sub == "1/8" then return 0.5 end
   if sub == "1/16" then return 0.25 end
   badSubdivision(fn, sub)
 end
 
+function Clock:_subdivisionBeats(sub, fn)
+  return subdivisionBeats(self, sub, fn)
+end
+
 local ACTION_KEYS = {
-  module = true, note = true, freq = true, vel = true, track = true, duration = true,
+  module = true, note = true, freq = true, vel = true, track = true, duration = true, durationBeats = true,
   ctl = true, value = true, to = true, scaled = true, off = true, fn = true,
 }
 
@@ -225,8 +230,21 @@ local function validateAction(action, fn)
   if needsModule and action.module == nil then
     error(fn .. ": action needs a module", 3)
   end
-  if action.duration ~= nil and (not isFinite(action.duration) or action.duration < 0) then
-    error(("%s: duration must be a finite number >= 0, got %s"):format(fn, tostring(action.duration)), 3)
+  if action.duration ~= nil and type(action.duration) ~= "string"
+      and (not isFinite(action.duration) or action.duration < 0) then
+    error(("%s: duration must be a finite number of seconds >= 0 or a subdivision name, got %s"):format(fn, tostring(action.duration)), 3)
+  end
+  if type(action.duration) == "string" then
+    local d = action.duration
+    if not (d == "bar" or d == "beat" or d == "line" or d == "1/4" or d == "1/8" or d == "1/16") then
+      error(("%s: bad subdivision %s. Valid: %s"):format(fn, d, SUBDIVISION_LIST), 3)
+    end
+  end
+  if action.durationBeats ~= nil and (not isFinite(action.durationBeats) or action.durationBeats < 0) then
+    error(("%s: durationBeats must be a finite number of beats >= 0, got %s"):format(fn, tostring(action.durationBeats)), 3)
+  end
+  if action.duration ~= nil and action.durationBeats ~= nil then
+    error(fn .. ": give duration (seconds) or durationBeats, not both", 3)
   end
   if action.freq ~= nil and (not isFinite(action.freq) or action.freq <= 0) then
     error(("%s: freq must be a finite number > 0 (Hz), got %s"):format(fn, tostring(action.freq)), 3)
@@ -387,15 +405,24 @@ function Clock:_flushOffs(match, before)
   return true
 end
 
+-- Seconds a note action lasts: duration (seconds, or a subdivision name) or durationBeats, at the current tempo.
+function Clock:_durationSeconds(action)
+  if action.durationBeats ~= nil then return clock.beatsToSeconds(action.durationBeats, self.bpm) end
+  if type(action.duration) == "string" then
+    return clock.beatsToSeconds(subdivisionBeats(self, action.duration, "clock action"), self.bpm)
+  end
+  return action.duration
+end
+
 function Clock:_armOff(ev)
   local action = ev.action
-  if type(action) ~= "table" or action.duration == nil then return end
+  if type(action) ~= "table" or (action.duration == nil and action.durationBeats == nil) then return end
   if not ev.firedTrack then return end
   self._id = self._id + 1
   local off = {
     id = self._id,
     kind = "off",
-    time = ev.time + action.duration,
+    time = ev.time + self:_durationSeconds(action),
     module = action.module,
     note = ev.firedNote,
     track = ev.firedTrack,
@@ -410,6 +437,10 @@ end
 
 function Clock:_due(ev)
   if ev.cancelled or ev.sent then return false end
+  if self._closed and not (type(ev.action) == "function" and ev.kind ~= "off") then return false end
+  if ev.kind == "ahead" then
+    return ev.time <= self.seconds + self.lookahead + 1e-12
+  end
   if ev.kind == "off" or type(ev.action) == "function" then
     return self.seconds + 1e-12 >= ev.time
   end
@@ -429,7 +460,10 @@ end
 
 function Clock:_fire(ev)
   local failed
-  if type(ev.action) == "function" then
+  if ev.kind == "ahead" then
+    ev.acted = true
+    ev.action(ev.step, ev.time, ev.beat)
+  elseif type(ev.action) == "function" then
     ev.acted = true
     ev.action(ev.step, ev.time)
   else
@@ -441,7 +475,7 @@ function Clock:_fire(ev)
     if not ok and not ev.acted then return nil, err end
     if not ok then failed = err end
   end
-  if ev.kind == "every" then
+  if ev.kind == "every" or ev.kind == "ahead" then
     ev.step = ev.step + 1
     ev.beat = ev.beat + ev.stepBeats
     ev.time = self:_secondsAt(ev.beat)
@@ -466,7 +500,7 @@ function Clock:_skipStale(ev)
   if ev.kind == "off" then return false end      -- a dropped note-off would leave its note stuck on
   if ev.time >= self.frameStart - 1e-9 then return false end
   if ev.releases and ev.kind ~= "every" then return false end   -- an explicit off= is never dropped either
-  if ev.kind == "every" then
+  if ev.kind == "every" or ev.kind == "ahead" then
     local guard = 0
     if ev.releases then
       -- skip to the last stale occurrence and fire that one late, so its off= still goes out once
@@ -503,7 +537,7 @@ function Clock:_dispatch()
         -- one that sent nothing stays queued and stops this update, to be retried next frame
         if not firstErr then firstErr = err end
         if not ev.sent and ev.kind ~= "every" and not ev.acted then break end
-        if ev.kind == "every" and not ev.acted then break end
+        if (ev.kind == "every" or ev.kind == "ahead") and not ev.acted then break end
       end
       n = n + 1
     end
@@ -537,16 +571,37 @@ function Clock:at(beat, action)
   })
 end
 
---- Schedule `action` on the next boundary of `subdivision` at or after now.
+--- Schedule `action` on the next boundary of `subdivision` at or after now. Without `action`, schedules
+--- nothing and returns that boundary beat.
 --- subdivision: "bar", "beat", "line", "1/4", "1/8", "1/16", or a number of beats.
 function Clock:quantize(subdivision, action)
-  validateAction(action, "clock:quantize")
+  if action ~= nil then validateAction(action, "clock:quantize") end
   local step = self:_subdivisionBeats(subdivision, "clock:quantize")
   local beatsNow = self:_beatsAt(self.seconds)
   local q = math.floor(beatsNow / step + 1e-9)
   local boundary = q * step
   if boundary < beatsNow - 1e-9 then boundary = (q + 1) * step end
+  if action == nil then return boundary end          -- (r): just the next boundary beat
   return self:at(boundary, action)
+end
+
+--- Repeat fn(step, time, beat) on every `subdivision`, starting at the next boundary at or after now, but
+--- fire it one lookahead window early, so notes fn queues with clock:at for that step are stamped and sent in
+--- the same update. step starts at 1. Cancel the returned handle to stop the repeat.
+function Clock:everyAhead(subdivision, fn)
+  if type(fn) ~= "function" then
+    error("clock:everyAhead(subdivision, fn): fn must be a function, got " .. type(fn), 2)
+  end
+  local step = self:_subdivisionBeats(subdivision, "clock:everyAhead")
+  local beatsNow = self:_beatsAt(self.seconds)
+  local q = math.floor(beatsNow / step + 1e-9)
+  local boundary = q * step
+  if boundary < beatsNow - 1e-9 then boundary = (q + 1) * step end
+  self._id = self._id + 1
+  return push(self, {
+    id = self._id, kind = "ahead", beat = boundary, stepBeats = step, time = self:_secondsAt(boundary),
+    action = fn, step = 1, cancelled = false, sent = false,
+  })
 end
 
 --- Repeat `action` on every `subdivision`. Functions are called as fn(step, time)
@@ -711,6 +766,7 @@ end
 --- Offline, the matching render is math.floor of the carried dt * sampleRate samples
 --- (the fraction carries to the next frame). Returns true, or nil, err if a send fails.
 function Clock:update(dt)
+  if self.project and self.project:isClosed() and not self.running then return nil, "clock: project is closed" end
   if not self.running then return true end
   if self._installed and (not self._tl or sunvox.getAudioTimeSource() ~= self._tl.fn) then
     local tl = self._tl
@@ -738,7 +794,12 @@ function Clock:update(dt)
   if self.tickSource or not self.offline then
     self.frameTicks = self:_readTicks()
   end
-  return self:_dispatch()
+  -- H4: a closed project cannot take engine events. Plain function callbacks still run; anything that would
+  -- reach the engine stays queued, and update says why.
+  self._closed = not self.project or self.project:isClosed()
+  local ok, err = self:_dispatch()
+  if self._closed then return nil, "clock: project is closed" end
+  return ok, err
 end
 
 --- clock.new(project, opts) -> clock.
