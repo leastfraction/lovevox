@@ -2354,7 +2354,7 @@ end
 -- D0: sunvox/output.lua, in its own function (T.run is close to LuaJIT's 200-local limit).
 local outputMod
 function T.outputTests()
-  local output = outputMod
+  local output, clock = outputMod, clockMod
   local function rejects(name, needle, fn, ...)
     local line = debug.getinfo(2, "l").currentline
     local ok, err = pcall(function(...) local x = fn(...); return x end, ...)   -- not a tail call, so the caller's frame stays
