@@ -85,12 +85,23 @@ function output.new(opts)
   local onBlock = callbackArg(fn .. ": onBlock", opts.onBlock, 3)
   local tap = callbackArg(fn .. ": tap", opts.tap, 3)
 
+  -- LÖVE audio dependencies first (LV19): a failed constructor must not start an engine
+  local sound = loveModule("sound")
+  if opts._newSoundData == nil and (not sound or not sound.newSoundData) then
+    return nil, fn .. ": love.sound is not available (set t.modules.sound = true in conf.lua)"
+  end
+  local audio = loveModule("audio")
+  if opts._source == nil and (not audio or not audio.newQueueableSource) then
+    return nil, fn .. ": love.audio is not available (set t.modules.audio = true in conf.lua)"
+  end
+
   -- engine
-  local rate
+  local rate, startedEngine
   if not sunvox.isInitialized() then
     rate = opts.sampleRate or 48000
     local ok, err = sunvox.init{ offline = true, freq = rate }
     if not ok then return nil, fn .. ": " .. tostring(err) end
+    startedEngine = true
   elseif not sunvox.isOffline() then
     return nil, fn .. ": SunVox is running in real-time mode; call sunvox.deinit() and let output start an offline engine, or init with offline = true"
   else
@@ -100,30 +111,25 @@ function output.new(opts)
     end
   end
 
-  -- LÖVE audio
+  local function unwind(msg)
+    if startedEngine then pcall(sunvox.deinit) end          -- undo only the engine this constructor started
+    return nil, msg
+  end
   local newSoundData = opts._newSoundData
   if newSoundData == nil then
-    local sound = loveModule("sound")
-    if not sound or not sound.newSoundData then
-      return nil, fn .. ": love.sound is not available (set t.modules.sound = true in conf.lua)"
-    end
     newSoundData = function(n, sr) return sound.newSoundData(n, sr, 16, 2) end
   end
   local source = opts._source
   if source == nil then
-    local audio = loveModule("audio")
-    if not audio or not audio.newQueueableSource then
-      return nil, fn .. ": love.audio is not available (set t.modules.audio = true in conf.lua)"
-    end
     local ok, s = pcall(audio.newQueueableSource, rate, 16, 2, buffers)
-    if not ok or not s then return nil, fn .. ": newQueueableSource failed: " .. tostring(s) end
+    if not ok or not s then return unwind(fn .. ": newQueueableSource failed: " .. tostring(s)) end
     source = s
   end
 
   local pool, ptrs = {}, {}
   for i = 1, buffers do
     local ok, sd = pcall(newSoundData, block, rate)
-    if not ok or not sd then return nil, fn .. ": could not create SoundData: " .. tostring(sd) end
+    if not ok or not sd then return unwind(fn .. ": could not create SoundData: " .. tostring(sd)) end
     pool[i] = sd
     ptrs[i] = ffi.cast("int16_t*", sd:getFFIPointer())
   end
@@ -132,6 +138,7 @@ function output.new(opts)
     rate = rate, block = block, buffers = buffers, gain = gain, limiter = opts.limiter == true,
     onBlockFn = onBlock, tapFn = tap, source = source, pool = pool, ptrs = ptrs, slot = 0,
     blockIndex = 0, renderedFrames = 0, underruns = 0, started = false, paused = false, closed = false,
+    generation = sunvox._generation and sunvox._generation() or nil,
     int16 = nil, renderCostMs = 0, peakRenderCostMs = 0,
   }, Output)
 end
@@ -140,6 +147,10 @@ local function alive(self, fn)
   if self.closed then return nil, fn .. ": output is closed" end
   if not sunvox.isInitialized() or not sunvox.isOffline() then
     return nil, fn .. ": SunVox is not running in offline mode (deinitialized?)"
+  end
+  -- LV19: an output belongs to the engine session it was created in, never to a later one
+  if self.generation ~= nil and sunvox._generation and sunvox._generation() ~= self.generation then
+    return nil, fn .. ": this output belongs to an earlier SunVox session (deinit/init since); create a new output"
   end
   return true
 end

@@ -179,8 +179,10 @@ local function currentReal(proj, module, i)
   if v == nil then return proj:getCtl(module, i.index, 0) end
   if scaled == 0 then return v end
   if scaled == 2 then return v - i.offset end
+  -- LV16: an enum stores its index as sent in every scaling mode; it is not a 0..32768 fraction
+  if i.type == "enum" then return v end
   if i.max == i.min then return i.min end
-  return i.min + v * (i.max - i.min) / 32768
+  return math.floor(i.min + v * (i.max - i.min) / 32768 + 0.5)
 end
 
 --- Read a controller in a human unit (rounded to the real step).
@@ -213,6 +215,7 @@ function units.rampCtl(proj, module, ctl, target, seconds, curve, unit)
       end
     end
     -- silent start or target: fall back to a linear ramp in real gain
+    curve = "linear"                                   -- LV16: "db" is not a ramp curve of proj:ctlRamp
   end
   return proj:ctlRamp(module, i.index, real, seconds, curve, { scaled = 0 })
 end

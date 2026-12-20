@@ -60,6 +60,7 @@ local clock = {
   TICKS_PER_BEAT = 24,          -- SunVox: one beat is 24 ticks; tpl is ticks per line
   DEFAULT_LOOKAHEAD = 0.1,
   MAX_EVENTS_PER_UPDATE = 64,
+  OFF_RETRY_CAP = 8,           -- refused clock note-offs are retried this many times, then dropped and reported
   -- Initial / fallback origin only. Offline start() without opts.ticks replaces
   -- this with the live wall tick plus 2^30 (~6 h). See the time-source note above.
   ORIGIN = 100000000,
@@ -288,9 +289,30 @@ function Clock:_tickFor(eventSeconds)
   return u32(self.origin + math.floor((sample + self.sampleOffset) * self.tps / self.sr + 1e-9))
 end
 
-function Clock:_withTimestamp(seconds, fn)
+-- Offline sample timeline: where this clock's event at `seconds` sits, in timeline samples.
+function Clock:_posFor(seconds)
+  local sample = math.floor(seconds * self.sr + 1e-9)
+  if sample < 0 then sample = 0 end
+  return sample + (self.sampleOffset or 0)
+end
+
+function Clock:_deferring()
+  return self.offline and not self.tickSource and sunvox._defer ~= nil
+end
+
+function Clock:_withTimestamp(seconds, fn, owner)
   local raw = sunvox.raw()
   local tick = tickArg(self:_tickFor(seconds))
+  if self:_deferring() then
+    if self._stamps then
+      self._stamps[#self._stamps + 1] = { time = seconds, tick = u32(self:_tickFor(seconds)) }
+    end
+    sunvox._defer.begin(self.project.slot, tick, self:_posFor(seconds), owner, self, owner and owner.occToken)
+    local ok, a, b = pcall(fn)
+    sunvox._defer.finish()
+    if not ok then error(a, 0) end
+    return a, b
+  end
   if self._stamps then
     self._stamps[#self._stamps + 1] = { time = seconds, tick = u32(self:_tickFor(seconds)) }
   end
@@ -319,12 +341,25 @@ function Clock:_playAction(ev)
     -- Only release the note instance this off belongs to. If a newer note has taken the track since
     -- (voice reuse), or the note was already released, the off is spent without touching the track.
     if ev.rec and self.project._tracks[ev.track] ~= ev.rec then return true end
-    ev.acted = true
-    return self:_withTimestamp(ev.time, function()
-      local n, e = self.project:noteOff(ev.module, nil, ev.track)
-      if n == nil then return nil, e end
-      return true
-    end)
+    -- LV06: a refused off is not a side effect; it stays owed and is retried on a later update
+    local ok, err
+    if ev.prerecorded then
+      -- already recorded with its stamp at arm time: release the Lua record only, send nothing new
+      -- LV06: unless the engine refused it and it is still owed (commit retries it on later updates)
+      if ev.commitRefused and not ev.committed and not ev.commitGaveUp then return true end
+      if self.project._tracks[ev.track] ~= nil and (ev.rec == nil or self.project._tracks[ev.track] == ev.rec) then
+        self.project._tracks[ev.track] = nil
+      end
+      ok = true
+    else
+      ok, err = self:_withTimestamp(ev.time, function()
+        local n, e = self.project:noteOff(ev.module, nil, ev.track)
+        if n == nil then return nil, e end
+        return true
+      end, ev)
+    end
+    if ok then ev.acted = true end
+    return ok, err
   end
   -- Pick the note's track now (as proj:note would) so pending note-offs on it can be flushed first.
   local track = action.track
@@ -384,7 +419,7 @@ function Clock:_playAction(ev)
     end
     return true
   end
-  return self:_withTimestamp(ev.time, go)
+  return self:_withTimestamp(ev.time, go, ev)
 end
 
 function Clock:_flushOffs(match, before)
@@ -398,9 +433,16 @@ function Clock:_flushOffs(match, before)
   if #list == 0 then return true end
   table.sort(list, function(a, b) if a.time ~= b.time then return a.time < b.time end return a.id < b.id end)
   for _, o in ipairs(list) do
-    local ok, err = self:_playAction(o)
-    if not ok then return nil, err end
-    o.sent = true
+    if o.prerecorded then
+      -- already recorded with its stamp: only release the Lua record, so the new note can take the track
+      local tr = self.project._tracks
+      if tr[o.track] ~= nil and (o.rec == nil or tr[o.track] == o.rec) then tr[o.track] = nil end
+      o.sent = true
+    else
+      local ok, err = self:_playAction(o)
+      if not ok then return nil, err end
+      o.sent = true
+    end
   end
   return true
 end
@@ -428,15 +470,35 @@ function Clock:_armOff(ev)
     track = ev.firedTrack,
     rec = ev.firedRec,                    -- the note instance (Project:note's record) this off may release
     parent = ev.id,
+    parentEv = ev,
+    token = ev.occToken,                  -- the note-on occurrence (offline: its commands may still wait in Lua)
     cancelled = false,
     sent = false,
   }
   ev.offId = off.id
   self.events[#self.events + 1] = off
+  -- LV01: offline, record the automatic note-off now, with its own stamp, so it waits in Lua next to the other
+  -- commands and reaches the engine in stamp order at its slice. Its Lua bookkeeping still happens when it is due.
+  if self:_deferring() and self.project and not self.project:isClosed() then
+    if not (off.rec and self.project._tracks[off.track] ~= off.rec) then
+      local proj = self.project
+      local m = proj:module(off.module)
+      local held = proj._tracks[off.track]
+      off.recorded = false
+      if self._stamps then
+        self._stamps[#self._stamps + 1] = { time = off.time, tick = u32(self:_tickFor(off.time)) }
+      end
+      sunvox._defer.begin(proj.slot, tickArg(self:_tickFor(off.time)), self:_posFor(off.time), off, self, off.token)
+      pcall(proj.noteOff, proj, m, nil, off.track)
+      sunvox._defer.finish()
+      if held and proj._tracks[off.track] == nil then proj._tracks[off.track] = held end   -- still sounding
+      off.prerecorded = off.recorded == true
+    end
+  end
 end
 
 function Clock:_due(ev)
-  if ev.cancelled or ev.sent then return false end
+  if ev.cancelled or ev.sent or ev.planned then return false end
   if self._closed and not (type(ev.action) == "function" and ev.kind ~= "off") then return false end
   if ev.kind == "ahead" then
     return ev.time <= self.seconds + self.lookahead + 1e-12
@@ -458,8 +520,24 @@ function Clock:_nextDue()
   return best
 end
 
+-- Mark a fired occurrence done: a repeat moves on to its next step, a one-shot is consumed. Offline, a one-shot
+-- whose commands are still recorded in Lua is "planned" instead: it stays listed (not due) until the render
+-- commits it, and it does not count as sent for anyone waiting on the note.
+function Clock:_complete(ev)
+  if ev.kind == "every" or ev.kind == "ahead" then
+    ev.step = ev.step + 1
+    ev.beat = ev.beat + ev.stepBeats
+    ev.time = self:_secondsAt(ev.beat)
+  elseif ev.recorded and not ev.committed then
+    ev.planned = true
+  else
+    ev.sent = true
+  end
+end
+
 function Clock:_fire(ev)
   local failed
+  ev.recorded = false
   if ev.kind == "ahead" then
     ev.acted = true
     ev.action(ev.step, ev.time, ev.beat)
@@ -468,20 +546,30 @@ function Clock:_fire(ev)
     ev.action(ev.step, ev.time)
   else
     ev.firedTrack, ev.firedNote, ev.firedRec = nil, nil, nil   -- a repeat's earlier occurrence must not arm this one
-    local ok, err = self:_playAction(ev)
+    ev.occToken = {}                      -- this occurrence's recorded/committed state (repeats reuse ev)
+    -- LV06: a callback or write that throws after a side effect must not replay the attack or the callback
+    local pok, ok, err = pcall(self._playAction, self, ev)
+    if not pok then
+      self:_armOff(ev)
+      if ev.acted then self:_complete(ev) end
+      error(ok, 0)
+    end
     self:_armOff(ev)                       -- a note that did start still gets its off, even if a later step failed
     -- Once any side effect has gone out the event counts as sent: it is never replayed. The error is still
     -- returned by update. If nothing went out, the event stays queued and is tried again next frame.
-    if not ok and not ev.acted then return nil, err end
+    if not ok and not ev.acted then
+      if ev.kind == "off" then
+        ev.offTries = (ev.offTries or 0) + 1
+        if ev.offTries >= clock.OFF_RETRY_CAP then
+          ev.sent = true
+          return nil, ("%s (gave up after %d refused attempts; the note may still sound)"):format(tostring(err), ev.offTries)
+        end
+      end
+      return nil, err
+    end
     if not ok then failed = err end
   end
-  if ev.kind == "every" or ev.kind == "ahead" then
-    ev.step = ev.step + 1
-    ev.beat = ev.beat + ev.stepBeats
-    ev.time = self:_secondsAt(ev.beat)
-  else
-    ev.sent = true
-  end
+  self:_complete(ev)
   if failed then return nil, failed end
   return true
 end
@@ -645,7 +733,16 @@ end
 -- Offline audio timeline shared by every running offline clock of this sunvox module. sunvox.setAudioTimeSource
 -- holds one function; the first clock to start installs it, later clocks join it (each keeps a sample offset
 -- from where it joined), and it is cleared only when the last of them stops, and only if it is still ours.
-local timeline
+local function timelineOf() return sunvox._clockTimeline end
+
+-- Release the timeline once no running clock uses it and no recorded command still waits for a slice.
+local function releaseTimeline(tl)
+  if not tl or next(tl.users) ~= nil then return end
+  if sunvox._defer and sunvox._defer.pending() > 0 then tl.held = true; return end
+  tl.held = false
+  if sunvox.getAudioTimeSource() == tl.fn then sunvox.setAudioTimeSource(nil) end
+  if sunvox._clockTimeline == tl then sunvox._clockTimeline = nil end
+end
 
 local function removeSource(self)
   if not self._installed then return end
@@ -653,16 +750,13 @@ local function removeSource(self)
   self._installed, self._tl = false, nil
   if not tl then return end
   tl.users[self] = nil
-  if next(tl.users) == nil then
-    if sunvox.getAudioTimeSource() == tl.fn then sunvox.setAudioTimeSource(nil) end
-    if timeline == tl then timeline = nil end
-  end
+  releaseTimeline(tl)
 end
 
 local function installSource(self)
   if not self.offline then return end
   removeSource(self)
-  local tl = timeline
+  local tl = timelineOf()
   if not tl or sunvox.getAudioTimeSource() ~= tl.fn then
     -- The old timeline is gone (sunvox.deinit cleared it, or someone installed another source): its clocks drop
     -- out. They stop, and start() puts them on the new timeline.
@@ -674,21 +768,40 @@ local function installSource(self)
     local wall = tonumber(sunvox.raw().sv_get_ticks()) or 0
     local origin = u32(wall + 2 ^ 30)
     if origin == 0 then origin = 1 end
-    tl = { origin = origin, samples = self.audioSamples, tps = self.tps, sr = self.sr, users = {} }
+    -- LV23: weak keys, so a clock (and its closed project) that the host dropped can be collected
+    tl = { origin = origin, samples = self.audioSamples, tps = self.tps, sr = self.sr,
+      users = setmetatable({}, { __mode = "k" }) }
     tl.fn = function(n)
       local tick = tl.origin + math.floor(tl.samples * tl.tps / tl.sr + 1e-12)
       tl.samples = tl.samples + n
       for c in pairs(tl.users) do c.audioSamples = c.audioSamples + n end
       return tickArg(tick)
     end
-    timeline = tl
+    sunvox._clockTimeline = tl
     sunvox.setAudioTimeSource(tl.fn)
   end
+  tl.held = false
   tl.users[self] = true
   self._tl = tl
   self.origin = tl.origin
   self.sampleOffset = tl.samples - self.audioSamples
   self._installed = true
+end
+
+if sunvox._defer then
+  sunvox._defer.hooks(function()
+    local tl = sunvox._clockTimeline
+    -- LV23: clocks the host dropped are collected out of the weak user set; release an abandoned timeline
+    if not tl or sunvox.getAudioTimeSource() ~= tl.fn then return nil end
+    return tl.samples
+  end, function()
+    local tl = sunvox._clockTimeline
+    if tl and tl.held then releaseTimeline(tl) end
+  end, function()
+    -- LV23: clocks the host dropped are collected out of the weak user set; release an abandoned timeline
+    local tl = sunvox._clockTimeline
+    if tl and next(tl.users) == nil and sunvox._defer.pending() == 0 then releaseTimeline(tl) end
+  end)
 end
 
 -- read-only telemetry (D5) -----------------------------------------------------------------------------------
@@ -749,9 +862,22 @@ function Clock:stop()
     for _, o in ipairs(offs) do
       if o.rec and self.project._tracks[o.track] ~= o.rec then
         o.sent = true                                   -- its note is gone or the track was reused: spent
+      elseif o.prerecorded and o.token and o.token.recorded and not o.token.committed then
+        -- the note-on has not reached the engine yet: neither will, so drop both recorded commands
+        sunvox._defer.drop(self, function(owner) return owner == o or owner == o.parentEv end)
+        if o.rec and self.project._tracks[o.track] == o.rec then self.project._tracks[o.track] = nil end
+        o.sent = true
       else
+        if o.prerecorded then sunvox._defer.drop(self, function(owner) return owner == o end) end
         local n, e = self.project:noteOff(o.module, nil, o.track)
-        if n == nil then firstErr = firstErr or e else o.sent = true end
+        if n == nil then
+          firstErr = firstErr or e
+          o.offTries = (o.offTries or 0) + 1
+          self._stopDebt = self._stopDebt or {}
+          self._stopDebt[#self._stopDebt + 1] = o
+        else
+          o.sent = true
+        end
       end
     end
     self:_purge()
@@ -783,9 +909,43 @@ end
 --- Advance one frame. `dt` is the love.update delta in seconds.
 --- Offline, the matching render is math.floor of the carried dt * sampleRate samples
 --- (the fraction carries to the next frame). Returns true, or nil, err if a send fails.
+-- LV06: note-offs a stop() could not send are owed; retry them once per later update, even while stopped.
+function Clock:_retryStopOffs()
+  if not self._stopDebt then return true end
+  if not self.project or self.project:isClosed() then self._stopDebt = nil; return true end
+  local firstErr, keep = nil, {}
+  for _, o in ipairs(self._stopDebt) do
+    if o.sent or o.cancelled or (o.rec and self.project._tracks[o.track] ~= o.rec) then
+      o.sent = true
+    else
+      local n, e = self.project:noteOff(o.module, nil, o.track)
+      if n == nil then
+        o.offTries = (o.offTries or 0) + 1
+        if o.offTries >= clock.OFF_RETRY_CAP then
+          o.sent = true
+          firstErr = firstErr or ("%s (gave up after %d refused attempts; the note may still sound)"):format(tostring(e), o.offTries)
+        else
+          keep[#keep + 1] = o
+          firstErr = firstErr or e
+        end
+      else
+        o.sent = true
+      end
+    end
+  end
+  self._stopDebt = #keep > 0 and keep or nil
+  self:_purge()
+  if firstErr then return nil, firstErr end
+  return true
+end
+
 function Clock:update(dt)
+  self._updSeq = (self._updSeq or 0) + 1
   if self.project and self.project:isClosed() and not self.running then return nil, "clock: project is closed" end
-  if not self.running then return true end
+  if not self.running then
+    if self._stopDebt then return self:_retryStopOffs() end
+    return true
+  end
   if self._installed and (not self._tl or sunvox.getAudioTimeSource() ~= self._tl.fn) then
     local tl = self._tl
     if tl then tl.users[self] = nil end
@@ -798,7 +958,8 @@ function Clock:update(dt)
   if dt == math.huge or dt == -math.huge then error("clock:update(dt): dt must be a finite number, got " .. tostring(dt), 2) end
   if dt < 0 then dt = 0 end
   self.frameStart = self.seconds
-  if self.follow then
+  -- LV23: a closed project cannot report its song position; the closed-project path below handles it
+  if self.follow and self.project and not self.project:isClosed() then
     self.seconds = self:_songSeconds()
   elseif self.tickSource or not self.offline then
     self.seconds = self.seconds + dt
@@ -816,6 +977,11 @@ function Clock:update(dt)
   -- reach the engine stays queued, and update says why.
   self._closed = not self.project or self.project:isClosed()
   local ok, err = self:_dispatch()
+  if self._commitErrs then
+    local ce = table.concat(self._commitErrs, "; ")
+    self._commitErrs = nil
+    if ok then ok, err = nil, ce else err = tostring(err) .. "; " .. ce end
+  end
   if self._closed then return nil, "clock: project is closed" end
   return ok, err
 end

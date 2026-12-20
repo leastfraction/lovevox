@@ -385,11 +385,26 @@ end
 
 -- A loaded library must export every function this file leans on, not just one: a 1.9/2.0 build or an unrelated
 -- library with a clashing name fails here instead of later. With `version` (sv_init's return), also require 2.1+.
+-- LV21: every sv_* function that sunvox.lua or the sunvox/ helpers call directly (a test compares this list
+-- with the source). Raw-only declarations that nothing here calls are not required.
 local REQUIRED_SYMBOLS = {
   "sv_init", "sv_deinit", "sv_audio_callback", "sv_open_slot", "sv_close_slot", "sv_lock_slot", "sv_unlock_slot",
   "sv_load", "sv_load_from_memory", "sv_send_event", "sv_set_event_t", "sv_set_module_ctl_value",
   "sv_get_module_ctl_value", "sv_new_module", "sv_remove_module", "sv_connect_module", "sv_get_ticks",
   "sv_get_ticks_per_second", "sv_get_sample_rate",
+  "sv_disconnect_module", "sv_end_of_song", "sv_find_pattern", "sv_get_autostop", "sv_get_current_line",
+  "sv_get_current_line2", "sv_get_current_signal_level", "sv_get_log", "sv_get_module_color",
+  "sv_get_module_ctl_group", "sv_get_module_ctl_max", "sv_get_module_ctl_min", "sv_get_module_ctl_name",
+  "sv_get_module_ctl_offset", "sv_get_module_ctl_type", "sv_get_module_finetune", "sv_get_module_flags",
+  "sv_get_module_inputs", "sv_get_module_name", "sv_get_module_outputs", "sv_get_module_scope2",
+  "sv_get_module_type", "sv_get_module_xy", "sv_get_number_of_module_ctls", "sv_get_number_of_modules",
+  "sv_get_number_of_patterns", "sv_get_pattern_event", "sv_get_pattern_lines", "sv_get_pattern_name",
+  "sv_get_pattern_tracks", "sv_get_pattern_x", "sv_get_pattern_y", "sv_get_song_bpm",
+  "sv_get_song_length_frames", "sv_get_song_length_lines", "sv_get_song_name", "sv_get_song_tpl",
+  "sv_load_module", "sv_load_module_from_memory", "sv_new_pattern", "sv_pattern_mute", "sv_pause", "sv_play",
+  "sv_play_from_beginning", "sv_remove_pattern", "sv_resume", "sv_rewind", "sv_save", "sv_save_to_memory",
+  "sv_set_autostop", "sv_set_module_name", "sv_set_pattern_event", "sv_set_pattern_name", "sv_set_pattern_size",
+  "sv_set_pattern_xy", "sv_set_song_name", "sv_stop", "sv_volume",
 }
 local MIN_VERSION = 0x020100                                  -- 2.1.0
 local function checkLibrary(ns, version)
@@ -474,7 +489,9 @@ function lib.init(opts)
   local lsv, lerr = loadLibrary(opts); if not lsv then return nil, lerr end
   local flags = parseFlags(opts.flags)
   if opts.flags == nil and not opts.debug then flags = bit.bor(flags, lib.FLAGS.NO_DEBUG_OUTPUT) end
-  if opts.offline then                                -- offline: float samples unless AUDIO_INT16 was asked for
+  -- LV03: the raw OFFLINE flag (also named USER_AUDIO_CALLBACK) asks for offline mode just like opts.offline.
+  -- Either way the format is float unless AUDIO_INT16 was asked for, so the engine and render() agree.
+  if opts.offline or bit.band(flags, lib.FLAGS.OFFLINE) ~= 0 then
     flags = bit.bor(flags, lib.FLAGS.OFFLINE, lib.FLAGS.ONE_THREAD)
     if bit.band(flags, lib.FLAGS.AUDIO_INT16) == 0 then flags = bit.bor(flags, lib.FLAGS.AUDIO_FLOAT32) end
   end
@@ -533,6 +550,7 @@ function lib.deinit()
   end
   slotUsed = {}
   S.audioTime = nil
+  lib._defer.clear()
   local r = sv.sv_deinit()
   S.initialized = false
   S.offline, S.int16, S.flags, S.sampleRate = false, false, nil, nil   -- session state ends with the session
@@ -572,17 +590,193 @@ function lib.setAudioSlice(n)
   lib.AUDIO_SLICE = n
   return n
 end
+-- Internal: the engine session counter (output uses it to detect a stale session).
+function lib._generation() return S.generation end
+
 function lib.isOffline() return (S.initialized and S.offline) and true or false end
 
+-- Offline ordered dispatch (LV01/LV02). SunVox keeps one event queue per slot and stops at the first command
+-- stamped in the future, so a command stamped earlier that is queued behind it waits for it. Offline, the clock
+-- therefore does not hand stamped commands to the engine when it dispatches them (inside the lookahead window).
+-- It records them here, and each render slice hands the engine only the commands due inside that slice, merged
+-- across every clock on the slot and sorted by stamp. Nothing stamped in the future ever waits in the engine
+-- queue, so automatic note-offs, notes inserted later and direct writes are never blocked by it.
+local deferred = {}          -- [slot] = array of recorded commands not yet handed to the engine
+local deferredN = 0
+local capturing = nil        -- { slot = , tick = , pos = , owner = , clock = } while a clock records
+local deferSeq = 0
+local deferHook = nil        -- clock module: function() -> render position in samples, or nil without a timeline
+local deferIdle = nil        -- clock module: called when the last recorded command has been handed over
+
+local function record(slot, kind, ...)
+  local list = deferred[slot]
+  if not list then list = {}; deferred[slot] = list end
+  deferSeq = deferSeq + 1
+  if capturing.owner then capturing.owner.recorded = true end
+  if capturing.occ then capturing.occ.recorded = true end
+  list[#list + 1] = { kind = kind, slot = slot, tick = capturing.tick, pos = capturing.pos, seq = deferSeq,
+    owner = capturing.owner, occ = capturing.occ, clock = capturing.clock, gen = S.generation, args = { ... } }
+  deferredN = deferredN + 1
+end
+
+local function sendEvent(slot, track, note, vel, module, ctl, val)
+  if capturing and capturing.slot == slot then record(slot, "event", track, note, vel, module, ctl, val); return 0 end
+  return sv.sv_send_event(slot, track, note, vel, module, ctl, val)
+end
+
+local function setCtlValue(slot, m, c, v, mode)
+  if capturing and capturing.slot == slot then record(slot, "ctl", m, c, v, mode); return 0 end
+  return sv.sv_set_module_ctl_value(slot, m, c, v, mode)
+end
+
+local function dropDeferred(pred)
+  for slot, list in pairs(deferred) do
+    local keep = {}
+    for i = 1, #list do
+      local it = list[i]
+      if pred(it) then deferredN = deferredN - 1 else keep[#keep + 1] = it end
+    end
+    deferred[slot] = #keep > 0 and keep or nil
+  end
+end
+
+-- Internal API for sunvox.clock.
+local D = {}
+function D.begin(slot, tick, pos, owner, clock, occ) capturing = { slot = slot, tick = tick, pos = pos, owner = owner, clock = clock, occ = occ } end
+function D.finish() capturing = nil end
+function D.pending() return deferredN end
+local deferSweep = nil
+function D.hooks(getPos, onIdle, sweep) deferHook, deferIdle, deferSweep = getPos, onIdle, sweep end
+--- Drop recorded commands of one clock (optionally only those of one owner) that match pred(owner) ~= false.
+function D.drop(clock, pred)
+  dropDeferred(function(it) return it.clock == clock and (pred == nil or pred(it.owner) ~= false) end)
+end
+function D.clear() deferred, deferredN, capturing = {}, 0, nil end
+lib._defer = D
+
+local function commitDeferred(frames)
+  if deferredN == 0 then return end
+  local pos = deferHook and deferHook() or nil
+  local limit = pos and (pos + frames) or nil
+  local due = {}
+  for slot, list in pairs(deferred) do
+    local keep = {}
+    for i = 1, #list do
+      local it = list[i]
+      if it.gen ~= S.generation then
+        deferredN = deferredN - 1
+      elseif it.owner and it.owner.cancelled and it.owner.kind ~= "off" then
+        deferredN = deferredN - 1                       -- cancelled before it reached the engine
+      elseif it.refusedAt ~= nil and it.clock and it.clock._updSeq == it.refusedAt then
+        keep[#keep + 1] = it                             -- LV06: a refused note-off is retried once per later update
+      elseif limit == nil or it.pos < limit then
+        due[#due + 1] = it
+        deferredN = deferredN - 1
+      else
+        keep[#keep + 1] = it
+      end
+    end
+    deferred[slot] = #keep > 0 and keep or nil
+  end
+  if #due == 0 then return end
+  table.sort(due, function(a, b)
+    if a.pos ~= b.pos then return a.pos < b.pos end
+    -- same stamp: note-offs before anything else, so an off lands before the note that reuses its track
+    local ar = (a.owner and a.owner.kind == "off") and 0 or 1
+    local br = (b.owner and b.owner.kind == "off") and 0 or 1
+    if ar ~= br then return ar < br end
+    return a.seq < b.seq
+  end)
+  local retry = {}
+  for _, it in ipairs(due) do
+    local slot, a = it.slot, it.args
+    local stamped = sv.sv_set_event_t(slot, 1, it.tick) == 0
+    local rc
+    if it.kind == "event" then rc = sendEvent(slot, a[1], a[2], a[3], a[4], a[5], a[6])
+    else rc = sv.sv_set_module_ctl_value(slot, a[1], a[2], a[3], a[4]) end
+    if stamped then sv.sv_set_event_t(slot, 0, 0) end
+    local o = it.owner
+    -- LV06: a refused recorded note-off stays owed: it is tried again once per later clock update, 8 attempts in all
+    if rc ~= 0 and o and o.kind == "off" then
+      it.tries = (it.tries or 0) + 1
+      it.refusedAt = it.clock and it.clock._updSeq or nil
+      o.commitRefused = true
+      -- the Lua record was released when the off came due: hold it again while the release is owed
+      local ck = it.clock
+      local proj = ck and ck.project
+      if proj and not proj:isClosed() and proj._tracks[o.track] == nil and o.rec then proj._tracks[o.track] = o.rec end
+      if it.tries < 8 then
+        retry[#retry + 1] = it
+        deferredN = deferredN + 1
+      else
+        o.commitGaveUp = true
+        if it.clock then
+          local c = it.clock
+          c._commitErrs = c._commitErrs or {}
+          c._commitErrs[#c._commitErrs + 1] = ("recorded note-off on slot %d gave up after %d refused attempts (%s); the note may still sound")
+            :format(slot, it.tries, tostring(rc))
+        end
+      end
+    elseif rc == 0 or not (o and o.kind == "off") then
+    -- a refusal found at commit time is reported by the owning clock's next update
+    if rc ~= 0 and it.clock then
+      local c = it.clock
+      c._commitErrs = c._commitErrs or {}
+      c._commitErrs[#c._commitErrs + 1] = ("recorded %s on slot %d was refused by the engine (%s)"):format(
+        it.kind == "event" and "event" or "controller write", slot, tostring(rc))
+    end
+    if o then
+      o.committed = true
+      if o.planned then o.planned, o.sent = false, true end
+      -- LV06: a prerecorded off that came due while its release was refused releases the Lua record now
+      if o.kind == "off" and o.prerecorded and o.commitRefused and (o.sent or o.planned) then
+        local proj = it.clock and it.clock.project
+        if proj and not proj:isClosed() and proj._tracks[o.track] ~= nil
+            and (o.rec == nil or proj._tracks[o.track] == o.rec) then
+          proj._tracks[o.track] = nil
+        end
+      end
+    end
+    if it.occ then it.occ.committed = true end
+    end
+  end
+  for _, it in ipairs(retry) do
+    local list = deferred[it.slot]
+    if not list then list = {}; deferred[it.slot] = list end
+    list[#list + 1] = it
+  end
+  if deferredN == 0 and deferIdle then deferIdle() end
+end
+
 --- Raw sv_audio_callback. Returns true (sound) / false (silence), or nil, err if the engine is not initialised.
-function lib.audioCallback(buf, frames, latency, ticks)
+local function audioCallback(buf, frames, latency, ticks, internal)
   if not S.initialized then return nil, "sunvox is not initialised: call sunvox.init() first" end
   if type(buf) ~= "cdata" then badArg("sunvox.audioCallback", "buf", "an ffi buffer (cdata)", buf) end
+  if not internal then
+    -- C02: a pointer's size says nothing about the allocation behind it; require a sized array of the
+    -- session's sample type that holds frames * 2 samples
+    local ct = tostring(ffi.typeof(buf))
+    local want = S.int16 and "short" or "float"
+    if not ct:match("^ctype<" .. want .. " %[") then
+      error(("sunvox.audioCallback: buf must be a sized %s array (ffi.new('%s[?]', frames * 2)) for this %s session, got %s")
+        :format(S.int16 and "int16_t" or "float", S.int16 and "int16_t" or "float", S.int16 and "int16" or "float", ct), 3)
+    end
+    if type(frames) == "number" and frames == math.floor(frames) and ffi.sizeof(buf) < frames * 4 then
+      error(("sunvox.audioCallback: buf holds %d bytes, less than %d frames x 2 channels x %d bytes")
+        :format(ffi.sizeof(buf), frames, S.int16 and 2 or 4), 3)
+    end
+  end
   intArg(frames, "sunvox.audioCallback", "frames", 1, lib.MAX_RENDER_FRAMES)
   if latency ~= nil then intArg(latency, "sunvox.audioCallback", "latency", 0) end
   if ticks == nil and S.audioTime then ticks = S.audioTime(frames) end
   if ticks ~= nil then finiteArg(ticks, "sunvox.audioCallback", "ticks") end
+  if deferSweep then deferSweep() end
+  commitDeferred(frames)
   return sv.sv_audio_callback(buf, frames, latency or 0, ticks or sv.sv_get_ticks()) ~= 0
+end
+--- Raw sv_audio_callback. buf must be a sized array of the session's sample type holding frames * 2 samples.
+function lib.audioCallback(buf, frames, latency, ticks)
+  return audioCallback(buf, frames, latency, ticks, false)
 end
 --- Offline convenience: renders `frames` frames into a reusable buffer and returns it (interleaved stereo,
 --- float[] or int16[] to match the init flags), plus the "not silent" boolean. The buffer is reused by the next call.
@@ -597,12 +791,12 @@ function lib.render(frames)
   end
   if frames == 0 then return rbuf, false end
   if not S.audioTime or frames <= lib.AUDIO_SLICE then
-    return rbuf, lib.audioCallback(rbuf, frames)
+    return rbuf, audioCallback(rbuf, frames, nil, nil, true)
   end
   local sound, off = false, 0
   while off < frames do
     local n = math.min(lib.AUDIO_SLICE, frames - off)
-    if lib.audioCallback(rbuf + off * 2, n) then sound = true end
+    if audioCallback(rbuf + off * 2, n, nil, nil, true) then sound = true end
     off = off + n
   end
   return rbuf, sound
@@ -835,6 +1029,12 @@ function Project:close()
   self._ramps, self._pulse, self._timers, self._tracks, self._last = {}, {}, {}, {}, {}
   slotUsed[self.slot] = nil
   if projects[self.slot] == self then projects[self.slot] = nil end
+  -- recorded clock commands of a closed project must never reach a later project on the same slot
+  local dl = deferred[self.slot]
+  if dl then
+    deferredN = deferredN - #dl; deferred[self.slot] = nil
+    if deferredN == 0 and deferIdle then deferIdle() end
+  end
   self._h = nil
   return true
 end
@@ -1130,7 +1330,7 @@ function Project:_write(m, c, v, scaled)                 -- the raw write used b
     send, mode = realToSend(slot, m, c, real), 0
     if send == real and scaled == 2 then send, mode = v, 2 end
   end
-  local rc = sv.sv_set_module_ctl_value(slot, m, c, send, mode)
+  local rc = setCtlValue(slot, m, c, send, mode)
   if rc == 0 then self._last[ckey(m, c)] = { v = v, scaled = scaled, frame = S.frame } end   -- cache only what landed
   return rc
 end
@@ -1148,9 +1348,9 @@ function Project:ctl(module, ctl, value, opts)
   local v = math.floor(value + 0.5)
   if scaled == 1 then v = math.max(0, math.min(32768, v)) end
   local key = ckey(m, c)
-  self._ramps[key] = nil; self:_cancelPulse(key)
   local rc = self:_write(m, c, v, scaled)
   if rc ~= 0 then return nil, "sv_set_module_ctl_value failed (" .. rc .. ")" end
+  self._ramps[key] = nil; self:_cancelPulse(key)         -- LV15: a refused write leaves the running ramp/pulse
   return v
 end
 
@@ -1265,10 +1465,12 @@ local function startRamp(self, m, c, scaled, from, target, seconds, fn, onDone)
   from = from or self:_current(m, c, scaled)
   if scaled == 1 then target = math.max(0, math.min(32768, target)) end
   if not seconds or seconds <= 0 then
+    -- LV15: a refused instant write is an error, and onDone only runs once the target landed
+    local rc = self:_write(m, c, math.floor(target + 0.5), scaled)
+    if rc ~= 0 then return nil, "sv_set_module_ctl_value failed (" .. rc .. ")" end
     self._ramps[key] = nil
-    self:_write(m, c, math.floor(target + 0.5), scaled)
     if onDone then onDone(self) end
-    return
+    return true
   end
   self._ramps[key] = { m = m, c = c, scaled = scaled, from = from, to = target, dur = seconds, t = 0, fn = fn,
     cur = from, sent = nil, onDone = onDone }
@@ -1290,8 +1492,14 @@ function Project:ctlRamp(module, ctl, target, seconds, curve, opts)
   if opts.from ~= nil then finiteArg(opts.from, "ctlRamp", "opts.from") end
   local fn = curveFn(curve)
   local key = ckey(m, c)
+  if not seconds or seconds <= 0 then
+    local ok, err = startRamp(self, m, c, scaled, opts.from, target, seconds, fn, opts.onDone)
+    if not ok then return nil, err end
+    self:_cancelPulse(key)
+    return ok
+  end
   self:_cancelPulse(key)                                -- an old pulse (or its hold timer) can never come back over this ramp
-  startRamp(self, m, c, scaled, opts.from, target, seconds, fn, opts.onDone)
+  return startRamp(self, m, c, scaled, opts.from, target, seconds, fn, opts.onDone)
 end
 
 --- Swell and return: ramp up to `peak` in `rise` s, optionally hold, then ramp back to where it started in `fall` s.
@@ -1315,7 +1523,6 @@ function Project:ctlPulse(module, ctl, peak, rise, fall, curve, opts)
   local base = opts.base
   if base == nil and st then base = convertCtl(self, m, c, st.base, st.scaled, scaled) end
   if base == nil then base = self:_current(m, c, scaled) end
-  if st and st.hold then self:cancelTimer(st.hold) end
   self._pulseId = self._pulseId + 1
   local cur = { base = base, scaled = scaled, id = self._pulseId }
   -- Install the pulse before any ramp starts: a zero-length ramp runs its onDone synchronously, and that
@@ -1325,17 +1532,32 @@ function Project:ctlPulse(module, ctl, peak, rise, fall, curve, opts)
   local function back()
     cur.hold = nil
     if not mine() then return end
-    startRamp(self, m, c, scaled, nil, cur.base, fall or rise, fallFn, function()
+    local started, serr = startRamp(self, m, c, scaled, nil, cur.base, fall or rise, fallFn, function()
       if mine() then self._pulse[key] = nil end
       if opts.onDone then opts.onDone(self) end
     end)
+    if started == nil and serr then
+      -- LV15: the instant return was refused; the pulse no longer owns the controller, and the error is reported
+      if mine() then self._pulse[key] = nil end
+      self:_retryReport(serr)
+      return
+    end
     local r = self._ramps[key]
-    if r and mine() then r.pulseReturn = true end         -- setBase can retarget the fall while it is in flight
+    if r and mine() then r.pulseReturn = true; r.pulse = cur end   -- setBase can retarget the fall while it is in flight
   end
-  startRamp(self, m, c, scaled, opts.from, peak, rise, riseFn, function()
+  local started, serr = startRamp(self, m, c, scaled, opts.from, peak, rise, riseFn, function()
     if not mine() then return end
     if opts.hold and opts.hold > 0 then cur.hold = afterFor(self, m, opts.hold, back) else back() end
   end)
+  if started == nil and serr then
+    -- LV15: a refused instant rise did not start; give the controller back to the pulse it replaced
+    if mine() then self._pulse[key] = st end
+    return nil, serr
+  end
+  if st and st.hold then self:cancelTimer(st.hold) end
+  local r = self._ramps[key]
+  if r and mine() then r.pulse = cur end
+  return started
 end
 
 function Project:_cancelPulse(key)
@@ -1416,6 +1638,8 @@ function Project:update(dt)
             r.fails = (r.fails or 0) + 1
             if r.fails >= RETRY_CAP then
               if self._ramps[k] == r then self._ramps[k] = nil end
+              -- LV15: a pulse whose ramp gave up releases the controller, so setBase writes again
+              if r.pulse and self._pulse[k] == r.pulse then self:_cancelPulse(k) end
               self:_retryReport(("ramp on module %d controller %d gave up after %d refused writes"):format(r.m, r.c, r.fails))
             end
           end
@@ -1480,10 +1704,12 @@ function Project:_allocTrack()
     local t = first + (start - first + i) % n
     if not self._tracks[t] then self._nextTrack = first + (t - first + 1) % n; return t end
   end
-  local oldest, ot                                               -- every track busy: take the longest-held note
+  local oldest, ot, oseq                                         -- every track busy: take the longest-held note
   for t = first, last do
     local r = self._tracks[t]
-    if r and (not ot or r.t < ot) then oldest, ot = t, r.t end
+    -- LV07: notes started in the same frame share r.t; the allocation sequence breaks the tie, so a chord
+    -- stealing from a full pool takes distinct tracks instead of the one it just stole
+    if r and (not ot or r.t < ot or (r.t == ot and (r.seq or 0) < oseq)) then oldest, ot, oseq = t, r.t, (r.seq or 0) end
   end
   self._nextTrack = first + (oldest - first + 1) % n
   return oldest
@@ -1494,7 +1720,7 @@ function Project:_off(track, m)
   local slot = live(self)
   local rec = self._tracks[track]
   if m == nil then m = rec and rec.module end
-  local rc = sv.sv_send_event(slot, track, lib.NOTE_OFF, 0, m and (m + 1) or 0, 0, 0)
+  local rc = sendEvent(slot, track, lib.NOTE_OFF, 0, m and (m + 1) or 0, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event (note-off, track " .. track .. ") failed (" .. rc .. ")" end
   self._tracks[track] = nil
   return true
@@ -1511,9 +1737,10 @@ function Project:note(module, note, vel, track, duration)
   end
   if duration ~= nil then rangeArg(duration, "note", "duration", 0) end
   if track == nil then track = self:_allocTrack() end
-  local rc = sv.sv_send_event(slot, track, n, velRaw(vel), m + 1, 0, 0)
+  local rc = sendEvent(slot, track, n, velRaw(vel), m + 1, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event failed (" .. rc .. ")" end
-  local rec = { module = m, note = n, t = self.clock }
+  self._allocSeq = (self._allocSeq or 0) + 1
+  local rec = { module = m, note = n, t = self.clock, seq = self._allocSeq }
   self._tracks[track] = rec
   if duration then
     afterFor(self, m, duration, function()
@@ -1558,7 +1785,7 @@ end
 --- Note-off to every module (NOTECMD_ALL_NOTES_OFF): also stops notes started by the song's own patterns.
 --- true, or nil + message (note records are kept if the engine refused the command).
 function Project:allNotesOff()
-  local rc = sv.sv_send_event(live(self), 0, lib.ALL_NOTES_OFF, 0, 0, 0, 0)
+  local rc = sendEvent(live(self), 0, lib.ALL_NOTES_OFF, 0, 0, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event (all notes off) failed (" .. rc .. ")" end
   self._tracks = {}
   return true
@@ -1566,7 +1793,7 @@ end
 --- Put every module into standby and clear its buffers (NOTECMD_CLEAN_SYNTHS): cuts reverb/echo tails dead.
 --- true, or nil + message (note records are kept if the engine refused the command).
 function Project:silence()
-  local rc = sv.sv_send_event(live(self), 0, lib.CLEAN_SYNTHS, 0, 0, 0, 0)
+  local rc = sendEvent(live(self), 0, lib.CLEAN_SYNTHS, 0, 0, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event (clean synths) failed (" .. rc .. ")" end
   self._tracks = {}
   return true
@@ -1603,7 +1830,7 @@ function Project:send(track, note, vel, module, ctl, ctlVal)
   if ctl ~= nil then intArg(ctl, "send", "ctl", 0, 0xFFFF) end
   if ctlVal ~= nil then intArg(ctlVal, "send", "ctlVal", 0, 0xFFFF) end
   local m = module ~= nil and (self:module(module) + 1) or 0
-  return sv.sv_send_event(live(self), track or 0, note or 0, vel or 0, m, ctl or 0, ctlVal or 0)
+  return sendEvent(live(self), track or 0, note or 0, vel or 0, m, ctl or 0, ctlVal or 0)
 end
 
 --- Bend a playing note (on `track`) to an exact frequency in Hz (NOTECMD_SET_PITCH). true, or nil + message.
@@ -1620,7 +1847,7 @@ function Project:bend(track, hz, module)
   if not rec then return nil, ("bend: no note held on track %d"):format(track) end
   local m = module ~= nil and self:module(module) or rec.module
   local pitch = math.max(0, math.min(0x7800, math.floor(lib.freqToPitch(hz) + 0.5)))
-  local rc = sv.sv_send_event(self.slot, track, lib.SET_PITCH, 0, m and (m + 1) or 0, 0, pitch)
+  local rc = sendEvent(self.slot, track, lib.SET_PITCH, 0, m and (m + 1) or 0, 0, pitch)
   if rc ~= 0 then return nil, "sv_send_event (pitch bend) failed (" .. rc .. ")" end
   return true
 end
@@ -2426,7 +2653,7 @@ function Project:scope(module, samples, channel, buf)
   if buf ~= nil then
     -- LuaJIT: ffi.istype("int16_t*", vla) is false, so check the ctype name (short = int16_t)
     local ct = type(buf) == "cdata" and tostring(ffi.typeof(buf)) or ""
-    if not (ct:sub(1, 13) == "ctype<short [" or ct == "ctype<short *>") then
+    if ct:sub(1, 13) ~= "ctype<short [" then
       error("scope: buf must be an int16_t array (ffi.new('int16_t[?]', samples)), got " .. type(buf), 2)
     end
     if ffi.sizeof(buf) < samples * 2 then
