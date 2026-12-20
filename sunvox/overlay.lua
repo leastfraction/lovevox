@@ -179,13 +179,14 @@ function Overlay:getSnapshot()
   local p = self.pack
   if p then
     local meta = call(p, "getMeta") or {}
-    local data = call(p, "getData")
+    local ver = type(p.getVersion) == "function" and call(p, "getVersion")
+      or (function() local d = call(p, "getData"); return d and d.version end)()
     local last = call(p, "getLastError")
     local warns = {}
     for _, i in ipairs(call(p, "getIssues") or {}) do
       if i.severity == "warn" then warns[#warns + 1] = { path = i.path, message = i.message } end
     end
-    s.pack = { name = meta.name, version = data and data.version, path = call(p, "getPath"),
+    s.pack = { name = meta.name, version = ver, path = call(p, "getPath"),
       reloads = call(p, "getReloadCount"), watching = call(p, "isWatching"), applied = call(p, "isApplied"),
       lastError = last, warnings = warns }
   end

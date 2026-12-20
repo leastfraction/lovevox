@@ -6853,7 +6853,8 @@ function T.d4Tests()
     macros = { bright = { targets = { { macro = "other" } } }, other = {} },
     lfos = { w = { target = "bright" } }, envelopes = { e = { target = { macro = "other" } } },
     elements = { bell = { module = "Bell", degree = 2, scale = { root = "C4", kind = "minor" }, bus = "music" } },
-    cues = { chime = { { element = "bell" }, { cue = "chime" }, { macro = "bright", to = 1 }, { stop = "chime" } } },
+    cues = { chime = { { element = "bell" }, { cue = "other" }, { macro = "bright", to = 1 }, { stop = "chime" } },
+      other = { { element = "bell" } } },
   }
   local ok, vi = pack.validate(good)
   check("validate: a valid pack is ok with no issues", ok and #vi == 0, text(vi))
@@ -8044,6 +8045,440 @@ function T.r5Tests()
     local r = sunvox.render(100)
     check("C02: internal render slices still work", r ~= nil)
     p:close()
+  end
+
+  section("R6 LV04: atomic Pack:reload preserves live state on error")
+  do
+    local p = genProject()
+    local c = clockMod.new(p, { bpm = 120 })
+    local src = [[return {
+      version = 1,
+      meta = { name = "old" },
+      macros = { m = { value = 0.7 } },
+      elements = { e = { module = "G", note = "C4", duration = 0.05 } },
+      cues = { old = { { element = "e" } } },
+    }]]
+    local mtime = 100
+    local opts = {
+      proj = p, clock = c,
+      read = function() return src end,
+      stat = function() return { modtime = mtime, size = #src } end,
+    }
+    local pk, iss = packMod.load("mem.lua", opts)
+    check("LV04: initial pack loaded", pk ~= nil, iss and packMod.formatIssues(iss))
+    local okCount, errCount = 0, 0
+    pk:onReload(function() okCount = okCount + 1 end)
+    pk:onError(function() errCount = errCount + 1 end)
+
+    -- Bad quantization string
+    src = [[return {
+      version = 1,
+      meta = { name = "bad" },
+      macros = { m2 = { value = 0.2 } },
+      elements = { e = { module = "G", note = "C4", duration = 0.05 } },
+      cues = { bad = { quant = "typo", steps = { { element = "e" } } } },
+    }]]
+    mtime = 101
+    local rok = pk:reload()
+    check("LV04: bad quant reload returns false", rok == false)
+    check("LV04: meta preserved as old", pk:getMeta().name == "old", tostring(pk:getMeta().name))
+    check("LV04: old macro preserved with value", pk.macros:get("m") == 0.7)
+    check("LV04: old cue still fires", pk.cues:fire("old") ~= nil)
+    check("LV04: reload count unchanged", pk:getReloadCount() == 0, tostring(pk:getReloadCount()))
+    check("LV04: callbacks 0 ok / 1 err", okCount == 0 and errCount == 1, okCount .. "/" .. errCount)
+    check("LV04: getLastError populated", pk:getLastError() ~= nil and #pk:getLastError() > 0)
+
+    -- Late/injected installation error after macro preparation
+    local realLoad = pk.cues.loadData
+    pk.cues.loadData = function() error("injected cue install failure") end
+    src = [[return {
+      version = 1,
+      meta = { name = "after" },
+      macros = { m2 = { value = 0.3 } },
+      elements = { e = { module = "G", note = "C4", duration = 0.05 } },
+      cues = { fresh = { { element = "e" } } },
+    }]]
+    mtime = 102
+    local rok2 = pk:reload()
+    pk.cues.loadData = realLoad
+    check("LV04: injected apply error returns false", rok2 == false)
+    check("LV04: live macro m restored after injected error", pk.macros:get("m") == 0.7)
+    check("LV04: live meta restored after injected error", pk:getMeta().name == "old")
+    check("LV04: callbacks 0 ok / 2 err", okCount == 0 and errCount == 2, okCount .. "/" .. errCount)
+
+    -- Valid reload commits once
+    mtime = 103
+    local rok3 = pk:reload()
+    check("LV04: corrected reload succeeds", rok3 == true)
+    check("LV04: reload count is 1", pk:getReloadCount() == 1)
+    check("LV04: callbacks 1 ok / 2 err", okCount == 1 and errCount == 2)
+    check("LV04: lastError cleared", pk:getLastError() == nil)
+    p:close()
+  end
+
+  section("R6 LV05: Pack:apply rollback and constructor applyGraph=false")
+  do
+    local p = sunvox.new()
+    local before = #p:getModules()
+    local pk = packMod.fromTable({
+      version = 1,
+      graph = { modules = { { name = "G", type = "Generator" } }, routes = { { "G", "Output" } } },
+      elements = { bad = { module = "Missing", note = "C4" } },
+    }, { proj = p })
+    check("LV05: failed apply returns nil", pk == nil)
+    local liveCount = #p:getModules()
+    check("LV05: failed apply rolled back graph module", liveCount == before, ("live=%d before=%d"):format(liveCount, before))
+
+    local pk2 = packMod.fromTable({
+      version = 1,
+      graph = { modules = { { name = "G", type = "Generator" } }, routes = { { "G", "Output" } } },
+    }, { proj = p, applyGraph = false })
+    check("LV05: applyGraph=false in constructor succeeds", pk2 ~= nil and pk2:isApplied())
+    local live2 = #p:getModules()
+    check("LV05: applyGraph=false did not add modules", live2 == before, ("live=%d before=%d"):format(live2, before))
+    p:close()
+  end
+
+  section("R6 LV08: clocked cross-project cue override rejected")
+  do
+    local pA = genProject()
+    local pB = genProject()
+    local clk = clockMod.new(pA, { bpm = 120 })
+    clk:start()
+    local q = cuesMod.new{ proj = pA, clock = clk }
+    q:defineElement("cross", { proj = pB, module = "G", note = "C4", duration = 0.1 })
+    q:defineCue("go", { { element = "cross" } })
+    q:fire("go")
+    clk:update(0.02)
+    local ok, err = q:update(0.02)
+    local tA, tB = 0, 0
+    for _ in pairs(pA._tracks) do tA = tA + 1 end
+    for _ in pairs(pB._tracks) do tB = tB + 1 end
+    check("LV08: clocked cross-project override reports error", ok == nil and tostring(err):find("different project", 1, true) ~= nil, tostring(err))
+    check("LV08: neither project A nor B allocated a track", tA == 0 and tB == 0, tA .. "/" .. tB)
+    clk:stop()
+    -- Unclocked override still plays on B
+    q:fire("go")
+    local tB2 = 0
+    for _ in pairs(pB._tracks) do tB2 = tB2 + 1 end
+    check("LV08: unclocked override still plays on B", tB2 == 1, tostring(tB2))
+    pA:close(); pB:close()
+  end
+
+  section("R6 LV09: partial noteFreq cleanup and ctl error propagation")
+  do
+    local p = genProject()
+    local q = cuesMod.new{ proj = p }
+    q:defineElement("bend", { module = "G", freq = 443, duration = 0.02 })
+    q:defineCue("playBend", { { element = "bend" } })
+    local realNoteFreq = p.noteFreq
+    p.noteFreq = function(self, mod, hz, vel, track)
+      local tr = self:note(mod, 69, vel, track)
+      return nil, "injected pitch failure", tr
+    end
+    q:fire("playBend")
+    p.noteFreq = realNoteFreq
+    local ok, err = q:update(0.01)
+    local tracks = 0
+    for _ in pairs(p._tracks) do tracks = tracks + 1 end
+    check("LV09: partial noteFreq failure reported", ok == nil and tostring(err):find("injected pitch failure", 1, true) ~= nil, tostring(err))
+    check("LV09: partial noteFreq track cleaned up immediately", tracks == 0, tostring(tracks))
+
+    q:defineCue("badCtl", { { module = "G", ctl = "Volume", value = 100 } })
+    local realCtl = p.ctl
+    p.ctl = function() return nil, "injected ctl refusal" end
+    q:fire("badCtl")
+    p.ctl = realCtl
+    local ok2, err2 = q:update(0)
+    check("LV09: ctl nil,err propagated by cues:update", ok2 == nil and tostring(err2):find("injected ctl refusal", 1, true) ~= nil, tostring(err2))
+    p:close()
+  end
+
+  section("R6 LV10: voice admission before stealing and stop step halts later steps")
+  do
+    local p = genProject()
+    local b = busesMod.new{ proj = p }
+    b:defineBus("sfx", { build = "Amplifier", from = { "G" }, budget = 1 })
+    b:defineBus("zero", { module = "sfx", budget = 0 })
+    local q = cuesMod.new{ proj = p, buses = b }
+    q:defineElement("hit", { module = "G", note = "C4", duration = 1, voices = 1, bus = "sfx" })
+    q:defineCue("playHit", { { element = "hit" } })
+    local h1 = q:fire("playHit", { priority = 10 })
+    local h2 = q:fire("playHit", { priority = 1 })
+    check("LV10: low-priority replacement refused; high-priority stays active", h1:isActive() and not h2:isActive())
+    local h3 = q:fire("playHit", { bus = "zero", priority = 20 })
+    check("LV10: zero-budget replacement refused; original stays active", h1:isActive() and not h3:isActive())
+
+    q:defineCue("halt", { { stop = true }, { element = "hit" } })
+    h1:stop()
+    q:update(0)
+    local h4 = q:fire("halt")
+    local tracks = 0
+    for _ in pairs(p._tracks) do tracks = tracks + 1 end
+    check("LV10: stop=true halts later immediate element step", not h4:isActive() and tracks == 0, tostring(tracks))
+    p:close()
+  end
+
+  section("R6 LV11: failed bus / sidechain construction rolls back graph")
+  do
+    local p = genProject()
+    local b = busesMod.new{ proj = p }
+    local before = #p:getModules()
+    local ok = pcall(b.defineBus, b, "eqbus", { build = "EQ", from = { "G" } })
+    local mods = p:getModules()
+    local after = #mods
+    local outs = {}
+    for _, m in ipairs(mods) do if m.name == "G" then outs = m.outputs end end
+    check("LV11: EQ bus without valid ctl fails and rolls back module", not ok and after == before, ("before=%d after=%d"):format(before, after))
+    check("LV11: G still connected to Output after failed EQ bus", #outs == 1 and outs[1] == 0)
+
+    b:defineBus("src", { build = "Amplifier", from = { "G" } })
+    b:defineBus("dst", { build = "Amplifier" })
+    local beforeSc = #p:getModules()
+    local okSc = pcall(b.defineDuck, b, { source = "src", targets = { "dst" }, mode = "sidechain", threshold = 513 })
+    local afterSc = #p:getModules()
+    check("LV11: sidechain threshold=513 fails without inserting Compressor", not okSc and afterSc == beforeSc,
+      ("before=%d after=%d"):format(beforeSc, afterSc))
+    p:close()
+  end
+
+  section("R6 LV12: disabled duck, unified hold, pulse overrides, overlap rules")
+  do
+    local p = genProject()
+    local b = busesMod.new{ proj = p }
+    b:defineBus("sfx", { build = "Amplifier", from = { "G" } })
+    b:defineBus("music", { build = "Amplifier" })
+    b:defineDuck{ source = "sfx", targets = { "music" }, amount = -9, attack = 0, hold = 0.1, release = 0, enabled = false }
+    local v0 = b:begin("sfx")
+    b:update(0.02)
+    check("LV12: disabled logical duck stays at 0 dB", b:getDuck("music") == 0, tostring(b:getDuck("music")))
+    v0:finish()
+    b:update(0.02)
+
+    local d = b:defineDuck{ source = "sfx", targets = { "music" }, amount = -9, attack = 0, hold = 0.1, release = 0 }
+    local v1 = b:begin("sfx")
+    b:update(0.01)
+    v1:finish()
+    b:update(0.09)
+    local at90 = b:getDuck("music")
+    b:update(0.02)
+    local at110 = b:getDuck("music")
+    b:update(0.04)
+    local at150 = b:getDuck("music")
+    check("LV12: 100 ms hold holds at 90 ms and releases by 110/150 ms",
+      at90 == -9 and at110 == 0 and at150 == 0, ("90=%.1f 110=%.1f 150=%.1f"):format(at90, at110, at150))
+
+    -- Pulse override
+    b:duck("sfx", "music", { duration = 0.25, amount = -3 })
+    b:update(0.05)
+    check("LV12: -3 dB pulse overrides -9 dB rule", b:getDuck("music") == -3, tostring(b:getDuck("music")))
+    b:update(0.35)
+    check("LV12: pulse ends cleanly", b:getDuck("music") == 0, tostring(b:getDuck("music")))
+
+    -- Overlapping handles: deepest attenuation wins for amount; releasing deeper reveals shallower
+    local ha = b:duck("sfx", "music", { amount = -9, attack = 0, release = 0, hold = 0 })
+    local hb = b:duck("sfx", "music", { amount = -3, attack = 0, release = 0, hold = 0 })
+    b:update(0.01)
+    local bothDb = b:getDuck("music")
+    ha:release()
+    b:update(0.01)
+    local onlyBDb = b:getDuck("music")
+    hb:release()
+    b:update(0.01)
+    check("LV12: overlap deepest amount wins (-9), then -3 on release, then 0",
+      bothDb == -9 and onlyBDb == -3 and b:getDuck("music") == 0,
+      ("both=%.1f onlyB=%.1f end=%.1f"):format(bothDb, onlyBDb, b:getDuck("music")))
+    p:close()
+  end
+
+  section("R6 LV13: delayed cues survive reload, host ducks preserved, budget clears")
+  do
+    local p = genProject()
+    local b = busesMod.new{ proj = p }
+    b:defineBus("hostSrc", { build = "Amplifier", from = { "G" } })
+    b:defineBus("hostDst", { build = "Amplifier" })
+    b:defineDuck{ source = "hostSrc", targets = { "hostDst" }, amount = -6 }
+    local src = [[return {
+      version = 1,
+      buses = { hostDst = { module = "hostDst", budget = 1 } },
+      ducks = {},
+      elements = { x = { module = "G", note = "C4", duration = 0.1 } },
+      cues = { play = { { element = "x", at = 0.05 } } },
+    }]]
+    local mtime = 10
+    local pk = assert(packMod.load("lv13.lua", {
+      proj = p, buses = b,
+      read = function() return src end,
+      stat = function() return { modtime = mtime, size = #src } end,
+    }))
+    pk.cues:fire("play")
+    -- Reload removing element x, ducks, and budget
+    src = [[return {
+      version = 1,
+      buses = { hostDst = { module = "hostDst" } },
+      elements = {},
+      cues = {},
+    }]]
+    mtime = 11
+    local rok = pk:reload()
+    check("LV13: reload succeeded", rok == true)
+    local okUpd, errUpd = pk.cues:update(0.06)
+    check("LV13: delayed cue played pinned element without error", okUpd == true, tostring(errUpd))
+    check("LV13: host-owned duck survived pack reload", #b.ducks == 1, tostring(#b.ducks))
+    check("LV13: deleting budget cleared bus budget to nil", b.buses.hostDst.budget == nil, tostring(b.buses.hostDst.budget))
+    p:close()
+  end
+
+  section("R6 LV14: repeated reloads compact retired LFOs and mappings")
+  do
+    local p = genProject()
+    local src = [[return {
+      version = 1,
+      macros = { a = { value = 0.5, targets = { { macro = "b" } } }, b = { value = 0.5 } },
+      lfos = { w = { target = "a", rate = 1 } },
+    }]]
+    local mtime = 1
+    local pk = assert(packMod.load("lv14.lua", {
+      proj = p,
+      read = function() return src end,
+      stat = function() return { modtime = mtime, size = #src } end,
+    }))
+    local weak = setmetatable({}, { __mode = "v" })
+    for i = 1, 100 do
+      weak[i] = pk.modHandles[1]
+      mtime = i + 1
+      assert(pk:reload())
+      pk.macros:update(0.01)
+    end
+    collectgarbage(); collectgarbage()
+    local alive = 0
+    for i = 1, 100 do if weak[i] ~= nil then alive = alive + 1 end end
+    check("LV14: mods/chains/targets compacted to 1 each after 100 reloads",
+      #pk.macros.mods == 1 and #pk.macros.chains == 1 and #pk.macros.macros.a.targets == 1,
+      ("mods=%d chains=%d targets=%d"):format(#pk.macros.mods, #pk.macros.chains, #pk.macros.macros.a.targets))
+    check("LV14: old LFO handles collected", alive == 0, tostring(alive))
+    p:close()
+  end
+
+  section("R6 LV17: validator accepts subdivision duration and trusted scale objects")
+  do
+    local ok1, iss1 = packMod.validate({
+      version = 1,
+      elements = { x = { module = "G", note = "C4", duration = "1/8" } },
+    })
+    check("LV17: duration '1/8' validates cleanly", ok1 and #iss1 == 0, packMod.formatIssues(iss1))
+    local okBad = packMod.validate({
+      version = 1,
+      elements = { x = { module = "G", note = "C4", duration = "typo" } },
+    })
+    check("LV17: invalid duration string rejected", not okBad)
+    local p = genProject()
+    local sc = musicMod.newScale("C4", "minor")
+    local pk, iss2 = packMod.fromTable({
+      version = 1,
+      elements = { x = { module = "G", degree = 2, scale = sc, duration = "1/8" } },
+      cues = { go = { { element = "x" } } },
+    }, { proj = p, trusted = true })
+    check("LV17: trusted fromTable preserves scale object", pk ~= nil, iss2 and packMod.formatIssues(iss2))
+    check("LV17: trusted scale cue fires cleanly", pk and pk.cues:fire("go") ~= nil)
+    p:close()
+  end
+
+  section("R6 LV18: overlay snapshot is pure read-only and avoids pack:getData()")
+  do
+    local overlayMod = require("sunvox.overlay")
+    local p = genProject()
+    local b = busesMod.new{ proj = p }
+    b:defineBus("sfx", { build = "Amplifier", from = { "G" } })
+    local pk = assert(packMod.fromTable({
+      version = 1,
+      meta = { name = "ro" },
+      elements = { x = { module = "G", note = "C4", duration = 1, bus = "sfx" } },
+      cues = { go = { { element = "x" } } },
+    }, { proj = p, buses = b }))
+    pk.cues:fire("go")
+    local getDataCalls = 0
+    local origGetData = pk.getData
+    pk.getData = function(self) getDataCalls = getDataCalls + 1; return origGetData(self) end
+    p:allNotesOff()
+    local beforeVoices = b:getVoices("sfx")
+    local ov = overlayMod.new{ proj = p, buses = b, cues = pk.cues, pack = pk }
+    local snap = ov:getSnapshot()
+    local afterVoices = b:getVoices("sfx")
+    pk.getData = origGetData
+    check("LV18: getSnapshot does not mutate bus voice count", beforeVoices == 1 and afterVoices == 1,
+      ("before=%d after=%d"):format(beforeVoices, afterVoices))
+    check("LV18: getSnapshot does not call pack:getData()", getDataCalls == 0 and snap.pack.version == 1,
+      ("calls=%d ver=%s"):format(getDataCalls, tostring(snap.pack and snap.pack.version)))
+    p:close()
+  end
+
+  section("R6 LV22: clocked cue cycles bounded by MAX_DEPTH and rejected in packs")
+  do
+    local p = genProject()
+    local clk = clockMod.new(p, { bpm = 120 })
+    clk:start()
+    local q = cuesMod.new{ proj = p, clock = clk }
+    q:defineCue("a", { { cue = "b" } })
+    q:defineCue("b", { { cue = "a" } })
+    q:fire("a")
+    local sawErr = false
+    for _ = 1, 10 do
+      clk:update(0.01)
+      local ok, err = q:update(0.01)
+      if ok == nil and tostring(err):find("nesting deeper", 1, true) then sawErr = true end
+    end
+    check("LV22: clocked cycle hits MAX_DEPTH and reports error", sawErr)
+    check("LV22: instances stay bounded", #q.instances <= 20, tostring(#q.instances))
+    clk:stop()
+
+    local okP, issP = packMod.validate({
+      version = 1,
+      cues = { a = { { cue = "b" } }, b = { { cue = "a" } } },
+    })
+    check("LV22: pack.validate rejects static cue cycle", not okP and packMod.formatIssues(issP):find("cycle", 1, true) ~= nil,
+      packMod.formatIssues(issP))
+    p:close()
+  end
+
+  section("R6 LV24: microtonal scale degrees use frequency path")
+  do
+    local p = genProject()
+    local q = cuesMod.new{ proj = p }
+    local edo24 = musicMod.newScale("C4", { 0, 0.5, 1, 1.5, 2, 2.5 })
+    q:defineElement("qt", { module = "G", degree = 2, scale = edo24, duration = 0.05 })
+    q:defineCue("goQt", { { element = "qt" } })
+    local freqCalls = 0
+    local origNF = p.noteFreq
+    p.noteFreq = function(self, ...) freqCalls = freqCalls + 1; return origNF(self, ...) end
+    q:fire("goQt")
+    p.noteFreq = origNF
+    check("LV24: 24-EDO quarter-tone degree dispatches via noteFreq", freqCalls == 1, tostring(freqCalls))
+    p:close()
+  end
+
+  section("R6 C03: skipjack_v13 conf.lua invokes game/conf.lua (960x540)")
+  do
+    if love.filesystem.getInfo("examples/skipjack_v13/conf.lua", "file") then
+      local origLoad = love.filesystem.load
+      local origConf = love.conf
+      love.filesystem.load = function(path)
+        if path == "game/conf.lua" then return origLoad("examples/skipjack_v13/game/conf.lua") end
+        return origLoad(path)
+      end
+      local ok, err = pcall(function()
+        local ch = assert(origLoad("examples/skipjack_v13/conf.lua"))
+        ch()
+        local t = { window = {}, modules = {} }
+        love.conf(t)
+        check("C03: skipjack_v13 conf sets 960x540 and skipjack-v13 identity",
+          t.window.width == 960 and t.window.height == 540 and t.identity == "skipjack-v13",
+          ("%sx%s id=%s"):format(tostring(t.window.width), tostring(t.window.height), tostring(t.identity)))
+      end)
+      love.filesystem.load = origLoad
+      love.conf = origConf
+      if not ok then check("C03: skipjack_v13 conf test", false, tostring(err)) end
+    end
   end
   sunvox.setAudioTimeSource(nil)
 end

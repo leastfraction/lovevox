@@ -90,7 +90,7 @@ bash tools/run_tests.sh
 
 It needs LÖVE 11.5, `xvfb-run` and python3.
 
-A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder: **815 checks, 0 failed**; (2) a zipped `.love`: **815 checks, 0 failed**, and the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0) when `sv_init` cannot open one.
+A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder with **0 failed**; (2) a zipped `.love` in an isolated temporary `XDG_DATA_HOME` with **0 failed**, verifying the binary is copied to the save directory; (3) a real-time smoke test, which passes when an audio device is available and prints `SKIP` (still exit 0 unless `SUNVOX_REQUIRE_RT=1`) when `sv_init` cannot open one.
 
 The Fail Better proof of concept has its own runner, and its README reports 59/59 autoplay checks. That suite is not part of this repository.
 

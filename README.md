@@ -1,6 +1,6 @@
 <img width="621" height="574" alt="Neon Pixel Lovevox Badge_export" src="https://github.com/user-attachments/assets/632cb595-6b3e-425f-ae57-088284c5a945" />
 
-A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current library version is **1.2.0** (`sunvox.VERSION`): the v1.2 Foundations are complete, and v1.3 is in progress. lovevox is an independent project for LÖVE 11.5.
+A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current released version is **1.2.0** (`sunvox.VERSION`). The v1.3 design layer (D0–D5, P2) and reliability passes (R5, R6) are implemented on `main` and awaiting the v1.3 release tag. lovevox is an independent project for LÖVE 11.5.
 
 `sunvox.lua` binds the official **SunVox Library 2.1.4d** (all 96 `sv_*` functions) and adds a small, game-oriented
 layer on top: projects as objects, modules and controllers **by name**, notes with automatic track allocation,
@@ -10,7 +10,7 @@ whole synth patch can live as a plain Lua table (or mod data) with no `.sunvox` 
 **No MIDI, no OSC.** The engine runs inside your game's process; the game talks to it with function calls (`sv_send_event`,
 `sv_set_module_ctl_value`): no ports, no drivers, direct C calls into the engine.
 
-**Latency.** Calling the engine directly adds no delay of its own, but sound still reaches the speakers later. In real-time mode, SunVox's own output buffer sets that delay; set its size with `config = "buffer=..."` in `sunvox.init`. `sunvox/clock.lua` can compensate for a known output latency with `opts.latency` (seconds) when it schedules quantized events through `sv_set_event_t`. If a game pulls audio offline and feeds it to LÖVE's own output queue (the optional `sunvox/output.lua` path coming in v1.3), the queue depth adds its own buffer latency on top.
+**Latency.** Calling the engine directly adds no delay of its own, but sound still reaches the speakers later. In real-time mode, SunVox's own output buffer sets that delay; set its size with `config = "buffer=..."` in `sunvox.init`. `sunvox/clock.lua` can compensate for a known output latency with `opts.latency` (seconds) when it schedules quantized events through `sv_set_event_t`. If a game pulls audio offline and feeds it to LÖVE's own output queue (using the optional `sunvox/output.lua` helper), the queue depth adds its own buffer latency on top.
 
 Contributor conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Planned v1.3 work is listed, without dates, in [ROADMAP.md](ROADMAP.md). The test suite runs on Linux x64. The other builds in `libs/` are unmodified upstream binaries and are not executed by those tests.
 
@@ -58,9 +58,11 @@ Lua-built synth graph): from this folder, `love examples/generative_poc`.
 
 ## Installing in your game
 
-Copy `sunvox.lua`, `libs/` (only the platforms you ship) and `licenses/` into your game. `require("sunvox")` finds
-`libs/` next to it (also when the module lives in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`).
-In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required).
+**Core only** (just the FFI binding and `Project` API): copy `sunvox.lua`, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+
+**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+
+`require("sunvox")` finds `libs/` next to it (also when vendored in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`, and helpers load as `require("lib.sunvox.clock")` etc.). In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required; keep `love.audio` enabled if you use `sunvox/output.lua`).
 
 Zipped `.love` / fused exe: a DLL cannot be loaded from inside a zip, so the matching binary is copied to the save
 directory (`sunvox_lib/2.1.4d-<platform>-<arch>/`) and loaded from there. The copy is compared by SHA-256 content,
@@ -651,7 +653,7 @@ p.cues:fire("footstep")
 
 A pack is a table with `version = 1` and any of: `meta = { name, author, description }`; `project = "file.sunvox"` or `graph = { modules, routes, ctls, scaled }` (not both; the graph is built on the first apply when `proj` is given); `buses`, `ducks` (as `buses:loadData`); `macros = { [name] = { min, max, value, smooth, targets } }`, `lfos`, `envelopes` (as `macros`); `elements`, `cues` (as `cues:loadData`); `snapshots = { [name] = snapshot table or snapshot text }`. A macro target names its controller without a project (`{ module = "Bell", ctl = "C.Volume", from =, to = }`); the pack fills the project in. An element scale is data: `scale = { root = "C5", kind = "minor" }`.
 
-- **Safety.** A Lua pack runs in an empty environment (no `os`, `io`, `require` or other globals), compiled bytecode is refused, and the result must be plain data: no functions, userdata, metatables, cycles or nesting deeper than 32. `trusted = true` runs the file as ordinary Lua and allows functions, `fn` cue steps, `fn` and shader targets, and scale objects, for packs you wrote yourself.
+- **Safety & trust boundary.** Editable Lua packs are a **local authoring format**: they run in an empty environment (no `os`, `io`, `require` or other globals), compiled bytecode is refused, and the result is validated as plain data (no functions, userdata, metatables, cycles or nesting deeper than 32), but Lua execution itself has no instruction-count or allocation budget. For files received from untrusted sources, use **JSON** (`.json` / `pack.fromJson`) rather than Lua. Keep `trusted = true` only for packs you wrote yourself (it runs ordinary Lua and allows functions, `fn` cue steps, shader targets, and scale objects), and keep pack loading/reloading outside the audio render block.
 - **Hooks.** In a pure-data pack, a cue step `fn = "name"`, or a target `{ fn = "name" }` or `{ shader = "name", uniform = }`, names a hook. Attach it with `opts.hooks = { name = fn }` or `p:attach(name, fn)` before applying. A missing hook is a warning, and that step or target is skipped.
 - **JSON.** `pack.decodeJson(str)` is a built-in pure-Lua decoder (objects, arrays, strings with escapes and `\uXXXX`, numbers, booleans, `null`). Errors name the line and column. `opts.json` can supply another decoder, as a function or `{ decode = fn }`. `.json` files are detected by extension, or set `opts.format`.
 - **Validator.** `pack.validate(data [, opts])` returns `ok, issues` and never throws or changes the data. `ok` is false only when an issue is an `"error"`; warnings alone keep it true. Each issue is `{ path = "cues.thunder.steps[2].element", message =, severity = "error" | "warn" }`. It rejects unknown keys and lists the valid ones, checks types and ranges, and checks references: element `bus`, cue step `element`, `cue`, `stop` and `macro`, duck `source` and targets, macro chains, LFO and envelope targets. With `opts.proj` it also checks module and controller names against the project.
@@ -774,7 +776,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` and, for the game folder and again for the zipped `.love`, `881 checks, 0 failed`. The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` with `0 failed` for both the game folder and the zipped `.love` (using an isolated temporary `XDG_DATA_HOME`). The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device (set `SUNVOX_REQUIRE_RT=1` to require it). [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

@@ -76,39 +76,48 @@ end
 local chords = { { "C3", "E3", "G3" }, { "A2", "C3", "E3" }, { "F2", "A2", "C3" }, { "G2", "B2", "D3" } }
 local basses = { "C2", "A1", "F1", "G1" }
 
-function love.load(args)
-  if love.keyboard and love.keyboard.setKeyRepeat then love.keyboard.setKeyRepeat(true) end
-  offline = wantOffline(args)
-  if not sunvox.isInitialized() then
-    local ok, err = sunvox.init{ offline = true, freq = 48000, libpath = libPath() }
-    if not ok then status = tostring(err); return end
-  end
-  if not offline then
-    local o, err = outputMod.new{ sampleRate = 48000, block = 480, buffers = 7, limiter = true }
-    if o then out = o else
-      offline = true
-      status = "no LÖVE output (" .. tostring(err):sub(1, 50) .. "); rendering offline"
-    end
-  end
+local function checkStep(tag, ok, err)
+  if ok == nil and err ~= nil then addLog(tag .. ": " .. tostring(err)) end
+end
 
-  PACK_PATH = findPack()
+local function stepAudio(dt)
+  if clock then checkStep("clock", clock:update(dt)) end
+  if p then
+    checkStep("cues", p.cues:update(dt))
+    checkStep("macros", p.macros:update(dt))
+    checkStep("buses", p.buses:update(dt))
+  end
+  checkStep("sunvox", sunvox.update(dt))
+end
+
+local blockHooked = false
+
+local function loadPack()
+  if clock then pcall(clock.stop, clock); clock = nil end
+  if proj and not proj:isClosed() then pcall(proj.close, proj) end
+  proj, p, ov = nil, nil, nil
+
   proj = assert(sunvox.new())
   clock = assert(clockMod.new(proj, { bpm = 96, beatsPerBar = 4, lookahead = 0.1 }))
-  p, issues = packMod.load(PACK_PATH, { proj = proj, clock = clock })
-  if not p then
-    status = "pack.lua did not load"
+  local loaded, errs = packMod.load(PACK_PATH, { proj = proj, clock = clock })
+  if not loaded then
+    issues = errs or {}
+    pcall(clock.stop, clock); clock = nil
+    pcall(proj.close, proj); proj = nil
+    status = "pack.lua did not load (press R to retry)"
     addLog("pack.lua did not load")
-    return
+    return false
   end
+  p, issues = loaded, errs or {}
   p.cues:enableLog(16)
   p:watch(0.4)
   p:onReload(function(_, warnings)
     issues = warnings or {}
     addLog("reloaded (#" .. p:getReloadCount() .. ")" .. (#issues > 0 and (" with " .. #issues .. " warning(s)") or ""))
   end)
-  p:onError(function(errs)
-    issues = errs or {}
-    addLog("reload refused: " .. #errs .. " problem(s); previous pack kept")
+  p:onError(function(e)
+    issues = e or {}
+    addLog("reload refused: " .. #issues .. " problem(s); previous pack kept")
   end)
   p.cues:on("flash", function() flash = 1 end)
   p.cues:on("mood", function(d) addLog("mood -> " .. tostring(d)) end)
@@ -125,40 +134,49 @@ function love.load(args)
   proj:note("Pad", "B3", 0.4)
   clock:start()
 
-  if out then
-    out:onBlock(function(dt)
-      clock:update(dt)
-      sunvox.update(dt)
-      p.macros:update(dt)
-      p.cues:update(dt)
-      p.buses:update(dt)
-    end)
+  if out and not blockHooked then
+    out:onBlock(function(dt) stepAudio(dt) end)
+    blockHooked = true
   end
 
   ov = overlayMod.new{ proj = proj, clock = clock, output = out, buses = p.buses, macros = p.macros,
     cues = p.cues, pack = p, toggleKey = "f3", title = "pack bench", x = 718, y = 12, width = 370 }
   addLog("loaded " .. PACK_PATH)
-  status = status or (offline and "offline" or "LÖVE output (D0)")
+  status = offline and "offline" or "LÖVE output (D0)"
+  return true
+end
+
+function love.load(args)
+  if love.keyboard and love.keyboard.setKeyRepeat then love.keyboard.setKeyRepeat(true) end
+  offline = wantOffline(args)
+  if not sunvox.isInitialized() then
+    local ok, err = sunvox.init{ offline = true, freq = 48000, libpath = libPath() }
+    if not ok then status = tostring(err); return end
+  end
+  if not offline then
+    local o, err = outputMod.new{ sampleRate = 48000, block = 480, buffers = 7, limiter = true }
+    if o then out = o else
+      offline = true
+      status = "no LÖVE output (" .. tostring(err):sub(1, 50) .. "); rendering offline"
+    end
+  end
+
+  PACK_PATH = findPack()
+  loadPack()
 end
 
 function love.update(dt)
-  if not proj then return end
   dt = math.min(dt, 0.1)
   if ov then ov:update(dt) end
   flash = math.max(0, flash - dt * 3)
+  if not proj or not p then return end
   if out then
     local n, err = out:update()
     if not n then addLog("output: " .. tostring(err)) end
     p:update(dt)
   else
-    clock:update(dt)
-    sunvox.update(dt)
-    if p then
-      p.macros:update(dt)
-      p.cues:update(dt)
-      p.buses:update(dt)
-      p:update(dt)
-    end
+    stepAudio(dt)
+    p:update(dt)
     sampleAcc = sampleAcc + dt * (sunvox.getSampleRate() or 44100)
     local n = math.floor(sampleAcc)
     sampleAcc = sampleAcc - n
@@ -184,7 +202,10 @@ end
 
 function love.keypressed(key, _, repeatKey)
   if ov and ov:keypressed(key) then return end
-  if not p then return end
+  if not p then
+    if key == "r" and PACK_PATH then loadPack() end
+    return
+  end
   if repeatKey and key ~= "left" and key ~= "right" then return end
   local n = tonumber(key)
   if n and CUE_KEYS[n] and p.cues then

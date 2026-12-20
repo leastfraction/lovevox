@@ -4,8 +4,9 @@ A short, single-player arcade campaign for LÖVE 11.5 and LuaJIT.
 Five stages, 200 reproducible FM settings, a harder encore circuit, two
 display modes, and an in-game recording and score export system.
 
-Run `love game` in this directory. On Windows you can also drop the
-`game` folder onto `love.exe`. No package manager, network or external
+Run `love examples/skipjack_v13` from the repository root (or `love .` in
+this directory). On Windows you can drop `examples/skipjack_v13` onto
+`love.exe`. Press `F3` in game to toggle the D5 debug overlay. No package manager, network or external
 SunVox installation is needed. Choose New Broadcast, then launch with
 Enter. The title-screen Tab demo is a useful way to see the controls.
 
@@ -49,12 +50,17 @@ reload spans 0.18 beats to either side. It is optional for parries.
 | ocean.lua, menu.lua | Game view, radar, interface and mixing desk |
 | radio.lua | Two live SunVox graphs, clock, harmony, SFX and WAV writer |
 | pressing.lua | MIDI writer and native tracker arrangement export |
-| sunvox.lua, sunvox/ | Unmodified lovevox library and helpers |
-| libs/, licenses/ | Native SunVox libraries and required notices |
+| audio_pack.lua | D4 data packs for the FX and music graphs |
+| (repo root) sunvox.lua, sunvox/ | Shared lovevox library and v1.3 helpers (staged by build.py) |
+| (repo root) libs/, licenses/ | Native SunVox libraries and notices (staged by build.py) |
 
 ## Technical notes
 
-* This uses lovevox revision [d5f0ebd](https://github.com/leastfraction/lovevox/commit/d5f0ebd2deb3d0050918e6ef39ff740f7c70911f).
+* This is the lovevox v1.3 port using `sunvox.output`, `sunvox.macros`,
+  `sunvox.cues`, `sunvox.buses`, `sunvox.pack`, and `sunvox.overlay`
+  from the parent repository checkout. `build.py` stages `sunvox.lua`,
+  `sunvox/`, the five desktop native libraries from `libs/`, and current
+  notices into a self-contained `Skipjack.love`.
   The five included SunVox 2.1.4d binaries match the repository's SHA-256 list.
   The portable build includes Windows x64, Linux x64 and arm64, and
   macOS x64 and arm64. Operating system policy and the installed LÖVE

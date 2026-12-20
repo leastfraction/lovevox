@@ -2,7 +2,9 @@
 
 The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83b328feca1/afa3b90e-75a6-4503-a627-667723d5d34c>.
 
-## v1.2 Foundations (complete)
+`sunvox.VERSION` remains `1.2.0` until the v1.3 release is tagged.
+
+## v1.2 Foundations (released)
 
 - F1 lookahead clock
 - F2 music theory
@@ -13,18 +15,18 @@ The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83
 - P1 Metronome garden (proof of concept)
 - R4 reliability pass
 
-## Planned for v1.3
-
-These are planned. This list does not commit to behaviour, scope, or dates.
+## v1.3 Design layer (implemented on `main`, pre-release)
 
 - Docs & release cleanup
 - D0 LÖVE output (`sunvox/output.lua`, optional)
 - D0b small binding gaps
-- D1 Macros
-- D2 Cues and elements
-- D3 Buses and ducking
-- D4 Data packs
-- D5 Debug overlay
-- P2 proof of concept: Pack bench + real-use port
+- D1 Macros (`sunvox/macros.lua`)
+- D2 Cues and elements (`sunvox/cues.lua`)
+- D3 Buses and ducking (`sunvox/buses.lua`)
+- D4 Data packs (`sunvox/pack.lua`)
+- D5 Debug overlay (`sunvox/overlay.lua`)
+- P2 proof of concept: `examples/pack_bench/` + `examples/skipjack_v13/`
+- R5 core reliability pass (merged on `main`)
+- R6 design-layer, examples, CI & docs reliability pass
 
-Where the code for these modules will live is decided in [CONTRIBUTING.md](CONTRIBUTING.md).
+Where the code for these modules lives is described in [CONTRIBUTING.md](CONTRIBUTING.md).
