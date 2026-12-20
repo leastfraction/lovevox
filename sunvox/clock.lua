@@ -691,6 +691,24 @@ local function installSource(self)
   self._installed = true
 end
 
+-- read-only telemetry (D5) -----------------------------------------------------------------------------------
+--- clock:isRunning() -> true between start() and stop().
+function Clock:isRunning() return self.running == true end
+
+--- clock:getLookahead() -> the lookahead window in seconds.
+function Clock:getLookahead() return self.lookahead end
+
+--- clock:getPendingCount() -> scheduled events not yet sent or cancelled (notes, note-offs, controllers,
+--- function calls and repeating steps).
+function Clock:getPendingCount()
+  local n = 0
+  for i = 1, #self.events do
+    local ev = self.events[i]
+    if not ev.cancelled and not ev.sent then n = n + 1 end
+  end
+  return n
+end
+
 --- Begin scheduling. A stopped clock resumes from the same musical time; it does not jump back to 0.
 function Clock:start()
   self.running = true

@@ -654,6 +654,32 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 - **Loading.** `pack.load(path)`, `pack.fromTable(tbl)` and `pack.fromJson(str)` return `p, issues`, or `nil, issues` when parsing or validation finds an error. If the opts name a `proj` or existing `macros`, `buses` or `cues`, the pack is applied at once; otherwise call `p:apply(ctx)`. `p.macros`, `p.buses` and `p.cues` are the objects it filled. Accessors: `p:getData()`, `p:getMeta()`, `p:getSnapshots()`, `p:getIssues()`, `p:getPath()`.
 - **Hot reload.** `p:watch([interval])`, `p:unwatch()`, `p:update(dt)`, `p:reload()`, `p:onReload(fn)`, `p:onError(fn)`. A change is seen through the file's modification time, size and a checksum (times are whole seconds), and is read only once it has stayed the same for one more poll. The new file is parsed and validated before anything live changes. A broken file leaves the running pack alone, calls `onError(issues)` and returns `false, issues`. A valid file replaces definitions: elements and cues (removed ones are dropped; running cues keep their old definition), bus gain, mute, solo, budget and priority, ducks, and macros, LFOs and envelopes, keeping current macro values. The project, the graph and bus topology are never changed by a reload: if `project`, `graph`, a bus's `module`/`build`/`from`/`to`, or the set of buses changed, the reload returns a `"warn"` saying a restart is needed. Ducks that involve a side-chain Compressor are also left for a restart when they change.
 
+### Debug overlay (D5)
+
+`sunvox/overlay.lua` is a small, toggleable HUD for development. `require("sunvox.overlay")`, then
+`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
+Every subsystem is optional, and only the ones you pass appear. Call `ov:update(dt)` once per frame, pass keys to `ov:keypressed(key)` (it returns `true` when it handled the toggle key, `f3` by default), and call `ov:draw()` last, on top of your game. Also `ov:toggle()`, `ov:setVisible(b)`, `ov:isVisible()`, `ov:setCompact(b)`. An optional `compactKey` toggles the compact layout, which drops the cue log and voice list.
+
+What it shows:
+
+- **project**: active tracks and module count.
+- **clock**: BPM, bar.beat.line, running or stopped, lookahead, pending scheduled events.
+- **output** (D0): queued and free buffers, latency, render cost per block (current and peak), underruns (highlighted), gain, limiter, paused.
+- **buses**: per-bus level bar, duck bar, duck dB, voices and budget, mute/solo badges, EQ carve.
+- **macros**: live value against target, and the LFO/envelope count.
+- **cues**: active cues, voices per element, and the last few log entries (fire, skip with reason, steal, emit).
+- **pack**: name, version, reload count, watch state, and the last reload error or warning.
+
+`ov:getSnapshot()` returns the same information as plain data, so it can be checked without a window. The overlay only reads; it never changes audio, and `draw()` saves and restores the colour, font, blend mode and line width.
+
+**Read-only telemetry getters** added for the overlay (all backward compatible):
+
+- clock: `clock:isRunning()`, `clock:getLookahead()`, `clock:getPendingCount()`
+- output: `output:getRenderCost()` returns `currentMs, peakMs` (time spent in `sunvox.render` for the last block); `output:resetPeakRenderCost()`
+- macros: `macros:getModCount()` returns `total, lfos, envs` (removed modulators not counted)
+- cues: `cues:getElementNames()`, `cues:getCueNames()` (sorted); opt-in event log `cues.new{ log = n }` or `cues:enableLog(n)` (`false` turns it off) and `cues:getLog()`, a ring buffer of the last `n` entries `{ seq, time, kind, cue, element, reason, bus, event, nested }`, oldest first, with `kind` `"fire"`, `"skip"`, `"steal"` or `"emit"`
+- pack: `p:getReloadCount()`, `p:getLastError()` (issues of the last failed reload, or nil)
+
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
@@ -677,6 +703,14 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 ### Data pack (D4)
 
 `examples/data_pack` builds its synth graph, buses, a duck, a `brightness` macro, elements and cues from `examples/data_pack/pack.lua` on disk. 1, 2 and 3 fire the cues `footstep`, `chime` and `radio_burst`; Up/Down move `brightness`, whose value is kept across reloads; R reloads now; W toggles auto-watch (on by default); M starts or stops the music chords. Edit `pack.lua` in a text editor and save: the change is heard live, the reload counter goes up, and a typo or bad value is shown with its path while the previous pack keeps playing. Changing the `graph` shows a warning that a restart is needed. Add `--offline` without an audio device. From the repo root: `love examples/data_pack`.
+
+### Pack bench (P2)
+
+`examples/pack_bench` shows all of v1.3 together, driven by `examples/pack_bench/pack.lua` on disk and played through the D0 LÖVE output (with the limiter). 1 to 5, or the cue buttons, fire `footstep`, `chime`, `thunder`, `radio_burst` and `mood_night` (which waits for the next bar). Drag the macro sliders, or press Tab to pick a macro and Left/Right to move it: `brightness` (MusicFilt cutoff in Hz, plus Bell FM brightness), `resonance` (MusicFilt Q), `space` (reverb wet) and `tone` (chord waveform), each with a live controller readout. The bus rows show level, ducking and EQ carving, with clickable M and S buttons. The radio burst ducks music and ambience and carves the music EQ middle; footsteps duck music a little. Edit `pack.lua` and save: the bench reloads it live, R reloads now, W toggles auto-watch, and a broken save shows a red banner while the previous pack keeps playing. F3 toggles the debug overlay. Add `--offline` without an audio device. From the repo root: `love examples/pack_bench`.
+
+### Skipjack v1.3 (P2 real-use port)
+
+`examples/skipjack_v13` is Skipjack with its audio (`game/radio.lua`) ported to the v1.3 modules, keeping the game fully playable and its public audio API unchanged. It uses the repository's own `sunvox.lua` and `sunvox/`, not a vendored copy, and leaves `examples/Skipjack src/` untouched. The port uses D0 `sunvox.output` (limiter, and a tap for the WAV tape and meters), `clock:everyAhead` for the 16th-note score, a D1 macro for the dive filter (`Depth.Freq`), D2 cues for the sound effects, D3 buses for fx and music with underwater and menu ducking, and D4 `game/audio_pack.lua` for both project graphs, the buses, the macro, the elements and the cues. F3 toggles the D5 debug overlay. From the repo root: `love examples/skipjack_v13` (the game's own checks: `love examples/skipjack_v13 --check` and `--live-check`).
 
 ### Skipjack (example game)
 

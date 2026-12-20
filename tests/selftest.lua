@@ -4564,6 +4564,9 @@ function T.run(ctx)
   T.busBenchSmoke()
   T.d4Tests()
   T.dataPackSmoke()
+  T.d5Tests()
+  T.packBenchSmoke()
+  T.skipjackSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -7231,6 +7234,436 @@ function T.dataPackSmoke()
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
   sunvox.new = origNew
+  sunvox.setAudioTimeSource(nil)
+  collectgarbage(); collectgarbage()
+end
+
+
+-- D5 + P2 ---------------------------------------------------------------------------------------------
+function T.d5Tests()
+  sunvox.setAudioTimeSource(nil)
+  local overlayMod = require("sunvox.overlay")
+  local function rejects(name, needle, fn, ...)
+    local e = errmsg(fn, ...)
+    check(name, e ~= nil and e:find(needle, 1, true) ~= nil, e or "no error")
+  end
+  local function newGraph()
+    local p = sunvox.new()
+    p:buildGraph({ scaled = "real", modules = {
+      { name = "Gen", type = "Generator", ctls = { Volume = 20000 } },
+      { name = "Bus", type = "Amplifier" },
+    }, routes = { { "Gen", "Bus" }, { "Bus", "Output" } } })
+    return p
+  end
+
+  section("D5 telemetry getters: clock")
+  local proj = newGraph()
+  local clock = clockMod.new(proj, { bpm = 120, lookahead = 0.07 })
+  check("clock:isRunning is false before start", clock:isRunning() == false)
+  clock:start()
+  check("clock:isRunning is true after start", clock:isRunning() == true)
+  check("clock:getLookahead returns the lookahead", math.abs(clock:getLookahead() - 0.07) < 1e-9, clock:getLookahead())
+  local p0 = clock:getPendingCount()
+  local h = clock:at(4, { module = "Gen", note = "C4", duration = 0.2 })
+  local p1 = clock:getPendingCount()
+  check("clock:getPendingCount counts a scheduled note", p1 == p0 + 1, p0 .. " -> " .. p1)
+  clock:cancel(h)
+  check("clock:getPendingCount drops a cancelled event", clock:getPendingCount() == p0, clock:getPendingCount())
+  clock:stop()
+  check("clock:isRunning is false after stop", clock:isRunning() == false)
+
+  section("D5 telemetry getters: macros, cues, pack")
+  local macros = macrosMod.new{}
+  macros:add("m", { value = 0.5 })
+  local t0, l0, e0 = macros:getModCount()
+  check("macros:getModCount starts at 0", t0 == 0 and l0 == 0 and e0 == 0)
+  local lfo = macros:lfo("lfo1", { target = "m", rate = 1, depth = 0.1 })
+  macros:env("env1", { target = "m", attack = 0.1, release = 0.1 })
+  local t1, l1, e1 = macros:getModCount()
+  check("macros:getModCount counts LFOs and envelopes", t1 == 2 and l1 == 1 and e1 == 1, table.concat({ t1, l1, e1 }, ","))
+  lfo:remove()
+  local t2, l2 = macros:getModCount()
+  check("macros:getModCount ignores removed modulators", t2 == 1 and l2 == 0, t2 .. "," .. l2)
+
+  local cues = cuesMod.new{ proj = proj }
+  cues:defineElement("b", { module = "Gen", note = "C4", duration = 0.1 })
+  cues:defineElement("a", { module = "Gen", note = "C4", duration = 0.1, chance = 0 })
+  cues:defineCue("zeta", { { element = "b" } })
+  cues:defineCue("alpha", { { element = "a" }, { emit = "flash" } })
+  local en, cn = cues:getElementNames(), cues:getCueNames()
+  check("cues:getElementNames is sorted", #en == 2 and en[1] == "a" and en[2] == "b", table.concat(en, ","))
+  check("cues:getCueNames is sorted", #cn == 2 and cn[1] == "alpha" and cn[2] == "zeta", table.concat(cn, ","))
+  check("cues:getLog is empty when the log is off", #cues:getLog() == 0)
+  cues:fire("zeta")
+  check("nothing is logged while the log is off", #cues:getLog() == 0)
+  cues:enableLog(3)
+  cues:fire("zeta")
+  cues:fire("alpha")
+  cues:update(0.01)
+  local lg = cues:getLog()
+  local kinds = {}
+  for _, e in ipairs(lg) do kinds[#kinds + 1] = e.kind end
+  check("cues log records fire, skip and emit", table.concat(kinds, ","):find("fire", 1, true) ~= nil
+    and table.concat(kinds, ","):find("skip", 1, true) ~= nil and table.concat(kinds, ","):find("emit", 1, true) ~= nil,
+    table.concat(kinds, ","))
+  for _ = 1, 5 do cues:fire("zeta") end
+  lg = cues:getLog()
+  check("cues log is a ring buffer of the requested size", #lg == 3, #lg)
+  check("cues log entries are in order with rising seq", lg[1].seq < lg[2].seq and lg[2].seq < lg[3].seq)
+  lg[1].kind = "changed"
+  check("cues:getLog returns copies", cues:getLog()[1].kind ~= "changed")
+  cues:enableLog(false)
+  check("enableLog(false) turns the log off", #cues:getLog() == 0)
+  rejects("cues.new log 0 is rejected", "log", cuesMod.new, { log = 0 })
+  rejects("cues:enableLog(1.5) is rejected", "whole number", function() return cues:enableLog(1.5) end)
+  local logged = cuesMod.new{ proj = proj, log = 4 }
+  check("cues.new{ log = n } enables the log", type(logged:getLog()) == "table")
+  cues:stopAll()
+
+  local pk = packMod.fromTable({ version = 1, meta = { name = "t" } }, { apply = false })
+  check("pack:getReloadCount starts at 0", pk:getReloadCount() == 0)
+  check("pack:getLastError is nil before any failure", pk:getLastError() == nil)
+
+  section("D5 telemetry getters: output render cost")
+  do
+    local src = { capacity = 7, queued = {} }
+    function src:getFreeBufferCount() return self.capacity - #self.queued end
+    function src:queue(sd) self.queued[#self.queued + 1] = sd; return true end
+    function src:play() end
+    function src:pause() end
+    function src:stop() end
+    function src:isPlaying() return true end
+    local function sd(n) local mem = ffi.new("int16_t[?]", n * 2); return { getFFIPointer = function() return mem end } end
+    if not sunvox.isInitialized() then sunvox.init{ offline = true } end
+    local o = outputMod.new{ _source = src, _newSoundData = sd }
+    if o then
+      local c0, pk0 = o:getRenderCost()
+      check("output:getRenderCost starts at 0, 0", c0 == 0 and pk0 == 0)
+      o:update()
+      local c1, pk1 = o:getRenderCost()
+      check("output:getRenderCost reports ms after rendering", type(c1) == "number" and c1 >= 0 and pk1 >= c1, tostring(c1) .. "," .. tostring(pk1))
+      o:resetPeakRenderCost()
+      local _, pk2 = o:getRenderCost()
+      check("output:resetPeakRenderCost resets the peak", pk2 == 0)
+      o:close()
+    else
+      check("output for render cost test", false)
+    end
+  end
+
+  section("D5 overlay: construction and validation")
+  check("overlay.lua loads", type(overlayMod) == "table" and type(overlayMod.new) == "function")
+  local empty = overlayMod.new()
+  check("overlay starts hidden", empty:isVisible() == false)
+  local es = empty:getSnapshot()
+  check("overlay with no subsystems has no sections", es.clock == nil and es.output == nil and es.buses == nil
+    and es.macros == nil and es.cues == nil and es.pack == nil and es.proj == nil)
+  rejects("overlay.new rejects unknown keys", "unknown opts key", overlayMod.new, { clok = clock })
+  rejects("overlay.new rejects a bad clock", "clock", overlayMod.new, { clock = {} })
+  rejects("overlay.new rejects a non-boolean visible", "visible", overlayMod.new, { visible = 1 })
+  rejects("overlay.new rejects a tiny width", "width", overlayMod.new, { width = 10 })
+  rejects("overlay:setVisible rejects non-booleans", "true or false", function() return empty:setVisible("yes") end)
+  check("overlay.new visible = true starts visible", overlayMod.new{ visible = true }:isVisible() == true)
+
+  section("D5 overlay: visibility and keys")
+  check("keypressed(f3) toggles and is handled", empty:keypressed("f3") == true and empty:isVisible() == true)
+  check("keypressed(f3) toggles back", empty:keypressed("f3") == true and empty:isVisible() == false)
+  check("other keys are not handled", empty:keypressed("a") == false and empty:isVisible() == false)
+  local custom = overlayMod.new{ toggleKey = "f9", compactKey = "f10" }
+  check("custom toggle key works", custom:keypressed("f3") == false and custom:keypressed("f9") == true and custom:isVisible())
+  check("compact key toggles compact", custom:keypressed("f10") == true and custom:isCompact() == true)
+  local nokey = overlayMod.new{ toggleKey = false }
+  check("toggleKey = false disables the toggle", nokey:keypressed("f3") == false)
+  empty:toggle(); check("toggle shows", empty:isVisible())
+  empty:setVisible(false); check("setVisible(false) hides", not empty:isVisible())
+  empty:setCompact(true); check("setCompact", empty:isCompact())
+  empty:update(0.5); empty:update(0.5)
+  check("update tracks frames and fps", empty:getSnapshot().frames == 2 and empty:getSnapshot().fps > 0)
+  rejects("update rejects negative dt", "dt", function() return empty:update(-1) end)
+
+  section("D5 overlay: snapshot across subsystems")
+  local buses = busesMod.new{ proj = proj }
+  buses:defineBus("music", { module = "Bus" })
+  local cues2 = cuesMod.new{ proj = proj, log = 8 }
+  cues2:defineElement("hit", { module = "Gen", note = "C4", duration = 0.1 })
+  cues2:defineCue("hit", { { element = "hit" } })
+  cues2:fire("hit")
+  clock:start()
+  local full = overlayMod.new{ proj = proj, clock = clock, buses = buses, macros = macros, cues = cues2, pack = pk, visible = true }
+  local s = full:getSnapshot()
+  check("snapshot has the project section", s.proj and type(s.proj.activeTracks) == "number" and s.proj.modules >= 2)
+  check("snapshot clock section", s.clock and s.clock.bpm == 120 and s.clock.running == true and s.clock.bar == 1
+    and math.abs(s.clock.lookahead - 0.07) < 1e-9 and type(s.clock.pending) == "number", s.clock and s.clock.bpm)
+  check("snapshot buses section", s.buses and #s.buses.list == 1 and s.buses.list[1].name == "music"
+    and type(s.buses.list[1].duckDb) == "number" and type(s.buses.list[1].carve) == "table")
+  check("snapshot macros section", s.macros and #s.macros.list == 1 and s.macros.list[1].name == "m" and s.macros.envs == 1)
+  check("snapshot cues section", s.cues and #s.cues.elements == 1 and s.cues.elements[1].name == "hit" and #s.cues.log >= 1)
+  check("snapshot pack section", s.pack and s.pack.name == "t" and s.pack.reloads == 0 and s.pack.watching == false)
+  local partial = overlayMod.new{ macros = macros }
+  local ps = partial:getSnapshot()
+  check("snapshot of a partial config only has that section", ps.macros ~= nil and ps.clock == nil and ps.buses == nil and ps.cues == nil)
+
+  section("D5 overlay: draw safety")
+  local g = love.graphics
+  g.setColor(0.2, 0.3, 0.4, 0.5)
+  local before = { g.getColor() }
+  full:setVisible(false)
+  check("draw returns false when hidden", full:draw() == false)
+  full:setVisible(true)
+  local okD, drew = pcall(full.draw, full)
+  check("draw works with every section", okD and drew == true, drew)
+  full:setCompact(true)
+  check("draw works in compact mode", pcall(full.draw, full))
+  check("draw works with no subsystems", pcall(function() empty:setVisible(true); empty:draw() end))
+  local edge = overlayMod.new{ proj = proj, clock = clock, buses = buses, macros = macros, cues = cues2, pack = pk,
+    visible = true, x = 9999, y = 9999 }
+  check("draw clamps an off-edge overlay inside the window", pcall(edge.draw, edge))
+  local after = { g.getColor() }
+  check("draw restores the colour", math.abs(before[1] - after[1]) < 1e-6 and math.abs(before[4] - after[4]) < 1e-6)
+  g.setColor(1, 1, 1, 1)
+  proj:close()
+  check("snapshot survives a closed project", pcall(full.getSnapshot, full))
+  clock:stop()
+  sunvox.setAudioTimeSource(nil)
+end
+
+function T.packBenchSmoke()
+  section("Pack bench smoke (examples/pack_bench/main.lua, offline)")
+  local path = "examples/pack_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/pack_bench/main.lua is present", false)
+    return
+  end
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    require = function(n)
+      if n == "sunvox" then return envSunvox end
+      if n == "sunvox.clock" then return clockMod end
+      if n == "sunvox.pack" then return packMod end
+      return require(n)
+    end,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io,
+  }, { __index = _G })
+  local created = {}
+  local origNew = sunvox.new
+  envSunvox.new = function(...)
+    local pr, e = origNew(...)
+    if pr then created[#created + 1] = pr end
+    return pr, e
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Pack bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  local b = type(envLove.getPackBench) == "function" and envLove.getPackBench() or nil
+  check("Pack bench exposes its state and loaded pack.lua", b ~= nil and b.pack ~= nil, b and (tostring(b.path) .. " " .. packMod.formatIssues(b.issues or {})) or "no state")
+  if okLoad and b and b.pack then
+    local okRun, runErr = true, nil
+    local heard = 0
+    local origRender = sunvox.render
+    envSunvox.render = function(n, ...)
+      local buf, e = origRender(n, ...)
+      if buf then
+        for i = 0, n * 2 - 1 do if math.abs(buf[i]) > 0.01 then heard = heard + 1; break end end
+      end
+      return buf, e
+    end
+    local function listen(n)
+      for _ = 1, n do
+        local ok, e = pcall(envLove.update, 1 / 60)
+        if not ok then okRun, runErr = false, e; return end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    listen(60)
+    check("Pack bench makes sound", heard > 0, heard .. " blocks")
+    local pk = b.pack
+    check("pack bench loaded its pack", pk:getMeta().name == "Pack bench")
+    do
+      local mn = pk:getData().cues.mood_night
+      local hasChime = false
+      for _, st in ipairs(mn.steps or mn) do if st.element == "chime" then hasChime = true end end
+      check("mood_night does not unexpectedly trigger chime", not hasChime)
+    end
+    for i, cue in ipairs({ "footstep", "chime", "thunder", "radio_burst", "mood_night" }) do
+      key(tostring(i))
+    end
+    listen(30)
+    local log = pk.cues:getLog()
+    check("keys 1-5 fire the pack cues (logged)", #log >= 5, #log)
+    -- macros: keyboard
+    local names = pk.macros:getNames()
+    check("pack bench has four macros", #names == 4, table.concat(names, ","))
+    local function idx(n) for i, x in ipairs(names) do if x == n then return i end end end
+    local hz0 = b.proj:getCtl("MusicFilt", "Freq", 0)
+    key("right"); key("right"); listen(30)
+    local hz1 = b.proj:getCtl("MusicFilt", "Freq", 0)
+    check("Right raises brightness and MusicFilt Freq", hz1 > hz0, hz0 .. " -> " .. hz1)
+    key("left"); key("left"); key("left"); listen(30)
+    local hz2 = b.proj:getCtl("MusicFilt", "Freq", 0)
+    check("Left lowers MusicFilt Freq", hz2 < hz1, hz1 .. " -> " .. hz2)
+    -- each macro moves a real controller
+    local targets = { resonance = { "MusicFilt", "Q" }, space = { "Space", "Wet" }, tone = { "Chord", "Waveform" } }
+    for name, t in pairs(targets) do
+      local before = b.proj:getCtl(t[1], t[2], 0)
+      local v0 = pk.macros:getTarget(name)
+      pk.macros:set(name, v0 < 0.5 and 0.95 or 0.05)
+      listen(60)
+      local after = b.proj:getCtl(t[1], t[2], 0)
+      check("macro " .. name .. " moves " .. t[1] .. " " .. t[2], math.abs(after - before) > 0, before .. " -> " .. after)
+    end
+    -- mouse: drag the brightness slider to the right end
+    local sl = b.sliders
+    local bi = idx("brightness")
+    local sy = sl.y0 + (bi - 1) * sl.dy + 4
+    local okm, mErr = pcall(function()
+      envLove.mousepressed(sl.x + 5, sy, 1)
+      envLove.mousemoved(sl.x + sl.w - 2, sy)
+      envLove.mousereleased(sl.x + sl.w - 2, sy, 1)
+    end)
+    listen(60)
+    check("dragging the brightness slider works", okm, mErr)
+    check("dragging right raises the brightness target", pk.macros:getTarget("brightness") > 0.9, pk.macros:getTarget("brightness"))
+    -- mouse: cue button
+    local cb = b.cueButtons
+    local fires0 = #pk.cues:getLog()
+    pcall(envLove.mousepressed, cb.x + 10, cb.y0 + 10, 1)
+    listen(5)
+    check("clicking a cue button fires a cue", #pk.cues:getLog() > fires0)
+    -- mouse: mute / solo
+    local bb = b.busButtons
+    local first = pk.buses:getBusNames()[1]
+    pcall(envLove.mousepressed, bb.x + 380 + 10, bb.y0 + 10, 1)
+    check("clicking M mutes the first bus", pk.buses:isMuted(first))
+    pcall(envLove.mousepressed, bb.x + 380 + 10, bb.y0 + 10, 1)
+    check("clicking M again unmutes", not pk.buses:isMuted(first))
+    pcall(envLove.mousepressed, bb.x + 410 + 10, bb.y0 + 10, 1)
+    check("clicking S solos the first bus", pk.buses:isSolo(first))
+    pcall(envLove.mousepressed, bb.x + 410 + 10, bb.y0 + 10, 1)
+    check("clicking S again unsolos", not pk.buses:isSolo(first))
+    -- overlay
+    check("overlay starts hidden", b.overlay and not b.overlay:isVisible())
+    key("f3")
+    check("F3 shows the overlay", b.overlay:isVisible())
+    local snap = b.overlay:getSnapshot()
+    check("overlay snapshot has clock, buses, macros, cues and pack", snap.clock and snap.buses and snap.macros and snap.cues and snap.pack)
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Pack bench draws with the overlay, no error", okDraw, drawErr)
+    key("f3")
+    check("F3 hides the overlay again", not b.overlay:isVisible())
+    -- reload
+    key("w"); check("W turns auto-watch off", not pk:isWatching())
+    key("w"); check("W turns auto-watch on", pk:isWatching())
+    local r0 = pk:getReloadCount()
+    key("r"); listen(5)
+    check("R reloads the pack", pk:getReloadCount() == r0 + 1, pk:getReloadCount())
+    local okDraw2, drawErr2 = pcall(envLove.draw)
+    check("Pack bench runs its controls and draws, no error", okRun and okDraw2, runErr or drawErr2)
+    envSunvox.render = origRender
+  end
+  if b and b.clock then pcall(b.clock.stop, b.clock) end
+  pcall(envLove.quit)
+  for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+  sunvox.new = origNew
+  sunvox.setAudioTimeSource(nil)
+  collectgarbage(); collectgarbage()
+end
+
+function T.skipjackSmoke()
+  section("Skipjack v1.3 smoke (examples/skipjack_v13, offline)")
+  local path = "examples/skipjack_v13/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/skipjack_v13/main.lua is present", false)
+    return
+  end
+  check("examples/Skipjack src is untouched (still vendored)", love.filesystem.getInfo("examples/Skipjack src/game/sunvox.lua") ~= nil)
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io, os = os,
+  }, { __index = _G })
+  env.require = function(n)
+    if n == "sunvox" then return envSunvox end
+    local ok, m = pcall(require, n)
+    if ok then return m end
+    error(m, 2)
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  -- the root chunk installs the game/ searcher on the real package table and runs game/main.lua in its own env?
+  check("Skipjack v1.3 root main.lua runs", okChunk, chunkErr)
+  local okLoad, loadErr = pcall(envLove.load, {})
+  check("Skipjack v1.3 love.load succeeds", okLoad, loadErr)
+  local info = type(envLove.getSkipjackV13) == "function" and envLove.getSkipjackV13() or nil
+  check("Skipjack v1.3 exposes its state for tests", info ~= nil)
+  if info then
+    local A = info.radio
+    check("radio uses the repository sunvox (v1.3 modules load)", A.debugObjects ~= nil)
+    check("radio started", A.active == true, A.error)
+    local d = A.debugObjects()
+    check("radio built D3 buses, D1 macros and D2 cues", d.buses ~= nil and d.macros ~= nil and d.cues ~= nil)
+    local heard, blocks = 0, 0
+    local okRun, runErr = true, nil
+    for i = 1, 240 do
+      local ok, e = pcall(envLove.update, 1 / 60)
+      if not ok then okRun, runErr = false, e; break end
+      if i % 20 == 0 and A.active then
+        local sd = A.block()
+        blocks = blocks + 1
+        local ptr = ffi.cast("int16_t*", sd:getFFIPointer())
+        for k = 0, 480 * 2 - 1 do if math.abs(ptr[k]) > 300 then heard = heard + 1; break end end
+      end
+    end
+    check("Skipjack v1.3 steps frames without error", okRun, runErr)
+    check("Skipjack v1.3 renders non-silent audio", heard > 0, heard .. " of " .. blocks .. " sampled blocks")
+    check("the score clock advanced through everyAhead", A.beat > 0, A.beat)
+    -- SFX cues
+    local before = #d.cues:getLog()
+    for _, n in ipairs({ "gun", "boom", "launch", "menu", "damage", "clear" }) do A.sfx(n) end
+    local after = #d.cues:getLog()
+    check("SFX verbs fire D2 cues (logged)", after > before, before .. " -> " .. after)
+    for _ = 1, 30 do A.block() end
+    -- dive macro
+    local f0 = A.music:getCtl("Depth", "Freq", 0)
+    A.mix(A.layers, true, false, false, false)
+    for _ = 1, 60 do A.block() end
+    local f1 = A.music:getCtl("Depth", "Freq", 0)
+    check("diving closes the Depth filter through the macro", f1 < f0, f0 .. " -> " .. f1)
+    check("diving ducks the music bus", d.buses:getDuck("music") < -0.5, d.buses:getDuck("music"))
+    A.mix(A.layers, false, false, false, false)
+    for _ = 1, 90 do A.block() end
+    check("surfacing releases the duck", d.buses:getDuck("music") > -0.5, d.buses:getDuck("music"))
+    -- overlay
+    info = envLove.getSkipjackV13()
+    local ov = info.overlay
+    check("Skipjack overlay exists and starts hidden", ov and not ov:isVisible())
+    if ov then
+      envLove.keypressed("f3")
+      check("F3 shows the Skipjack overlay", ov:isVisible())
+      local okD, dErr = pcall(envLove.draw)
+      check("Skipjack draws with the overlay, no error", okD, dErr)
+      envLove.keypressed("f3")
+      info = envLove.getSkipjackV13()
+      check("F3 hides the Skipjack overlay", not info.overlay:isVisible())
+    end
+    local okD2, dErr2 = pcall(envLove.draw)
+    check("Skipjack draws, no error", okD2, dErr2)
+  end
+  pcall(envLove.quit)
   sunvox.setAudioTimeSource(nil)
   collectgarbage(); collectgarbage()
 end

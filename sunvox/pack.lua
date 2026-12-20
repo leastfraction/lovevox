@@ -1364,6 +1364,17 @@ function Pack:getIssues() return self.issues end
 function Pack:getPath() return self.path end
 function Pack:isApplied() return self.applied == true end
 
+--- p:getReloadCount() -> number of reloads applied so far (failed reloads are not counted).
+function Pack:getReloadCount() return self.reloads end
+
+--- p:getLastError() -> issues of the last failed reload (a copy), or nil when the last reload succeeded.
+function Pack:getLastError()
+  if not self.lastError then return nil end
+  local out = {}
+  for i, e in ipairs(self.lastError) do out[i] = { path = e.path, message = e.message, severity = e.severity } end
+  return out
+end
+
 --- p:attach(name, hook) -> p. Attaches a function (cue fn steps, fn macro targets) or a shader to a hook
 --- name used in the pack. Attach hooks before p:apply(); a hook attached later is picked up by the next
 --- p:reload().

@@ -136,7 +136,7 @@ local function fail(self, err)
 end
 
 -- construction ---------------------------------------------------------------------------------------------
-local NEW_KEYS = { proj = true, clock = true, rng = true, macros = true, seed = true, buses = true }
+local NEW_KEYS = { proj = true, clock = true, rng = true, macros = true, seed = true, buses = true, log = true }
 
 --- cues.new(opts) -> cues.
 --- opts.proj: default project for elements and controller steps. opts.clock: optional sunvox.clock clock, for
@@ -163,11 +163,18 @@ function cues.new(opts)
     if not ok then error(fn .. ": opts.seed: " .. strip(s), 2) end
     stream = s
   end
-  return setmetatable({
+  if opts.log ~= nil and opts.log ~= false then
+    if type(opts.log) ~= "number" or opts.log ~= math.floor(opts.log) or opts.log < 1 then
+      error(fn .. ": opts.log must be a whole number >= 1 (ring-buffer size) or false, got " .. show(opts.log), 2)
+    end
+  end
+  local self = setmetatable({
     proj = opts.proj, clock = opts.clock, macros = opts.macros, rng = stream, buses = opts.buses,
     elements = {}, cues = {}, handlers = {}, voices = {}, instances = {}, fades = {},
     time = 0, serial = 0, depth = 0, panBase = {}, reserved = setmetatable({}, { __mode = "k" }),
   }, Cues)
+  if type(opts.log) == "number" then self:enableLog(opts.log) end
+  return self
 end
 
 -- elements -------------------------------------------------------------------------------------------------
@@ -502,7 +509,25 @@ function Cues:off(event, fn)
   if #h == 0 then self.handlers[event] = nil end
 end
 
+local function logPush(self, entry)
+  local lg = self.log
+  if not lg then return end
+  entry.time = self.time
+  entry.seq = (self.logSeq or 0) + 1
+  self.logSeq = entry.seq
+  lg[#lg + 1] = entry
+  if #lg > self.logSize then table.remove(lg, 1) end
+end
+
 local function emitEvent(self, event, data, params, cueName)
+  if self.log then
+    if event == "skip" or event == "steal" then
+      logPush(self, { kind = event, element = data and data.element, reason = data and data.reason,
+        cue = cueName, bus = data and data.bus })
+    else
+      logPush(self, { kind = "emit", event = event, cue = cueName })
+    end
+  end
   local h = self.handlers[event]
   if not h then return end
   local copy = {}
@@ -959,8 +984,12 @@ fireCue = function(self, name, params, parent, anchorBeat)
   local def = self.cues[name]
   if not def then error("cues: no cue named " .. show(name), 0) end
   params = tableArg(params, "cues.fire", "params", 3)
-  if def.chance ~= nil and def.chance < 1 and not self.rng:chance(def.chance) then return nil, "chance" end
+  if def.chance ~= nil and def.chance < 1 and not self.rng:chance(def.chance) then
+    logPush(self, { kind = "skip", cue = name, reason = "chance" })
+    return nil, "chance"
+  end
   if def.cooldown and def.cooldown > 0 and def.lastFire and self.time - def.lastFire < def.cooldown - 1e-12 then
+    logPush(self, { kind = "skip", cue = name, reason = "cooldown" })
     return nil, "cooldown"
   end
   def.lastFire = self.time
@@ -968,6 +997,7 @@ fireCue = function(self, name, params, parent, anchorBeat)
   local inst = { def = def, name = name, params = copyParams(params), pending = {}, voices = {}, children = {},
     serial = self.serial, stopped = false, parent = parent }
   self.instances[#self.instances + 1] = inst
+  logPush(self, { kind = "fire", cue = name, nested = parent ~= nil or nil })
 
   local quant = params.quant
   if quant == nil then quant = def.quant end
@@ -1166,6 +1196,46 @@ function Cues:getActive()
       seen[i.name] = true
       out[#out + 1] = i.name
     end
+  end
+  return out
+end
+
+local function sortedNames(t)
+  local out = {}
+  for n in pairs(t) do out[#out + 1] = n end
+  table.sort(out)
+  return out
+end
+
+--- c:getElementNames() -> array of element names, sorted.
+function Cues:getElementNames() return sortedNames(self.elements) end
+
+--- c:getCueNames() -> array of cue names, sorted.
+function Cues:getCueNames() return sortedNames(self.cues) end
+
+--- c:enableLog(n) -> c. Keeps the last n log entries (fire, skip, steal, emit) for c:getLog(); n = false
+--- or nil turns the log off and forgets it.
+function Cues:enableLog(n)
+  local fn = "cues.enableLog"
+  if n == nil or n == false then self.log, self.logSize = nil, nil; return self end
+  if type(n) ~= "number" or n ~= math.floor(n) or n < 1 then
+    error(fn .. ": n must be a whole number >= 1, false or nil, got " .. show(n), 2)
+  end
+  local old = self.log or {}
+  local lg = {}
+  for i = math.max(1, #old - n + 1), #old do lg[#lg + 1] = old[i] end
+  self.log, self.logSize = lg, n
+  return self
+end
+
+--- c:getLog() -> array of copies { seq, time, kind, cue, element, reason, bus, event, nested }, oldest first
+--- (empty when the log is off). kind is "fire", "skip", "steal" or "emit".
+function Cues:getLog()
+  local out = {}
+  for i, e in ipairs(self.log or {}) do
+    local c = {}
+    for k, v in pairs(e) do c[k] = v end
+    out[i] = c
   end
   return out
 end

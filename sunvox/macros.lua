@@ -748,6 +748,18 @@ function Macros:update(dt)
 end
 
 -- scenes ---------------------------------------------------------------------------------------------------
+--- m:getModCount() -> total, lfos, envs: modulators (LFOs and envelopes) that have not been removed.
+function Macros:getModCount()
+  local total, lfos, envs = 0, 0, 0
+  for _, mo in ipairs(self.mods) do
+    if not mo.removed then
+      total = total + 1
+      if mo.kind == "lfo" then lfos = lfos + 1 else envs = envs + 1 end
+    end
+  end
+  return total, lfos, envs
+end
+
 --- m:getValues() -> { [name] = target value } for every macro (plain data, for scenes and saves).
 function Macros:getValues()
   local out = {}

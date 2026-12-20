@@ -24,6 +24,13 @@ local ffi = require("ffi")
 local A = sunvox._args
 local intArg, rangeArg = A.intArg, A.rangeArg
 
+local function nowSeconds()
+  local l = rawget(_G, "love")
+  local t = type(l) == "table" and l.timer or nil
+  if t and t.getTime then return t.getTime() end
+  return os.clock()
+end
+
 local output = {}
 local Output = {}
 Output.__index = Output
@@ -125,7 +132,7 @@ function output.new(opts)
     rate = rate, block = block, buffers = buffers, gain = gain, limiter = opts.limiter == true,
     onBlockFn = onBlock, tapFn = tap, source = source, pool = pool, ptrs = ptrs, slot = 0,
     blockIndex = 0, renderedFrames = 0, underruns = 0, started = false, paused = false, closed = false,
-    int16 = nil,
+    int16 = nil, renderCostMs = 0, peakRenderCostMs = 0,
   }, Output)
 end
 
@@ -151,7 +158,11 @@ function Output:update()
   for _ = 1, free do
     self.blockIndex = self.blockIndex + 1
     if self.onBlockFn then self.onBlockFn(bs, self.blockIndex) end
+    local t0 = nowSeconds()
     local raw = sunvox.render(self.block)
+    local cost = (nowSeconds() - t0) * 1000
+    self.renderCostMs = cost
+    if cost > self.peakRenderCostMs then self.peakRenderCostMs = cost end
     if self.int16 == nil then self.int16 = ffi.istype("int16_t[?]", raw) or ffi.istype("int16_t*", raw) end   -- render returns an array cdata
     self.slot = self.slot % buffers + 1
     local dst = self.ptrs[self.slot]
@@ -218,6 +229,13 @@ function Output:getPlaybackTime()
 end
 function Output:getUnderruns() return self.underruns end
 function Output:getSource() return self.source end
+
+--- output:getRenderCost() -> currentMs, peakMs: wall time spent in sunvox.render for the last rendered block,
+--- and the largest such time since the output started (or since resetPeakRenderCost()).
+function Output:getRenderCost() return self.renderCostMs, self.peakRenderCostMs end
+
+--- output:resetPeakRenderCost() -> the output. The peak starts again from 0.
+function Output:resetPeakRenderCost() self.peakRenderCostMs = 0; return self end
 
 -- transport -------------------------------------------------------------------------------------------------
 --- Pause playback. Pending audio stays queued; update() renders nothing and counts no underruns.
