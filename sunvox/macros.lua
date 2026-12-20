@@ -352,6 +352,46 @@ local function writeTarget(tg, value, srcName)
   return true
 end
 
+--- m:remove(name) -> true. Removes a macro added with m:add, for data packs that reload definitions. Its
+--- mappings, the chains into and out of it, and the LFOs and envelopes aimed at it are detached too. Macros
+--- chained from it keep their current values.
+function Macros:remove(name)
+  local fn = "macros.remove"
+  local d = getMacro(self, name, fn, 2)
+  for _, tg in ipairs(d.targets) do tg.removed = true end
+  for _, mo in ipairs(d.mods) do mo.removed = true end
+  for _, c in ipairs(self.chains) do
+    if c.src == d or c.dest == d then c.removed = true end
+  end
+  self.macros[name] = nil
+  for i, n in ipairs(self.order) do
+    if n == name then table.remove(self.order, i); break end
+  end
+  return true
+end
+
+--- m:configure(name, opts) -> name. Changes min, max and/or smooth of an existing macro (same keys as m:add
+--- except value), keeping its current base and target, clamped to a new range.
+function Macros:configure(name, opts)
+  local fn = "macros.configure"
+  local d = getMacro(self, name, fn, 2)
+  opts = optsArg(opts, fn, 2)
+  for k in pairs(opts) do
+    if k ~= "min" and k ~= "max" and k ~= "smooth" then
+      error(fn .. ": unknown key " .. show(k) .. ". Valid keys: max, min, smooth", 2)
+    end
+  end
+  local lo = opts.min == nil and d.min or opts.min
+  local hi = opts.max == nil and d.max or opts.max
+  finiteArg(lo, fn, "opts.min", 3); finiteArg(hi, fn, "opts.max", 3)
+  if lo >= hi then error(fn .. ": opts.min must be less than opts.max, got " .. lo .. " and " .. hi, 2) end
+  if opts.smooth ~= nil then rangeArg(opts.smooth, fn, "opts.smooth", 0, nil, 3); d.smooth = opts.smooth end
+  d.min, d.max = lo, hi
+  d.base, d.target = clamp(d.base, lo, hi), clamp(d.target, lo, hi)
+  if d.ramp then d.ramp.from, d.ramp.to = clamp(d.ramp.from, lo, hi), clamp(d.ramp.to, lo, hi) end
+  return name
+end
+
 --- handle:remove() -> true if it was attached until now.
 function Target:remove()
   if self.removed then return false end

@@ -999,6 +999,37 @@ function Buses:getDucks()
   return out
 end
 
+--- b:removeDuck(duck) -> true if it was defined until now. Turns the duck off (a side-chain duck disconnects
+--- its source and raises the threshold) and forgets it, for data packs that reload duck definitions. A
+--- Compressor that defineDuck inserted stays in the graph.
+function Buses:removeDuck(d)
+  local fn = "buses.removeDuck"
+  if type(d) ~= "table" or not MODES[d.mode] or d.cur == nil then error(fn .. ": duck must be a duck from defineDuck", 2) end
+  for i, x in ipairs(self.ducks) do
+    if x == d then
+      self:setDuckEnabled(d, false)
+      table.remove(self.ducks, i)
+      return true
+    end
+  end
+  return false
+end
+
+--- b:configure(name, opts) -> name. Changes budget (voices, or false for no limit) and/or priority of a bus
+--- without redefining it, so a built bus is not built again. For data packs that reload definitions.
+function Buses:configure(name, opts)
+  local fn = "buses.configure"
+  local b = getBus(self, name, fn)
+  opts = tableArg(opts, fn, "opts", 2)
+  unknownKeys(opts, { budget = true, priority = true }, "opts", fn, 2)
+  if opts.budget ~= nil then
+    if opts.budget == false then b.budget = nil
+    else intArg(opts.budget, fn, "opts.budget", 0, nil, 3); b.budget = opts.budget end
+  end
+  if opts.priority ~= nil then finiteArg(opts.priority, fn, "opts.priority", 3); b.priority = opts.priority end
+  return name
+end
+
 --- b:setDuckEnabled(duck, on) -> on. Turns a duck off or on. A duck that is off does not lower its targets,
 --- and turning a logical or level duck off resets its envelope and hold timers so re-enabling it starts clean.
 --- For a side-chain duck, off raises the threshold, disconnects the source and clears Side-chain input; on

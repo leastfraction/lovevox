@@ -40,6 +40,7 @@ local musicMod
 local rhythmMod
 local rngMod
 local macrosMod, cuesMod, busesMod
+local packMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -3055,6 +3056,7 @@ function T.run(ctx)
   macrosMod = loadStrict("sunvox/macros.lua", "sunvox.macros")
   cuesMod = loadStrict("sunvox/cues.lua", "sunvox.cues")
   busesMod = loadStrict("sunvox/buses.lua", "sunvox.buses")
+  packMod = loadStrict("sunvox/pack.lua", "sunvox.pack")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -4560,6 +4562,8 @@ function T.run(ctx)
   T.cueBenchSmoke()
   T.d3Tests()
   T.busBenchSmoke()
+  T.d4Tests()
+  T.dataPackSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -6761,6 +6765,402 @@ function T.busBenchSmoke()
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
   sunvox.new = origNew
+  collectgarbage(); collectgarbage()
+end
+
+
+-- D4: sunvox/pack.lua, in its own function (T.run is close to LuaJIT's 200-local limit).
+function T.d4Tests()
+  sunvox.setAudioTimeSource(nil)
+  local pack = packMod
+  local function has(issues, path, needle, severity)
+    for _, i in ipairs(issues or {}) do
+      if (path == nil or i.path == path) and (needle == nil or tostring(i.message):find(needle, 1, true))
+          and (severity == nil or i.severity == severity) then return true end
+    end
+    return false
+  end
+  local function text(issues) return pack.formatIssues(issues) end
+
+  section("D4 data packs: JSON decoder")
+  local v, e = pack.decodeJson('{"a":[1,2.5,-3e2,true,false,null,"x\\u00e9\\ud83d\\ude00\\n\\t\\"\\\\"],"b":{},"c":[]}')
+  check("JSON: objects, arrays, numbers, booleans, null, strings", v ~= nil and v.a[1] == 1 and v.a[2] == 2.5 and v.a[3] == -300
+    and v.a[4] == true and v.a[5] == false and type(v.b) == "table" and type(v.c) == "table", e)
+  check("JSON: \\u00e9 and surrogate pair become UTF-8, escapes decoded",
+    v and v.a[6] == "x\195\169\240\159\152\128\n\t\"\\", v and ("%q"):format(v.a[7]))
+  local bv, be = pack.decodeJson("\239\187\191  [1]  ")
+  check("JSON: BOM and surrounding whitespace accepted", bv and bv[1] == 1, be)
+  local bad = {
+    { '{"a":01}', "line 1, column 6", "bad number" },
+    { '[1,]', "column 4", "unexpected" },
+    { '{"a" 1}', "column 6", "':'" },
+    { '"\\ud83d"', "column 2", "lone high surrogate" },
+    { '"\\x"', "column 2", "bad escape" },
+    { '{\n  "a": }', "line 2, column 8", "unexpected" },
+    { '"abc', "column 1", "unterminated" },
+    { '[1] x', "column 5", "after" },
+    { '"a\nb"', "column 3", "control" },
+    { '', "column 1", "end of input" },
+  }
+  for _, c in ipairs(bad) do
+    local r, err = pack.decodeJson(c[1])
+    check("JSON error: " .. ("%q"):format(c[1]), r == nil and err:find(c[2], 1, true) ~= nil and err:find(c[3], 1, true) ~= nil, err)
+  end
+  check("JSON: non-string input returns nil, err", pack.decodeJson(5) == nil)
+
+  section("D4 data packs: Lua sandbox")
+  local d, iss = pack.parseLua("return { a = 1, b = { 'x', true }, s = 'ok' }")
+  check("sandbox: plain data loads", d and d.a == 1 and d.b[1] == "x" and d.b[2] == true and #iss == 0, text(iss))
+  for _, g in ipairs({ "os", "io", "require", "_G", "loadstring", "love", "package", "dofile" }) do
+    local r, i2 = pack.parseLua("return { x = " .. g .. ".field }")
+    check("sandbox: global " .. g .. " is unavailable", r == nil and has(i2, nil, "nil value"), text(i2))
+  end
+  local r, i2 = pack.parseLua(string.dump(function() return {} end))
+  check("sandbox: bytecode (leading 0x1B) refused", r == nil and has(i2, nil, "bytecode"), text(i2))
+  r, i2 = pack.parseLua("return { f = function() end }")
+  check("sandbox: functions in the result refused", r == nil and has(i2, "f", "function"), text(i2))
+  r, i2 = pack.parseLua("local t = {} t.self = t return t")
+  check("sandbox: cycles refused", r == nil and has(i2, "self", "cycle"), text(i2))
+  local deep = "return " .. string.rep("{ a = ", 40) .. "1" .. string.rep(" }", 40)
+  r, i2 = pack.parseLua(deep)
+  check("sandbox: nesting deeper than 32 refused", r == nil and has(i2, nil, "nesting"), text(i2))
+  r, i2 = pack.parseLua("return " .. string.rep("{ a = ", 20) .. "1" .. string.rep(" }", 20))
+  check("sandbox: nesting of 20 accepted", r ~= nil, text(i2))
+  r, i2 = pack.parseLua("return { x = 0/0 }")
+  check("sandbox: NaN refused", r == nil and has(i2, "x", "NaN"), text(i2))
+  r, i2 = pack.parseLua("return {")
+  check("sandbox: syntax error reported", r == nil and has(i2, nil, "syntax"), text(i2))
+  r, i2 = pack.parseLua("return 5")
+  check("sandbox: a pack must return a table", r == nil and has(i2, nil, "return a table"), text(i2))
+  r, i2 = pack.parseLua("return setmetatable({}, {})")
+  check("sandbox: metatables refused", r == nil and has(i2, nil, "metatable"), text(i2))
+  r, i2 = pack.parseLua("local f = function() return 1 end return { n = f() }")
+  check("sandbox: local functions may compute values", r and r.n == 1, text(i2))
+  r, i2 = pack.parseLua("return { f = function() end, s = io }", { trusted = true })
+  check("trusted: functions and globals allowed", r ~= nil and type(r.f) == "function", text(i2))
+  r, i2 = pack.parseLua(string.dump(function() return {} end), { trusted = true })
+  check("trusted: bytecode still refused", r == nil and has(i2, nil, "bytecode"), text(i2))
+
+  section("D4 data packs: validator")
+  local good = {
+    version = 1, meta = { name = "g" },
+    buses = { music = { module = "Bus" }, radio = { module = "Bus" } },
+    ducks = { { source = "radio", targets = { "music" }, amount = -6 } },
+    macros = { bright = { targets = { { macro = "other" } } }, other = {} },
+    lfos = { w = { target = "bright" } }, envelopes = { e = { target = { macro = "other" } } },
+    elements = { bell = { module = "Bell", degree = 2, scale = { root = "C4", kind = "minor" }, bus = "music" } },
+    cues = { chime = { { element = "bell" }, { cue = "chime" }, { macro = "bright", to = 1 }, { stop = "chime" } } },
+  }
+  local ok, vi = pack.validate(good)
+  check("validate: a valid pack is ok with no issues", ok and #vi == 0, text(vi))
+  local before = good.macros.bright.targets[1].macro
+  pack.validate(good)
+  check("validate: does not change the data", good.macros.bright.targets[1].macro == before)
+  local function badPack(name, mutate, path, needle, severity)
+    local t = {}
+    -- deep copy through a walk
+    local function cp(x) if type(x) ~= "table" then return x end local o = {} for k, y in pairs(x) do o[k] = cp(y) end return o end
+    t = cp(good)
+    mutate(t)
+    local o, i = pack.validate(t)
+    local want = severity == "warn"
+    check("validate: " .. name, has(i, path, needle, severity or "error") and (want or not o), text(i))
+    return i
+  end
+  local i = badPack("unknown top-level key lists valid keys", function(t) t.busess = {} end, "busess", "Valid keys: buses, cues")
+  badPack("unknown bus key", function(t) t.buses.music.gian = 1 end, "buses.music.gian", "unknown key")
+  badPack("unknown element key", function(t) t.elements.bell.veel = 1 end, "elements.bell.veel", "unknown key")
+  badPack("unknown cue step key", function(t) t.cues.chime[1].att = 1 end, "cues.chime.steps[1].att", "unknown key")
+  badPack("missing version", function(t) t.version = nil end, "version", "must be 1")
+  badPack("bad version", function(t) t.version = 2 end, "version", "must be 1")
+  badPack("project and graph together", function(t) t.project = "a.sunvox"; t.graph = {} end, "graph", "not both")
+  badPack("bad meta type", function(t) t.meta.name = 4 end, "meta.name", "string")
+  badPack("bus needs module or build", function(t) t.buses.music = {} end, "buses.music", "module")
+  badPack("bad bus build type", function(t) t.buses.music = { build = "Reverb" } end, "buses.music.build", "Amplifier")
+  badPack("element bus must exist", function(t) t.elements.bell.bus = "nope" end, "elements.bell.bus", "unknown bus")
+  badPack("element vel range", function(t) t.elements.bell.vel = 3 end, "elements.bell.vel", "<= 1")
+  badPack("element chance range", function(t) t.elements.bell.chance = -1 end, "elements.bell.chance", ">= 0")
+  badPack("unknown scale kind", function(t) t.elements.bell.scale.kind = "weird" end, "elements.bell.scale", "unknown scale")
+  badPack("scale object needs trusted", function(t) t.elements.bell.scale = musicMod.newScale("C4", "minor") end, "elements.bell.scale", "trusted")
+  badPack("cue step element must exist", function(t) t.cues.chime[1].element = "nope" end, "cues.chime.steps[1].element", "unknown element")
+  badPack("cue step cue must exist", function(t) t.cues.chime[2].cue = "nope" end, "cues.chime.steps[2].cue", "unknown cue")
+  badPack("cue step stop must exist", function(t) t.cues.chime[4].stop = "nope" end, "cues.chime.steps[4].stop", "unknown cue")
+  badPack("cue step macro must exist", function(t) t.cues.chime[3].macro = "nope" end, "cues.chime.steps[3].macro", "unknown macro")
+  badPack("macro step needs to", function(t) t.cues.chime[3].to = nil end, "cues.chime.steps[3].to", "needs to")
+  badPack("fn step needs trusted", function(t) t.cues.chime[1] = { fn = function() end } end, "cues.chime[1].fn", "function")
+  badPack("duck source must exist", function(t) t.ducks[1].source = "nope" end, "ducks[1].source", "unknown bus")
+  badPack("duck target must exist", function(t) t.ducks[1].targets = { "nope" } end, "ducks[1].targets[1]", "unknown bus")
+  badPack("duck amount must be <= 0", function(t) t.ducks[1].amount = 4 end, "ducks[1].amount", "negative")
+  badPack("macro chain target must exist", function(t) t.macros.bright.targets[1].macro = "nope" end, "macros.bright.targets[1].macro", "unknown macro")
+  badPack("LFO target must exist", function(t) t.lfos.w.target = "nope" end, "lfos.w.target", "unknown macro")
+  badPack("envelope target must exist", function(t) t.envelopes.e.target = { macro = "nope" } end, "envelopes.e.target.macro", "unknown macro")
+  badPack("macro min < max", function(t) t.macros.bright.min = 2; t.macros.bright.max = 1 end, "macros.bright", "less than max")
+  badPack("bad snapshot text", function(t) t.snapshots = { s = "not a snapshot" } end, "snapshots.s", "snapshot")
+  local o2, i2b = pack.validate("x")
+  check("validate: non-table is an error, no throw", o2 == false and #i2b == 1)
+  local ow, iw = pack.validate({ version = 1, cues = { a = { { fn = "hook" } } } })
+  check("validate: fn hook names (strings) are allowed in pure data", ow and #iw == 0, text(iw))
+  local ot, it = pack.validate({ version = 1, cues = { a = { { fn = function() end } } } }, { trusted = true })
+  check("validate: trusted allows fn steps", ot, text(it))
+
+  section("D4 data packs: loading and applying")
+  local proj = sunvox.new()
+  proj:buildGraph{ scaled = "real", modules = {
+    { name = "Bell", type = "FM", ctls = { ["C.Volume"] = 70, ["C.Sustain"] = 0, ["C.Release"] = 400 } },
+    { name = "Bus", type = "Amplifier" }, { name = "Radio", type = "Generator", ctls = { Volume = 8000 } },
+    { name = "RadioBus", type = "Amplifier" } },
+    routes = { { "Bell", "Bus" }, { "Bus", "Output" }, { "Radio", "RadioBus" }, { "RadioBus", "Output" } } }
+  local op, ip = pack.validate({ version = 1, elements = { x = { module = "Nope", note = "C4" } } }, { proj = proj })
+  check("validate: opts.proj catches unknown modules", not op and has(ip, "elements.x.module", "not found"), text(ip))
+  op, ip = pack.validate({ version = 1, macros = { m = { targets = { { module = "Bell", ctl = "Nope" } } } } }, { proj = proj })
+  check("validate: opts.proj catches unknown controllers", not op and has(ip, "macros.m.targets[1]", "Nope"), text(ip))
+  op, ip = pack.validate({ version = 1, buses = { b = { module = "Nope" } } }, { proj = proj })
+  check("validate: opts.proj catches unknown bus modules", not op and has(ip, "buses.b.module", "not found"), text(ip))
+
+  local data = {
+    version = 1, meta = { name = "apply" },
+    buses = { music = { module = "Bus", gain = -2 }, radio = { module = "RadioBus" } },
+    ducks = { { source = "radio", targets = { "music" }, amount = -6 } },
+    macros = { bright = { value = 0.2, targets = { { module = "Bell", ctl = "C.Volume", from = 0, to = 100 } } } },
+    elements = { bell = { module = "Bell", degree = 3, scale = { root = "C4", kind = "minor" }, duration = 0.3 } },
+    cues = { chime = { { element = "bell" } } },
+    snapshots = {},
+  }
+  local snapProj = proj
+  data.snapshots.one = snapshotMod.capture(snapProj, { "Bell" })
+  data.snapshots.two = snapshotMod.toString(snapshotMod.capture(snapProj, { "Bus" }))
+  local p, pi = pack.fromTable(data, { proj = proj })
+  check("fromTable: loads and applies", p ~= nil and p:isApplied(), text(pi))
+  check("fromTable: meta and data accessors", p and p:getMeta().name == "apply" and p:getData().version == 1)
+  check("fromTable: macros, buses, cues created", p and p.macros and p.buses and p.cues)
+  check("fromTable: macro value from the pack", p and math.abs(p.macros:get("bright") - 0.2) < 1e-9, p and p.macros:get("bright"))
+  check("fromTable: bus gain from the pack", p and p.buses:getGain("music") == -2, p and p.buses:getGain("music"))
+  check("fromTable: duck defined", p and #p.buses:getDucks() == 1, p and #p.buses:getDucks())
+  check("fromTable: scale data became a scale object", p and type(p.cues.elements.bell.scale) == "table"
+    and type(p.cues.elements.bell.scale.getNote) == "function")
+  check("fromTable: snapshots parsed (table and text)", p and p:getSnapshots().one and p:getSnapshots().two
+    and p:getSnapshots().two.modules.Bus ~= nil)
+  local h = p and p.cues:fire("chime")
+  check("fromTable: a cue from the pack fires", h ~= nil and h:getName() == "chime")
+  check("fromTable: caller's table not changed (scale stays data)", type(data.elements.bell.scale) == "table" and data.elements.bell.scale.getNote == nil)
+  data.meta.name = "changed"
+  check("fromTable: copies the data", p:getMeta().name == "apply")
+
+  local pj, ji = pack.fromJson('{"version":1,"meta":{"name":"j"},"elements":{"b":{"module":"Bell","note":"C4"}},"cues":{"c":[{"element":"b"}]}}', { proj = proj })
+  check("fromJson: loads a JSON pack", pj ~= nil and pj:getMeta().name == "j" and pj.cues.cues.c ~= nil, text(ji))
+  local pb, jb = pack.fromJson('{"version":1,,}', {})
+  check("fromJson: syntax error returned as an issue", pb == nil and has(jb, nil, "json: line 1"), text(jb))
+  local called = 0
+  local po, jo = pack.fromJson("whatever", { json = function(s) called = called + 1; return { version = 1 } end })
+  check("fromJson: opts.json function override", po ~= nil and called == 1, text(jo))
+  po, jo = pack.fromJson("whatever", { json = { decode = function() return { version = 1 } end } })
+  check("fromJson: opts.json { decode = fn } override", po ~= nil, text(jo))
+  po, jo = pack.fromJson("whatever", { json = function() error("boom") end })
+  check("fromJson: failing opts.json decoder reported", po == nil and has(jo, nil, "boom"), text(jo))
+
+  local gp = sunvox.new()
+  local pg, jg = pack.fromTable({ version = 1, graph = { modules = { { name = "Gen", type = "Generator" } }, routes = { { "Gen", "Output" } } },
+    elements = { g = { module = "Gen", note = "C4" } } }, { proj = gp })
+  check("graph: applied on first apply", pg ~= nil and pcall(gp.module, gp, "Gen"), text(jg))
+  local bad, bi = pack.fromTable({ version = 1, busx = {} })
+  check("fromTable: invalid pack returns nil, issues", bad == nil and has(bi, "busx", "unknown key"), text(bi))
+  local e1 = errmsg(pack.fromTable, {}, { bogus = 1 })
+  check("fromTable: unknown opts key raises", e1 ~= nil and e1:find("unknown opts key", 1, true) ~= nil, e1)
+
+  section("D4 data packs: files and hot reload")
+  local dir = love.filesystem.getSaveDirectory()
+  local path = dir .. "/d4_pack.lua"
+  local function write(s) local f = assert(io.open(path, "wb")); f:write(s); f:close() end
+  local base = [[return {
+  version = 1, meta = { name = "hot" },
+  graph = { modules = { { name = "Bell", type = "FM" }, { name = "Bus", type = "Amplifier" } },
+    routes = { { "Bell", "Bus" }, { "Bus", "Output" } } },
+  buses = { music = { module = "Bus", gain = -1 } },
+  macros = { bright = { value = 0.2 } },
+  elements = { bell = { module = "Bell", note = "C4", duration = 0.2 }, old = { module = "Bell", note = "E4" } },
+  cues = { chime = { { element = "bell" } }, gone = { { element = "old" } } },
+}]]
+  write(base)
+  local hp = sunvox.new()
+  local pl, li = pack.load(path, { proj = hp })
+  check("load: reads a Lua pack file and applies its graph", pl ~= nil and pcall(hp.module, hp, "Bell"), text(li))
+  local missing, mi = pack.load(dir .. "/d4_missing.lua")
+  check("load: missing file returns nil, issue", missing == nil and has(mi, nil, "could not read"), text(mi))
+  local lf, lfi = pack.loadFile(path)
+  check("loadFile: returns the data table", lf and lf.version == 1, text(lfi))
+  write('{"version":1,"meta":{"name":"jsonfile"}}')
+  local jf = pack.loadFile(dir .. "/d4_pack.lua", { format = "json" })
+  check("loadFile: opts.format = json", jf and jf.meta.name == "jsonfile")
+  write(base)
+
+  if pl then
+    pl.macros:set("bright", 0.8)
+    local reloadCalls, errorCalls = 0, 0
+    pl:onReload(function() reloadCalls = reloadCalls + 1 end)
+    pl:onError(function() errorCalls = errorCalls + 1 end)
+    local running = pl.cues:fire("chime")
+    -- valid edit
+    write(base:gsub('gain = %-1', 'gain = -6'):gsub('note = "C4"', 'note = "G4"')
+      :gsub('old = { module = "Bell", note = "E4" } },', '},'):gsub(', gone = { { element = "old" } }', ''))
+    local ok, w = pl:reload()
+    check("reload: valid edit applied", ok == true, text(w))
+    check("reload: bus gain updated", pl.buses:getGain("music") == -6, pl.buses:getGain("music"))
+    check("reload: element updated", pl.cues.elements.bell.note == "G4", pl.cues.elements.bell.note)
+    check("reload: removed element and cue dropped", pl.cues.elements.old == nil and pl.cues.cues.gone == nil)
+    check("reload: current macro value preserved", math.abs(pl.macros:get("bright") - 0.8) < 1e-9, pl.macros:get("bright"))
+    check("reload: running cue keeps going", running ~= nil and running:isActive())
+    check("reload: onReload called once", reloadCalls == 1, reloadCalls)
+    check("reload: counter", pl.reloads == 1, pl.reloads)
+
+    -- macros added and removed
+    write(base:gsub('bright = { value = 0.2 }', 'bright = { value = 0.2 }, extra = { value = 0.5 }'))
+    pl:reload()
+    check("reload: new macro added", pl.macros.macros.extra ~= nil)
+    write(base:gsub('bright = { value = 0.2 }', 'other = { value = 0.5 }'))
+    pl:reload()
+    check("reload: removed macros dropped", pl.macros.macros.extra == nil and pl.macros.macros.bright == nil and pl.macros.macros.other ~= nil)
+
+    -- ducks changed
+    write(base:gsub('macros = { bright', 'ducks = { { source = "music", targets = { "music" }, amount = -3 } },\n  macros = { bright'))
+    pl:reload()
+    check("reload: duck added", #pl.buses:getDucks() == 1, #pl.buses:getDucks())
+    pl:reload()
+    check("reload: unchanged ducks not duplicated", #pl.buses:getDucks() == 1, #pl.buses:getDucks())
+    write(base)
+    pl:reload()
+    check("reload: duck removed", #pl.buses:getDucks() == 0, #pl.buses:getDucks())
+    check("reload: macros restored from file", pl.macros.macros.bright ~= nil)
+
+    -- invalid edits keep the previous pack
+    local gainBefore = pl.buses:getGain("music")
+    write("return { version = 1, buses = { ")
+    local ok2, e2 = pl:reload()
+    check("reload: syntax error refused", ok2 == false and has(e2, nil, "syntax"), text(e2))
+    write(base:gsub('note = "C4"', 'note = "C4", zzz = 1'))
+    local ok3, e3 = pl:reload()
+    check("reload: invalid edit refused with path", ok3 == false and has(e3, "elements.bell.zzz", "unknown key"), text(e3))
+    check("reload: previous pack still in place", pl.buses:getGain("music") == gainBefore and pl.cues.elements.bell.note ~= nil)
+    check("reload: onError called for each refusal", errorCalls == 2, errorCalls)
+    check("reload: refused reload does not count", pl.reloads > 0)
+    write("")
+    local ok4 = pl:reload()
+    check("reload: empty file (mid-save) refused", ok4 == false)
+
+    -- topology changes warn and do not touch the graph
+    write(base)
+    pl:reload()
+    local nMods = #hp:getModules()
+    write((base:gsub('{ name = "Bus", type = "Amplifier" }', '{ name = "Bus", type = "Amplifier" }, { name = "New", type = "Generator" }')))
+    local ok5, w5 = pl:reload()
+    check("reload: graph change succeeds with a warning", ok5 == true and has(w5, "graph", "restart", "warn"), text(w5))
+    check("reload: graph change does not mutate the live graph", #hp:getModules() == nMods, #hp:getModules() .. " vs " .. nMods)
+    write(base:gsub('music = { module = "Bus", gain = %-1 }', 'music = { module = "Bus", gain = -1 }, fx = { build = "Amplifier" }'))
+    local ok6, w6 = pl:reload()
+    check("reload: new built bus warns about restart", ok6 == true and has(w6, "buses.fx", "restart", "warn"), text(w6))
+    check("reload: new built bus not built", #hp:getModules() == nMods and pl.buses.buses.fx == nil)
+    write(base:gsub('project', 'project'))
+    pl:reload()
+
+    -- watch
+    pl:watch(0.1)
+    check("watch: watching", pl:isWatching())
+    local before = pl.reloads
+    write(base:gsub('gain = %-1', 'gain = -9'))
+    for _ = 1, 6 do pl:update(0.1) end
+    check("watch: notices a saved change and reloads", pl.reloads == before + 1 and pl.buses:getGain("music") == -9,
+      pl.reloads .. " reloads, gain " .. tostring(pl.buses:getGain("music")))
+    pl:unwatch()
+    write(base)
+    for _ = 1, 6 do pl:update(0.1) end
+    check("unwatch: stops polling", pl.buses:getGain("music") == -9)
+  end
+  os.remove(path)
+  pcall(function() proj:close() end)
+end
+
+-- D4 Data pack example smoke, in its own function.
+function T.dataPackSmoke()
+  section("Data pack smoke (examples/data_pack/main.lua, offline)")
+  local path = "examples/data_pack/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/data_pack/main.lua is present", false)
+    return
+  end
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    require = function(n)
+      if n == "sunvox" then return envSunvox end
+      if n == "sunvox.clock" then return clockMod end
+      if n == "sunvox.pack" then return packMod end
+      return require(n)
+    end,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io,
+  }, { __index = _G })
+  local created = {}
+  local origNew = sunvox.new
+  envSunvox.new = function(...)
+    local pr, e = origNew(...)
+    if pr then created[#created + 1] = pr end
+    return pr, e
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Data pack love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  if okLoad and type(envLove.getDataPack) == "function" then
+    local okRun, runErr = true, nil
+    local heard = 0
+    local origRender = sunvox.render
+    envSunvox.render = function(n, ...)
+      local buf, e = origRender(n, ...)
+      if buf then
+        for i = 0, n * 2 - 1 do if math.abs(buf[i]) > 0.01 then heard = heard + 1; break end end
+      end
+      return buf, e
+    end
+    local function listen(n)
+      for _ = 1, n do
+        local ok, e = pcall(envLove.update, 1 / 60)
+        if not ok then okRun, runErr = false, e; return end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    local b = envLove.getDataPack()
+    check("Data pack loaded its pack", b.pack ~= nil and b.pack:isApplied(), b.pack and packMod.formatIssues(b.pack:getIssues()))
+    if b.pack then
+      listen(60)
+      key("1"); listen(20)
+      key("2"); listen(30)
+      key("3"); listen(60)
+      local v0 = b.pack.macros:get("brightness")
+      key("up"); listen(20)
+      local v1 = b.pack.macros:get("brightness")
+      check("Up raises the brightness macro", v1 > v0, tostring(v0) .. " -> " .. tostring(v1))
+      key("down"); key("down"); listen(20)
+      check("Down lowers the brightness macro", b.pack.macros:get("brightness") < v1)
+      key("w"); check("W turns auto-watch off", not b.pack:isWatching())
+      key("w"); check("W turns auto-watch on", b.pack:isWatching())
+      key("r"); listen(5)
+      check("R reloads", b.pack.reloads >= 1, b.pack.reloads)
+      local okDraw, drawErr = pcall(envLove.draw)
+      check("Data pack runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
+      check("Data pack makes sound", heard > 0, heard .. " blocks")
+    end
+    if b.clock then pcall(b.clock.stop, b.clock) end
+    pcall(envLove.quit)
+  end
+  for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+  sunvox.new = origNew
+  sunvox.setAudioTimeSource(nil)
   collectgarbage(); collectgarbage()
 end
 
