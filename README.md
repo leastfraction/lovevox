@@ -525,6 +525,75 @@ Modulators: `lfo(name, opts)` and `env(name, opts)`. `target` is a macro name, o
 
 Example: `love examples/macro_bench` (Macro bench).
 
+### Cues and elements (D2)
+
+`sunvox/cues.lua`, loaded with `require("sunvox.cues")`. Named verbs the game calls (`cues:fire("door_open")`), built from reusable sound elements. Elements add jitter, chance, cooldown, a per-element voice limit with stealing, and variants. Cues are lists of steps: play elements, fire other cues, move macros or controllers, `emit` events for visuals and game logic, and stop other cues. Starts and stops can be immediate or quantized to a bar or beat.
+
+```lua
+local cues = require("sunvox.cues")
+local c = cues.new{ proj = proj, clock = clock, macros = macros, seed = 1234 }   -- clock, macros, rng optional
+
+c:loadData{                                   -- pure tables, as a D4 data pack will hold them
+  elements = {
+    footstep = { module = "Step", note = "C3", vel = 0.7, duration = 0.09,
+                 jitter = { pitch = 2, vel = 0.15, pan = 0.3 }, cooldown = 0.09, voices = 3,
+                 pick = "weighted", variants = { { note = "C3", weight = 3 }, { note = "G2" } } },
+  },
+  cues = {
+    step    = { { element = "footstep" } },
+    thunder = { { element = "crack" }, { emit = "flash" }, { element = "rumble", at = 0.25 } },
+    night   = { steps = { { stop = "day", fade = 0.5 }, { macro = "mood", to = 1, seconds = 1.5 } }, quant = "bar" },
+  },
+}
+
+c:on("flash", function(data, params, cueName) flash = 1 end)
+local h, why = c:fire("thunder")              -- nil, "chance" or nil, "cooldown" when the cue's own limits skip it
+c:fire("night")                               -- waits for the next bar (immediate without a running clock)
+c:stop("night", { quant = "bar" })
+
+function love.update(dt)
+  clock:update(dt); sunvox.update(dt); macros:update(dt)
+  c:update(dt)                                -- last
+end
+```
+
+`cues.new(opts)`: `proj` is the default project. `clock` enables quantized starts and stops and `atBeats` delays. `macros` enables macro steps. `rng` is a `sunvox.rng` stream; cues draws from a child stream `"cues"` of it, so your stream is not advanced. Without `rng`, an internal stream from `seed` (a fixed default seed) is used, so the same seed gives the same jitter and picks.
+
+Elements (`defineElement(name, def)`):
+
+- Sound: `module`, and one of `note`, `freq` (Hz), or `degree` with `scale` (a `sunvox.music` scale). Also `vel` (0..1), `duration` (seconds, or a subdivision name such as `"1/8"`), or `durationBeats`, and `proj`.
+- `jitter = { pitch = semitones, vel = , pan = }`: each play moves the pitch by up to ± that many semitones, the velocity by up to ± `vel`, and the pan by up to ± `pan` of half the pan range around the module's pan when cues first used it. Pan goes to `panCtl` (default `"Panning"`, then `"Pan"`); a module with neither is left alone.
+- `chance` (1), `cooldown` (0 seconds).
+- `voices`: how many notes of this element may sound at once. At the limit, `steal = "oldest"` (default) releases the oldest voice this element started and plays the new one; `steal = "none"` skips the new one. A voice is released only while its own note is still on its track, so a track taken by another note is never touched. Limits are per element only.
+- `variants`: a list of sound overrides, chosen by `pick`: `"random"` (default), `"roundRobin"`, or `"weighted"` (each variant may have `weight`, default 1).
+- Every voice gets a note-off: its duration, or 30 seconds (64 beats on a clock) when it has none.
+
+Cues (`defineCue(name, def)`): `def` is an array of steps, or `{ steps = {...}, quant =, cooldown =, chance = }`. A step may have `at` (seconds after the cue starts) or `atBeats` (beats; defining it without a clock is an error). Step types:
+
+| step | does |
+|---|---|
+| `{ element = name, ... }` | plays an element; `proj`, `module`, `note`, `freq`, `degree`, `vel`, `duration`, `durationBeats` override it |
+| `{ cue = name, params = {...} }` | fires another cue; nesting deeper than 8 is stopped and reported by `update` |
+| `{ macro = name, to = v, seconds =, curve = }` | sets or ramps a macro |
+| `{ module =, ctl =, value = }` | sets a controller; with `ramp` it ramps to `to`, and with `back` it pulses (same keys as `proj:define`: `hold`, `curve`, `scaled`, `from`) |
+| `{ emit = event, data = }` | calls the `c:on(event, fn)` handlers as `fn(data, params, cueName)` |
+| `{ stop = name }` or `{ stop = true, quant =, fade = }` | stops a named cue, or this cue |
+| `{ fn = function(c, params, cueName) end }` | anything else (not pack data) |
+
+Timing: without a clock, delays run on `c:update(dt)` and notes play at frame time. With a running clock, every cue is anchored on a beat, and element notes are scheduled with `clock:at` as clock events, so they are stamped and land on the sample, including notes on a bar boundary. Other steps run from clock callbacks at frame time, once their beat has passed. `at` with a clock is converted to beats at the current tempo.
+
+Quantized transitions: `quant` (`"bar"`, `"beat"`, `"line"`, `"1/4"`, `"1/8"`, `"1/16"`, or beats) on the cue, in `fire(name, { quant = })`, or in `stop` options waits for the next boundary. `quant = false` in params forces an immediate start. Without a clock, or with a stopped clock, `quant` falls back to immediate. A cue fired again before its boundary simply waits too; stop it by handle if you want only one.
+
+`fire(name [, params])` returns a handle, or `nil, reason` when the cue's own `chance` or `cooldown` skipped it (`reason` is `"chance"` or `"cooldown"`). A handle is also returned for a cue waiting for its boundary. `params` may carry `quant` and `note`, `freq`, `degree`, `vel`, `module`, `duration`, `durationBeats`, `proj` overrides for the elements the cue plays. Handle: `h:stop([opts])`, `h:isActive()`, `h:isWaiting()` (still waiting for its boundary), `h:hasStarted()` (false until its boundary arrives), `h:getName()`.
+
+`stop(nameOrHandle [, opts])` and `stopAll([opts])` return how many instances they stopped or scheduled to stop. They cancel steps that have not run, including notes already scheduled on the clock for a coming boundary, and release the notes the cue started (and the cues it fired). Note-offs already pending for notes that sounded are kept. `opts.quant` stops on the next boundary. `opts.fade` (seconds) fades the cue's sounding notes out on their module's `Volume`, releases them, and restores the `Volume`.
+
+`on(event, fn)` returns an unsubscribe function; `off(event [, fn])` removes handlers. Two built-in events report element results: `"steal"` (`data = { element, track }`) and `"skip"` (`data = { element, reason }`, reason `"chance"`, `"cooldown"`, `"voices"` or `"weights"`).
+
+`isActive(nameOrHandle)`, `isWaiting(nameOrHandle)`, `getActive()` (names of active cues, in fire order), and `getVoices(element)` report state. `update(dt)` returns `true`, or `nil, err` for the first engine or handler error since the last update. Definitions are validated when loaded, so unknown keys, modules and controllers fail early.
+
+Example: `love examples/cue_bench` (Cue bench).
+
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
@@ -536,6 +605,10 @@ Example: `love examples/macro_bench` (Macro bench).
 ### Macro bench (D1)
 
 `examples/macro_bench` plays a slow chord loop on a pad through Filter Pro, Distortion and Reverb. Two world dials, `tension` and `drift`, drive the filter cutoff (Hz, exponential), distortion, reverb wet and resonance, and a LÖVE shader on screen (tint and warp). A tempo-synced LFO wobbles `drift` once per bar, and Space triggers an envelope that swells `tension`. Keys: Left/Right change the selected dial, Tab selects it, Up/Down change drift, drag a slider, Space swell, 1/2 calm and storm scenes over 1.5 s (`setValues`), L toggles the LFO, Esc quit. Add `--offline` without an audio device. From the repo root: `love examples/macro_bench`.
+
+### Cue bench (D2)
+
+`examples/cue_bench` runs a pad and bass loop at 100 bpm under two mood cues, day and night, built from a pure data table loaded with `loadData`. F plays footsteps (hold to walk) with pitch, velocity and pan jitter, a 90 ms cooldown and a 3-voice limit that steals the oldest; 1 and 2 switch gravel (weighted variants) and stone (round-robin variants). T fires a thunder cue: a crack, a rumble 0.25 s later, an `emit` flash on screen and a reverb swell through a macro. C plays a chime on the next beat, sometimes skipped by chance. A switches mood immediately, B on the next bar, stopping the other mood with a short fade. The event log shows fired cues, skipped elements, stolen voices and emits. Add `--offline` without an audio device. From the repo root: `love examples/cue_bench`.
 
 ### Skipjack (example game)
 

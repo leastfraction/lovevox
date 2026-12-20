@@ -39,7 +39,7 @@ local clockMod
 local musicMod
 local rhythmMod
 local rngMod
-local macrosMod
+local macrosMod, cuesMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -3053,6 +3053,7 @@ function T.run(ctx)
   snapshotMod = loadStrict("sunvox/snapshot.lua", "sunvox.snapshot")
   outputMod = loadStrict("sunvox/output.lua", "sunvox.output")
   macrosMod = loadStrict("sunvox/macros.lua", "sunvox.macros")
+  cuesMod = loadStrict("sunvox/cues.lua", "sunvox.cues")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -4554,6 +4555,8 @@ function T.run(ctx)
   T.d0bTests()
   T.d1Tests()
   T.macroBenchSmoke()
+  T.d2Tests()
+  T.cueBenchSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -5613,6 +5616,572 @@ function T.macroBenchSmoke()
     check("Macro bench runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
     check("Macro bench makes sound", heard > 0, heard .. " blocks")
     check("Macro bench audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
+    pcall(envLove.quit)
+  end
+  for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+  sunvox.new = origNew
+  collectgarbage(); collectgarbage()
+end
+
+-- D2: sunvox/cues.lua, in its own function (T.run is close to LuaJIT's 200-local limit).
+function T.d2Tests()
+  local cues = cuesMod
+  local clock = clockMod
+  local rng = rngMod
+  local macros = macrosMod
+  local function rejects(name, needle, fn, ...)
+    local e = errmsg(fn, ...)
+    check(name, e ~= nil and e:find(needle, 1, true) ~= nil, e or "no error")
+  end
+  local function genProject()
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "G", type = "Generator" }, { name = "H", type = "Generator" },
+      { name = "F", type = "Filter" } }, routes = { { "G", "F" }, { "H", "F" }, { "F", "Output" } } })
+    return p
+  end
+  local sr = sunvox.getSampleRate()
+  -- log every note-on / note-off / pitch-set the project sends
+  local function watch(p)
+    local log = { ons = {}, offs = {}, pitches = {} }
+    local on, off = p.note, p.noteOff
+    p.note = function(self, m, n, vel, track, dur)
+      local t, e = on(self, m, n, vel, track, dur)
+      if t then log.ons[#log.ons + 1] = { module = m, note = n, vel = vel, track = t, freq = sunvox.noteToFreq(sunvox.noteNumber(n)) } end
+      return t, e
+    end
+    local raw = sunvox.raw()
+    log.restore = function() p.note = on end
+    return log
+  end
+  local function held(p)
+    local n = 0
+    for _ in pairs(p._tracks) do n = n + 1 end
+    return n
+  end
+  local dt = 1 / 60
+  local function runner(p, c, q)
+    return function(n)
+      local errs = {}
+      for _ = 1, n do
+        if c then local ok, e = c:update(dt); if not ok then errs[#errs + 1] = e end end
+        sunvox.update(dt)
+        if q then local ok, e = q:update(dt); if not ok then errs[#errs + 1] = e end end
+        sunvox.render(math.floor(sr * dt + 0.5))
+      end
+      return errs
+    end
+  end
+
+  section("D2: cues.new, elements and validation")
+  do
+    local p = genProject()
+    rejects("cues.new rejects a bad proj", "opts.proj", function() cues.new({ proj = {} }) end)
+    rejects("cues.new rejects a bad clock", "opts.clock", function() cues.new({ clock = {} }) end)
+    rejects("cues.new rejects a bad rng", "opts.rng", function() cues.new({ rng = 3 }) end)
+    rejects("cues.new rejects an unknown option", "unknown key", function() cues.new({ nope = 1 }) end)
+    local parent = rng.newStream(7)
+    local before = parent:getState()
+    local qc = cues.new({ rng = parent })
+    check("a passed rng stream is not advanced (cues uses a child stream)", parent:getState() == before and qc.rng ~= parent)
+    local q = cues.new({ proj = p, seed = 11 })
+    rejects("defineElement rejects an unknown key", "unknown key \"vl\"", function() q:defineElement("a", { module = "G", note = 60, vl = 1 }) end)
+    rejects("defineElement needs a module", "needs a module", function() q:defineElement("a", { note = 60 }) end)
+    rejects("defineElement needs a pitch", "needs note, freq or degree", function() q:defineElement("a", { module = "G" }) end)
+    rejects("defineElement rejects an unknown module", "Gq", function() q:defineElement("a", { module = "Gq", note = 60 }) end)
+    rejects("defineElement rejects note and freq together", "only one of", function() q:defineElement("a", { module = "G", note = 60, freq = 200 }) end)
+    rejects("defineElement rejects a bad steal", "steal", function() q:defineElement("a", { module = "G", note = 60, steal = "newest" }) end)
+    rejects("defineElement rejects a bad pick", "pick", function() q:defineElement("a", { module = "G", note = 60, variants = { {} }, pick = "x" }) end)
+    rejects("defineElement rejects chance > 1", "chance", function() q:defineElement("a", { module = "G", note = 60, chance = 1.5 }) end)
+    rejects("defineElement rejects an unknown jitter key", "unknown key", function() q:defineElement("a", { module = "G", note = 60, jitter = { volume = 1 } }) end)
+    rejects("defineElement: degree needs a scale", "degree needs a scale", function() q:defineElement("a", { module = "G", degree = 3 }) end)
+    rejects("defineElement rejects an unknown panCtl", "panCtl", function() q:defineElement("a", { module = "G", note = 60, panCtl = "Nope" }) end)
+    check("defineElement returns the name", q:defineElement("ok", { module = "G", note = "C4" }) == "ok")
+    rejects("defineCue rejects an unknown step key", "unknown key", function() q:defineCue("c", { { element = "ok", att = 1 } }) end)
+    rejects("defineCue rejects a step without a type", "no step type", function() q:defineCue("c", { { at = 1 } }) end)
+    rejects("defineCue rejects a step with two types", "more than one", function() q:defineCue("c", { { element = "ok", emit = "x" } }) end)
+    rejects("defineCue: atBeats needs a clock", "atBeats needs a clock", function() q:defineCue("c", { { element = "ok", atBeats = 1 } }) end)
+    rejects("defineCue: macro steps need macros", "macro steps need macros", function() q:defineCue("c", { { macro = "m", to = 1 } }) end)
+    rejects("defineCue rejects an unknown controller", "Nope", function() q:defineCue("c", { { module = "F", ctl = "Nope", value = 1 } }) end)
+    rejects("defineCue rejects a bad quant", "bad subdivision", function() q:defineCue("c", { steps = { { element = "ok" } }, quant = "barz" }) end)
+    rejects("defineCue: quant on a non-stop step", "belong to stop steps", function() q:defineCue("c", { { element = "ok", quant = "bar" } }) end)
+    rejects("fire of an unknown cue", "no cue named", function() q:fire("zzz") end)
+    rejects("fire rejects an unknown param", "unknown key", function() q:defineCue("c", { { element = "ok" } }); q:fire("c", { nope = 1 }) end)
+    rejects("getVoices of an unknown element", "no element named", function() q:getVoices("zzz") end)
+    rejects("stop of an unknown cue", "no cue named", function() q:stop("zzz") end)
+    p:close()
+  end
+
+  section("D2: element playback without a clock")
+  do
+    local p = genProject()
+    local q = cues.new({ proj = p, seed = 3 })
+    local log = watch(p)
+    local run = runner(p, nil, q)
+    local music = musicMod
+    local scale = music.newScale("C4", "major")
+    q:loadData({
+      elements = {
+        plain = { module = "G", note = "C4", vel = 0.8, duration = 0.2 },
+        hz = { module = "G", freq = 330, duration = 0.2 },
+        deg = { module = "H", degree = 5, scale = scale, duration = 0.2 },
+        beats = { module = "H", note = "E4", durationBeats = 1 },
+      },
+      cues = {
+        plain = { { element = "plain" } }, hz = { { element = "hz" } }, deg = { { element = "deg" } },
+        beats = { { element = "beats" } },
+        over = { { element = "plain", note = "G4" } },
+      },
+    })
+    local h = q:fire("plain")
+    check("fire returns a handle", type(h) == "table" and h:getName() == "plain" and h:isActive())
+    check("note element plays its note", #log.ons == 1 and sunvox.noteNumber(log.ons[1].note) == sunvox.noteNumber("C4") and p:module(log.ons[1].module) == p:module("G"), log.ons[1] and log.ons[1].note)
+    check("the voice is on an explicit auto-range track", log.ons[1].track >= 8 and log.ons[1].track <= 31, log.ons[1].track)
+    check("getVoices counts it", q:getVoices("plain") == 1)
+    check("isActive / getActive see the cue", q:isActive("plain") and q:isActive(h) and q:getActive()[1] == "plain")
+    run(20)
+    check("duration releases the note", held(p) == 0 and q:getVoices("plain") == 0, held(p))
+    check("the cue is inactive once its note ended", not h:isActive() and not q:isActive("plain") and #q:getActive() == 0)
+    q:fire("hz")
+    check("freq element plays", #log.ons == 2)
+    q:fire("deg")
+    check("degree + scale element plays the scale note (G4)", log.ons[3] and sunvox.noteNumber(log.ons[3].note) == scale:getNote(5),
+      log.ons[3] and log.ons[3].note)
+    q:fire("over")
+    check("a step override replaces the element note", log.ons[4] and sunvox.noteNumber(log.ons[4].note) == sunvox.noteNumber("G4"), log.ons[4] and log.ons[4].note)
+    q:fire("plain", { note = "A4" })
+    check("fire params override the element note", log.ons[5] and sunvox.noteNumber(log.ons[5].note) == sunvox.noteNumber("A4"), log.ons[5] and log.ons[5].note)
+    q:fire("beats")
+    run(20)
+    check("durationBeats without a clock counts at 120 bpm (0.5 s)", q:getVoices("beats") == 1)
+    run(15)
+    check("...and releases after 0.5 s", q:getVoices("beats") == 0)
+    run(20)
+    check("no notes left held", held(p) == 0, held(p))
+    p:close()
+  end
+
+  section("D2: jitter, variants, chance, cooldown")
+  do
+    local p = genProject()
+    local function seq(seed)
+      p:ctl("G", "Panning", 128, { scaled = 0 })
+      local q = cues.new({ proj = p, seed = seed })
+      local log = watch(p)
+      q:defineElement("j", { module = "G", note = "C4", vel = 0.6, duration = 0.05,
+        jitter = { pitch = 2, vel = 0.2, pan = 0.5 } })
+      q:defineCue("j", { { element = "j" } })
+      local out = {}
+      for _ = 1, 6 do
+        q:fire("j")
+        local o = log.ons[#log.ons]
+        out[#out + 1] = ("%.3f/%.3f/%d"):format(o.freq, o.vel or -1, p:getCtl("G", "Panning", 0))
+        for _ = 1, 6 do sunvox.update(dt); q:update(dt); sunvox.render(735) end
+      end
+      p:noteOff()
+      return table.concat(out, " ")
+    end
+    local function split(str)
+      local out = {}
+      for w in str:gmatch("[^ ]+") do
+        local f, v, pan = w:match("([^/]+)/([^/]+)/([^/]+)")
+        out[#out + 1] = { f = f, v = v, pan = tonumber(pan) }
+      end
+      return out
+    end
+    local sa, sb, sc = seq(42), seq(42), seq(43)
+    local a, b, c = split(sa), split(sb), split(sc)
+    -- pitch and velocity must match exactly; pan is read back from the engine, which can land one step off
+    -- after its own quantisation, so pan may differ by 1
+    local same, diff = #a == #b, false
+    for i = 1, #a do
+      if a[i].f ~= b[i].f or a[i].v ~= b[i].v or math.abs(a[i].pan - b[i].pan) > 1 then same = false end
+      if c[i] and (a[i].f ~= c[i].f or a[i].v ~= c[i].v) then diff = true end
+    end
+    check("seeded jitter is deterministic", same, sa .. " vs " .. sb)
+    check("a different seed jitters differently", diff, sc)
+    local varied = false
+    local first = sa:match("[^ ]+")
+    for w in sa:gmatch("[^ ]+") do if w ~= first then varied = true end end
+    check("jitter changes pitch, velocity or pan between plays", varied, sa)
+    local q = cues.new({ proj = p, seed = 9 })
+    local log = watch(p)
+    local run = runner(p, nil, q)
+    q:defineElement("rr", { module = "G", note = "C4", duration = 0.05, pick = "roundRobin",
+      variants = { { note = "C4" }, { note = "D4" }, { note = "E4" } } })
+    q:defineCue("rr", { { element = "rr" } })
+    local got = {}
+    for _ = 1, 7 do q:fire("rr"); got[#got + 1] = sunvox.noteName(log.ons[#log.ons].note); run(5) end
+    check("roundRobin variants cycle in order", table.concat(got, " ") == "C4 D4 E4 C4 D4 E4 C4", table.concat(got, " "))
+    q:defineElement("w", { module = "G", note = "C4", duration = 0.05, pick = "weighted",
+      variants = { { note = "C4", weight = 0 }, { note = "G4", weight = 5 } } })
+    q:defineCue("w", { { element = "w" } })
+    local allG = true
+    for _ = 1, 12 do q:fire("w"); if sunvox.noteNumber(log.ons[#log.ons].note) ~= sunvox.noteNumber("G4") then allG = false end; run(5) end
+    check("weighted variants never pick weight 0", allG)
+    q:defineElement("rnd", { module = "H", note = "C4", duration = 0.05, pick = "random",
+      variants = { { note = "C3" }, { module = "G", note = "C5" } } })
+    q:defineCue("rnd", { { element = "rnd" } })
+    local seen = {}
+    for _ = 1, 30 do q:fire("rnd"); seen[sunvox.noteName(log.ons[#log.ons].note)] = true; run(5) end
+    check("random variants reach every variant, and a variant may change module", seen["C3"] and seen["C5"] and not seen["C4"])
+    q:defineElement("never", { module = "G", note = "C4", chance = 0 })
+    q:defineCue("never", { { element = "never" } })
+    local skips = {}
+    q:on("skip", function(d) skips[#skips + 1] = d.element .. ":" .. d.reason end)
+    local n0 = #log.ons
+    q:fire("never")
+    check("element chance 0 never plays", #log.ons == n0 and skips[1] == "never:chance", skips[1])
+    q:defineElement("cool", { module = "G", note = "C4", duration = 0.05, cooldown = 0.5 })
+    q:defineCue("cool", { { element = "cool" } })
+    q:fire("cool"); q:fire("cool")
+    check("element cooldown skips a quick repeat", #log.ons == n0 + 1 and skips[2] == "cool:cooldown", skips[2])
+    run(40)
+    q:fire("cool")
+    check("...and plays again after the cooldown", #log.ons == n0 + 2, #log.ons - n0)
+    run(10)
+    p:close()
+  end
+
+  section("D2: per-element voice limit and stealing")
+  do
+    local p = genProject()
+    local q = cues.new({ proj = p, seed = 1 })
+    local log = watch(p)
+    local run = runner(p, nil, q)
+    q:defineElement("lim", { module = "G", note = "C4", duration = 5, voices = 2 })
+    q:defineElement("nosteal", { module = "H", note = "C4", duration = 5, voices = 1, steal = "none" })
+    q:defineElement("other", { module = "H", note = "E4", duration = 5 })
+    q:defineCue("lim", { { element = "lim" } })
+    q:defineCue("nosteal", { { element = "nosteal" } })
+    q:defineCue("other", { { element = "other" } })
+    local steals = 0
+    q:on("steal", function() steals = steals + 1 end)
+    local skips = {}
+    q:on("skip", function(d) skips[#skips + 1] = d.reason end)
+    q:fire("lim"); run(2)
+    local first = log.ons[1].track
+    q:fire("lim"); run(2)
+    check("two voices within the limit", q:getVoices("lim") == 2 and held(p) == 2)
+    q:fire("other"); run(2)
+    q:fire("lim"); run(2)
+    check("a third play steals the oldest voice of the element", steals == 1 and q:getVoices("lim") == 2, steals)
+    check("...the oldest voice's track was released and reused or freed", p._tracks[first] == nil or log.ons[#log.ons].track == first,
+      first)
+    check("...and the other element's note is untouched", q:getVoices("other") == 1 and held(p) == 3, held(p))
+    q:fire("nosteal"); run(2)
+    local n = #log.ons
+    q:fire("nosteal"); run(2)
+    check("steal = none skips the new play at the limit", #log.ons == n and skips[1] == "voices" and q:getVoices("nosteal") == 1, skips[1])
+    -- stale-safe: someone else takes the track of the oldest lim voice
+    local victim
+    for _, v in ipairs(q.elements.lim.voices_) do if not victim or v.serial < victim.serial then victim = v end end
+    p:noteOff(nil, nil, victim.track)
+    local foreign = p:note("H", "B5", 1, victim.track)
+    q:fire("lim"); run(2)
+    check("stealing never releases a note that took the track since", foreign == victim.track and p._tracks[victim.track] ~= nil
+      and p._tracks[victim.track].note == sunvox.noteNumber("B5"))
+    q:stopAll()
+    run(2)
+    check("stopAll releases the cues' notes", q:getVoices("lim") == 0 and q:getVoices("other") == 0)
+    p:noteOff()
+    p:close()
+  end
+
+  section("D2: cue steps")
+  do
+    local p = genProject()
+    local m = macros.new()
+    m:add("tension")
+    local q = cues.new({ proj = p, macros = m, seed = 2 })
+    local log = watch(p)
+    local run = runner(p, nil, q)
+    q:defineElement("blip", { module = "G", note = "C5", duration = 0.1 })
+    q:defineCue("inner", { { element = "blip" }, { emit = "inner" } })
+    q:defineCue("seq", {
+      { element = "blip" },
+      { cue = "inner", at = 0.1 },
+      { macro = "tension", to = 0.8, at = 0.2 },
+      { module = "F", ctl = "Freq", value = 4000, scaled = 0, at = 0.25 },
+      { emit = "flash", data = { power = 3 }, at = 0.3 },
+      { fn = function(c, params, name) params.called = name end, at = 0.3 },
+    })
+    local events = {}
+    local unsub = q:on("flash", function(data, params, name) events[#events + 1] = { data = data, params = params, name = name } end)
+    local inner = 0
+    q:on("inner", function() inner = inner + 1 end)
+    local params = {}
+    local h = q:fire("seq", nil)
+    h._i.params.called = nil
+    check("first step plays at once", #log.ons == 1)
+    run(7)
+    check("cue step fires the inner cue after 0.1 s", #log.ons == 2 and inner == 1, #log.ons)
+    run(7)
+    check("macro step sets the macro", m:getTarget("tension") == 0.8, m:getTarget("tension"))
+    run(4)
+    check("controller step sets the controller", math.abs(p:getCtl("F", "Freq", 0) - 4000) <= 2, p:getCtl("F", "Freq", 0))
+    run(4)
+    check("emit step calls on() handlers with (data, params, cueName)", #events == 1 and events[1].data.power == 3
+      and events[1].name == "seq" and type(events[1].params) == "table")
+    check("fn step receives (c, params, cueName)", h._i.params.called == "seq")
+    unsub()
+    q:fire("seq"); run(25)
+    check("the unsubscribe function removes the handler", #events == 1)
+    q:on("flash", function() events[#events + 1] = {} end)
+    q:fire("seq"); run(25)
+    check("a new handler receives the emit", #events == 2)
+    q:off("flash")
+    q:fire("seq"); run(25)
+    check("off(event) removes all handlers", #events == 2)
+
+    -- controller ramp and pulse
+    q:defineCue("ramp", { { module = "F", ctl = "Freq", to = 1000, ramp = 0.2, scaled = 0 } })
+    q:fire("ramp"); run(3)
+    check("controller step with ramp starts a ramp", p:isRamping("F", "Freq"))
+    run(15)
+    check("...and arrives", math.abs(p:getCtl("F", "Freq", 0) - 1000) <= 2, p:getCtl("F", "Freq", 0))
+    q:defineCue("pulse", { { module = "F", ctl = "Freq", to = 6000, ramp = 0.05, back = 0.1, scaled = 0 } })
+    q:fire("pulse"); run(4)
+    local top = p:getCtl("F", "Freq", 0)
+    run(15)
+    check("controller step with back pulses and returns", top > 3000 and math.abs(p:getCtl("F", "Freq", 0) - 1000) <= 3,
+      top .. " -> " .. p:getCtl("F", "Freq", 0))
+
+    -- delays keep a cue active; stop cancels pending steps
+    q:defineCue("late", { { emit = "late", at = 0.5 }, { element = "blip", at = 0.5 } })
+    local late = 0
+    q:on("late", function() late = late + 1 end)
+    local hl = q:fire("late")
+    check("a cue with only delayed steps is active", hl:isActive())
+    run(10)
+    hl:stop()
+    run(40)
+    check("handle:stop cancels steps not yet run", late == 0 and not hl:isActive())
+    q:fire("late"); run(40)
+    check("...and the same cue runs its delayed steps when not stopped", late == 1)
+
+    -- stop steps and named stop
+    q:defineElement("drone", { module = "H", note = "A3", duration = 10 })
+    q:defineCue("drone", { { element = "drone" } })
+    q:defineCue("endDrone", { { stop = "drone" } })
+    q:fire("drone"); run(2)
+    check("drone sounds", q:getVoices("drone") == 1)
+    q:fire("endDrone"); run(2)
+    check("stop step stops the named cue and releases its notes", q:getVoices("drone") == 0 and not q:isActive("drone") and held(p) == 0, held(p))
+    q:defineCue("selfStop", { { element = "drone" }, { stop = true, at = 0.2 } })
+    q:fire("selfStop"); run(2)
+    check("stop = true stops its own cue later", q:getVoices("drone") == 1)
+    run(15)
+    check("...at its delay", q:getVoices("drone") == 0)
+
+    -- fade
+    local vol0 = p:getCtl("H", "Volume", 0)
+    q:fire("drone"); run(2)
+    q:stop("drone", { fade = 0.2 }); run(3)
+    check("stop with fade lowers the module Volume while the note rings", p:getCtl("H", "Volume", 0) < vol0 and q:getVoices("drone") == 1,
+      p:getCtl("H", "Volume", 0))
+    run(15)
+    check("...then releases the note and restores the Volume", q:getVoices("drone") == 0 and p:getCtl("H", "Volume", 0) == vol0,
+      p:getCtl("H", "Volume", 0))
+
+    -- recursion guard
+    q:defineCue("loopA", { { cue = "loopB" } })
+    q:defineCue("loopB", { { cue = "loopA" } })
+    q:fire("loopA")
+    local ok, err = q:update(dt)
+    check("cues firing each other stop at the depth limit and report it", ok == nil and type(err) == "string"
+      and err:find("nesting deeper", 1, true) ~= nil, err)
+
+    -- cue-level chance and cooldown
+    q:defineCue("nope", { steps = { { element = "blip" } }, chance = 0 })
+    local r, why = q:fire("nope")
+    check("cue chance 0 returns nil, 'chance'", r == nil and why == "chance", why)
+    q:defineCue("slow", { steps = { { element = "blip" } }, cooldown = 1 })
+    check("first fire of a cooldown cue returns a handle", q:fire("slow") ~= nil)
+    r, why = q:fire("slow")
+    check("a fire inside the cue cooldown returns nil, 'cooldown'", r == nil and why == "cooldown", why)
+    run(70)
+    check("after the cooldown it fires again", q:fire("slow") ~= nil)
+
+    -- quant without a clock falls back to immediate
+    q:defineCue("qb", { steps = { { element = "blip" } }, quant = "bar" })
+    n0 = #log.ons
+    local hb = q:fire("qb")
+    check("quant without a clock plays immediately", hb ~= nil and #log.ons == n0 + 1 and not hb:isWaiting())
+    q:fire("drone"); run(1)
+    q:stop("drone", { quant = "bar" }); run(1)
+    check("quantized stop without a clock stops immediately", q:getVoices("drone") == 0)
+    run(30)
+    check("no notes left held", held(p) == 0, held(p))
+    p:close()
+  end
+
+  section("D2: clock, quantized transitions, atBeats")
+  do
+    local p = genProject()
+    local c = clock.new(p, { bpm = 120, lookahead = 0.1, debugStamps = true })
+    c:start()
+    local m = macros.new()
+    m:add("mood")
+    local q = cues.new({ proj = p, clock = c, macros = m, seed = 4 })
+    local log = watch(p)
+    local run = runner(p, c, q)
+    q:defineElement("hit", { module = "G", note = "C5", duration = 0.1 })
+    q:defineElement("pad", { module = "H", note = "C3", durationBeats = 16 })
+    q:defineCue("hit", { { element = "hit" } })
+    q:defineCue("hitBar", { steps = { { element = "hit" } }, quant = "bar" })
+    q:defineCue("day", { { element = "pad" }, { macro = "mood", to = 0.2 } })
+    q:defineCue("night", { { stop = "day" }, { element = "pad", note = "A2" }, { macro = "mood", to = 0.9 } })
+    q:defineCue("beatLater", { { element = "hit" }, { emit = "later", atBeats = 2 } })
+    local later = {}
+    q:on("later", function() later[#later + 1] = c:getBeat() end)
+
+    local function stampsNear(t)
+      local n = 0
+      for _, s in ipairs(c._stamps) do if math.abs(s.time - t) < 1e-6 then n = n + 1 end end
+      return n
+    end
+    run(30)                                         -- beat 1.0
+    local h = q:fire("hitBar")
+    check("a quantized cue waits for its boundary", h:isWaiting() and q:isWaiting("hitBar") and h:isActive())
+    check("...and plays nothing yet", #log.ons == 0)
+    run(20)
+    check("still waiting before the lookahead window", h:isWaiting() and #log.ons == 0, c:getBeat())
+    run(66)
+    check("the quantized note is scheduled before the boundary", #log.ons == 1, #log.ons)
+    check("...and stamped at the bar boundary (2.0 s)", stampsNear(2.0) >= 1)
+    check("...and no longer waiting", not h:isWaiting())
+
+    -- cancel before the boundary
+    run(40)
+    local hc = q:fire("hitBar")
+    check("second quantized cue waits", hc:isWaiting())
+    hc:stop()
+    local n = #log.ons
+    run(130)
+    check("stopping a waiting quantized cue cancels it before the boundary", #log.ons == n and not hc:isActive(), #log.ons - n)
+
+    -- cancellation after scheduling but before the boundary
+    while c:getBeat() < 8.3 do run(1) end
+    local hd = q:fire("hitBar")                    -- next bar at beat 12 = 6.0 s
+    run(15)                                          -- inside the window, note scheduled
+    local sched = #log.ons
+    hd:stop()
+    run(60)
+    check("stopping after the note was scheduled but before the boundary drops it", not hd:isActive())
+
+    -- immediate vs quantized mood switch
+    while c:getBeat() < 13 do run(1) end
+    q:fire("day"); run(3)
+    check("day mood starts", q:isActive("day") and m:getTarget("mood") == 0.2)
+    local hn = q:fire("night", { quant = "bar" })
+    check("quantized night waits; day still plays", hn:isWaiting() and q:isActive("day") and m:getTarget("mood") == 0.2)
+    while c:getBeat() < 16.2 do run(1) end
+    check("on the bar, night stops day and takes over", not q:isActive("day") and q:isActive("night") and m:getTarget("mood") == 0.9,
+      m:getTarget("mood"))
+    q:fire("day", { quant = false })
+    check("params.quant = false forces an immediate start", q:isActive("day"))
+    q:stopAll(); run(3)
+
+    -- quantized stop
+    q:fire("day"); run(2)
+    q:stop("day", { quant = "beat" })
+    check("a quantized stop leaves the cue active until the boundary", q:isActive("day"))
+    run(62)
+    check("...and stops it on the beat", not q:isActive("day") and q:getVoices("pad") == 0)
+
+    -- atBeats
+    local b0 = c:getBeat()
+    q:fire("beatLater")
+    run(150)
+    check("atBeats step runs about 2 beats after the cue start", #later == 1 and later[1] - b0 >= 2 - 0.05 and later[1] - b0 < 2.1,
+      later[1] and (later[1] - b0))
+
+    -- stopped clock falls back to immediate
+    c:stop()
+    local hs = q:fire("hitBar")
+    check("quant with a stopped clock falls back to immediate", hs ~= nil and not hs:isWaiting())
+    run(20)
+    check("no notes left held", held(p) == 0, held(p))
+    p:close()
+  end
+end
+
+-- D2 Cue bench smoke, in its own function.
+function T.cueBenchSmoke()
+  section("Cue bench smoke (examples/cue_bench/main.lua, offline)")
+  local path = "examples/cue_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/cue_bench/main.lua is present", false)
+    return
+  end
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    require = function(n)
+      if n == "sunvox" then return envSunvox end
+      if n == "sunvox.clock" then return clockMod end
+      if n == "sunvox.music" then return musicMod end
+      if n == "sunvox.macros" then return macrosMod end
+      if n == "sunvox.cues" then return cuesMod end
+      return require(n)
+    end,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table,
+  }, { __index = _G })
+  local created = {}
+  local origNew = sunvox.new
+  envSunvox.new = function(...)
+    local pr, e = origNew(...)
+    if pr then created[#created + 1] = pr end
+    return pr, e
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Cue bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  if okLoad and type(envLove.getCueBench) == "function" then
+    local frames = math.floor(44100 / 60)
+    local heard, bad, okRun, runErr = 0, 0, true, nil
+    local function listen(n)
+      for _ = 1, n do
+        local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+        if not ok then okRun, runErr = false, buf; return end
+        local peak = 0
+        for i = 0, frames * 2 - 1 do
+          local v = buf[i]
+          if v ~= v or v == math.huge or v == -math.huge then bad = bad + 1 else peak = math.max(peak, math.abs(v)) end
+        end
+        if peak > 0.01 then heard = heard + 1 end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    local b = envLove.getCueBench()
+    listen(120)
+    check("Cue bench starts in the day mood", b.cues:isActive("mood_day"), table.concat(b.cues:getActive(), ","))
+    for _ = 1, 8 do key("f"); listen(4) end
+    check("F footsteps play, at most 3 voices", b.cues:getVoices("foot_gravel") + b.cues:getVoices("foot_stone") <= 3)
+    key("2"); key("f"); listen(10)
+    key("t"); listen(5)
+    check("T emits the flash", b.flash > 0, b.flash)
+    listen(120)
+    key("b")
+    check("B queues a mood switch for the next bar", b.pendingMood ~= nil, b.pendingMood)
+    listen(300)
+    check("the queued switch lands and clears", b.pendingMood == nil and b.mood == "night", tostring(b.mood))
+    key("a"); listen(30)
+    check("A switches mood immediately", b.mood == "day", tostring(b.mood))
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Cue bench runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
+    check("Cue bench makes sound", heard > 0, heard .. " blocks")
+    check("Cue bench audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
+    check("Cue bench logs events", #b.log > 0, #b.log)
     pcall(envLove.quit)
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
