@@ -631,6 +631,29 @@ Cues hook: `cues.new{ buses = b }` plus `bus = "sfx"` (and optional `priority`) 
 
 Example: `love examples/bus_bench` (Bus bench).
 
+### Data packs (D4)
+
+`sunvox/pack.lua`, loaded with `require("sunvox.pack")`. Sound design as a data file: buses, ducks, macros, LFOs, envelopes, elements, cues and snapshots in one table, loaded from Lua or JSON, checked by a validator, and reloaded live when the file is saved.
+
+```lua
+local pack = require("sunvox.pack")
+local p, issues = pack.load("sound/pack.lua", { proj = proj, clock = clock })   -- or pack.fromTable / pack.fromJson
+if not p then print(pack.formatIssues(issues)); return end
+p:watch(0.5)                                   -- poll the file; p:update(dt) each frame
+p:onReload(function(p, warnings) print("reloaded", pack.formatIssues(warnings)) end)
+p:onError(function(issues) print(pack.formatIssues(issues)) end)   -- the previous pack keeps running
+p.cues:fire("footstep")
+```
+
+A pack is a table with `version = 1` and any of: `meta = { name, author, description }`; `project = "file.sunvox"` or `graph = { modules, routes, ctls, scaled }` (not both; the graph is built on the first apply when `proj` is given); `buses`, `ducks` (as `buses:loadData`); `macros = { [name] = { min, max, value, smooth, targets } }`, `lfos`, `envelopes` (as `macros`); `elements`, `cues` (as `cues:loadData`); `snapshots = { [name] = snapshot table or snapshot text }`. A macro target names its controller without a project (`{ module = "Bell", ctl = "C.Volume", from =, to = }`); the pack fills the project in. An element scale is data: `scale = { root = "C5", kind = "minor" }`.
+
+- **Safety.** A Lua pack runs in an empty environment (no `os`, `io`, `require` or other globals), compiled bytecode is refused, and the result must be plain data: no functions, userdata, metatables, cycles or nesting deeper than 32. `trusted = true` runs the file as ordinary Lua and allows functions, `fn` cue steps, `fn` and shader targets, and scale objects, for packs you wrote yourself.
+- **Hooks.** In a pure-data pack, a cue step `fn = "name"`, or a target `{ fn = "name" }` or `{ shader = "name", uniform = }`, names a hook. Attach it with `opts.hooks = { name = fn }` or `p:attach(name, fn)` before applying. A missing hook is a warning, and that step or target is skipped.
+- **JSON.** `pack.decodeJson(str)` is a built-in pure-Lua decoder (objects, arrays, strings with escapes and `\uXXXX`, numbers, booleans, `null`). Errors name the line and column. `opts.json` can supply another decoder, as a function or `{ decode = fn }`. `.json` files are detected by extension, or set `opts.format`.
+- **Validator.** `pack.validate(data [, opts])` returns `ok, issues` and never throws or changes the data. `ok` is false only when an issue is an `"error"`; warnings alone keep it true. Each issue is `{ path = "cues.thunder.steps[2].element", message =, severity = "error" | "warn" }`. It rejects unknown keys and lists the valid ones, checks types and ranges, and checks references: element `bus`, cue step `element`, `cue`, `stop` and `macro`, duck `source` and targets, macro chains, LFO and envelope targets. With `opts.proj` it also checks module and controller names against the project.
+- **Loading.** `pack.load(path)`, `pack.fromTable(tbl)` and `pack.fromJson(str)` return `p, issues`, or `nil, issues` when parsing or validation finds an error. If the opts name a `proj` or existing `macros`, `buses` or `cues`, the pack is applied at once; otherwise call `p:apply(ctx)`. `p.macros`, `p.buses` and `p.cues` are the objects it filled. Accessors: `p:getData()`, `p:getMeta()`, `p:getSnapshots()`, `p:getIssues()`, `p:getPath()`.
+- **Hot reload.** `p:watch([interval])`, `p:unwatch()`, `p:update(dt)`, `p:reload()`, `p:onReload(fn)`, `p:onError(fn)`. A change is seen through the file's modification time, size and a checksum (times are whole seconds), and is read only once it has stayed the same for one more poll. The new file is parsed and validated before anything live changes. A broken file leaves the running pack alone, calls `onError(issues)` and returns `false, issues`. A valid file replaces definitions: elements and cues (removed ones are dropped; running cues keep their old definition), bus gain, mute, solo, budget and priority, ducks, and macros, LFOs and envelopes, keeping current macro values. The project, the graph and bus topology are never changed by a reload: if `project`, `graph`, a bus's `module`/`build`/`from`/`to`, or the set of buses changed, the reload returns a `"warn"` saying a restart is needed. Ducks that involve a side-chain Compressor are also left for a restart when they change.
+
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
@@ -650,6 +673,10 @@ Example: `love examples/bus_bench` (Bus bench).
 ### Bus bench (D3)
 
 `examples/bus_bench` plays a chord and bass loop on the `music` bus through an EQ, with an ambience pad, and adds `sfx`, `radio` and `ui` buses. F plays a footstep on the sfx bus through cues, B fires a burst of six so the sfx budget of 3 steals the oldest, and H plays a priority hit that steals a footstep. Hold R for a radio voice: in logical mode it ducks music and ambience and carves the EQ `Middle` band. L cycles how the radio ducks music: logical, level (`proj:scope` follower) and sidechain (Compressor); the active mode is shown on screen. 1-5 mute the buses, Shift+1-5 solo them, -/= change the music gain by 3 dB, U plays a ui blip. Each bus shows a level bar, a ducking bar, carve amount, mute/solo badges and voices against budget. Add `--offline` without an audio device. From the repo root: `love examples/bus_bench`.
+
+### Data pack (D4)
+
+`examples/data_pack` builds its synth graph, buses, a duck, a `brightness` macro, elements and cues from `examples/data_pack/pack.lua` on disk. 1, 2 and 3 fire the cues `footstep`, `chime` and `radio_burst`; Up/Down move `brightness`, whose value is kept across reloads; R reloads now; W toggles auto-watch (on by default); M starts or stops the music chords. Edit `pack.lua` in a text editor and save: the change is heard live, the reload counter goes up, and a typo or bad value is shown with its path while the previous pack keeps playing. Changing the `graph` shows a warning that a restart is needed. Add `--offline` without an audio device. From the repo root: `love examples/data_pack`.
 
 ### Skipjack (example game)
 
