@@ -1111,7 +1111,7 @@ local function applyMacros(self, data, reload, issues)
       if m.macros[name] then
         local path = "macros." .. name .. ".targets[" .. i .. "]"
         local pt = prepTarget(self, type(t) == "string" and { macro = t } or t, self.proj, path, issues)
-        if not (type(pt) == "table" and ((pt.uniform ~= nil and pt.shader == nil) or (pt.fn == nil and t.fn ~= nil))) then
+        if not (type(pt) == "table" and ((pt.uniform ~= nil and pt.shader == nil) or (pt.fn == nil and type(t) == "table" and t.fn ~= nil))) then
           local ok, h = pcall(m.map, m, name, pt)
           if ok then self.macroHandles[#self.macroHandles + 1] = h else applyError(issues, path, h) end
         end

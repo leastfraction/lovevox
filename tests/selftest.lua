@@ -7073,6 +7073,69 @@ function T.d4Tests()
     write(base)
     for _ = 1, 6 do pl:update(0.1) end
     check("unwatch: stops polling", pl.buses:getGain("music") == -9)
+
+    -- string-shorthand macro chain target (targets = { "dest" })
+    local pc, ci = pack.fromTable({
+      version = 1,
+      macros = {
+        src = { value = 0.75, targets = { "dst" } },
+        dst = { value = 0 },
+      },
+    }, { proj = proj })
+    check("fromTable: string-shorthand macro chain target applies", pc ~= nil, text(ci))
+    if pc then
+      pc.macros:update(0.016)
+      check("...and drives destination macro", math.abs(pc.macros:get("dst") - 0.75) < 1e-6, pc.macros:get("dst"))
+    end
+
+    -- Filter Pro Hz macro target survives initial load, set, valid reload, and broken -> revert -> reload
+    local fpath = dir .. "/d4_filt_pack.lua"
+    local function wf(str) local f = assert(io.open(fpath, "wb")); f:write(str); f:close() end
+    local fbase = [[return {
+  version = 1,
+  graph = {
+    scaled = "real",
+    modules = {
+      { name = "Chord", type = "Analog generator", ctls = { Volume = 60, Waveform = 2 } },
+      { name = "MusicFilt", type = "Filter Pro", ctls = { Type = 0, Freq = 2000, Q = 18000 } },
+    },
+    routes = { { "Chord", "MusicFilt" }, { "MusicFilt", "Output" } },
+  },
+  macros = {
+    brightness = {
+      value = 0.6, smooth = 0.05,
+      targets = { { module = "MusicFilt", ctl = "Freq", unit = "hz", from = 250, to = 8000, curve = "exp" } },
+    },
+  },
+}]]
+    wf(fbase)
+    local fp = sunvox.new()
+    local pf, pfi = pack.load(fpath, { proj = fp })
+    check("filter brightness pack loads", pf ~= nil, text(pfi))
+    if pf then
+      local function fstep(n)
+        for _ = 1, n do sunvox.update(1/60); pf.macros:update(1/60); sunvox.render(735) end
+      end
+      pf.macros:set("brightness", 0.0, 0); fstep(6)
+      local fLo = fp:getCtl("MusicFilt", "Freq", 0)
+      pf.macros:set("brightness", 1.0, 0); fstep(6)
+      local fHi = fp:getCtl("MusicFilt", "Freq", 0)
+      check("filter brightness drives MusicFilt Freq (low < 400 Hz, high > 7000 Hz)", fLo < 400 and fHi > 7000,
+        fLo .. " -> " .. fHi)
+      -- break -> reload fails -> revert -> reload succeeds -> brightness still drives MusicFilt Freq
+      wf("return { version = 1, macros = { ")
+      check("filter pack broken reload refused", pf:reload() == false)
+      wf(fbase)
+      check("filter pack revert reload succeeds", pf:reload() == true)
+      pf.macros:set("brightness", 0.0, 0); fstep(6)
+      local fLo2 = fp:getCtl("MusicFilt", "Freq", 0)
+      pf.macros:set("brightness", 1.0, 0); fstep(6)
+      local fHi2 = fp:getCtl("MusicFilt", "Freq", 0)
+      check("filter brightness still drives MusicFilt Freq after broken->revert->reload", fLo2 < 400 and fHi2 > 7000,
+        fLo2 .. " -> " .. fHi2)
+    end
+    os.remove(fpath)
+    pcall(function() fp:close() end)
   end
   os.remove(path)
   pcall(function() proj:close() end)
@@ -7142,15 +7205,23 @@ function T.dataPackSmoke()
       key("2"); listen(30)
       key("3"); listen(60)
       local v0 = b.pack.macros:get("brightness")
+      local hz0 = b.proj:getCtl("MusicFilt", "Freq", 0)
       key("up"); listen(20)
       local v1 = b.pack.macros:get("brightness")
+      local hz1 = b.proj:getCtl("MusicFilt", "Freq", 0)
       check("Up raises the brightness macro", v1 > v0, tostring(v0) .. " -> " .. tostring(v1))
+      check("Up raises MusicFilt Freq in Hz", hz1 > hz0, tostring(hz0) .. " -> " .. tostring(hz1))
       key("down"); key("down"); listen(20)
+      local hz2 = b.proj:getCtl("MusicFilt", "Freq", 0)
       check("Down lowers the brightness macro", b.pack.macros:get("brightness") < v1)
+      check("Down lowers MusicFilt Freq in Hz", hz2 < hz1, tostring(hz1) .. " -> " .. tostring(hz2))
       key("w"); check("W turns auto-watch off", not b.pack:isWatching())
       key("w"); check("W turns auto-watch on", b.pack:isWatching())
       key("r"); listen(5)
       check("R reloads", b.pack.reloads >= 1, b.pack.reloads)
+      key("up"); key("up"); listen(20)
+      local hz3 = b.proj:getCtl("MusicFilt", "Freq", 0)
+      check("Up still raises MusicFilt Freq after reload", hz3 > hz2, tostring(hz2) .. " -> " .. tostring(hz3))
       local okDraw, drawErr = pcall(envLove.draw)
       check("Data pack runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
       check("Data pack makes sound", heard > 0, heard .. " blocks")

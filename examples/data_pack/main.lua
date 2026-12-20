@@ -2,7 +2,7 @@
 -- Edit pack.lua in a text editor and save: the example notices, validates, and reloads it live. A typo or a
 -- bad value is shown with its path, and the previous pack keeps playing.
 --   1 / 2 / 3    fire the cues footstep, chime, radio_burst
---   Up / Down    brightness macro (its value is kept across reloads)
+--   Up / Down    brightness macro (MusicFilt cutoff + Bell FM brightness; value kept across reloads)
 --   R            reload now        W    toggle auto-watch (on by default)
 --   M            start / stop the music chords
 -- Add --offline when the machine has no audio device (audio is rendered and discarded).
@@ -67,9 +67,16 @@ local function showIssues(list)
   issues = list or {}
 end
 
+local function safeMacro(fn, name)
+  if not (p and p.macros) then return nil end
+  local ok, v = pcall(fn, p.macros, name)
+  return ok and v or nil
+end
+
 local chords = { { "C3", "E3", "G3" }, { "A2", "C3", "E3" }, { "F2", "A2", "C3" }, { "G2", "B2", "D3" } }
 
 function love.load(args)
+  if love.keyboard and love.keyboard.setKeyRepeat then love.keyboard.setKeyRepeat(true) end
   offline = wantOffline(args)
   local initOpts = { libpath = libPath() }
   if offline then initOpts.offline = true end
@@ -119,10 +126,12 @@ function love.update(dt)
   clock:update(dt)
   sunvox.update(dt)
   if p then
-    p.macros:update(dt)
-    local ok, err = p.cues:update(dt)
-    if not ok then addLog("error: " .. tostring(err)) end
-    p.buses:update(dt)
+    local okm, errm = p.macros:update(dt)
+    if not okm then addLog("macros error: " .. tostring(errm)) end
+    local okc, errc = p.cues:update(dt)
+    if not okc then addLog("cues error: " .. tostring(errc)) end
+    local okb, errb = p.buses:update(dt)
+    if not okb then addLog("buses error: " .. tostring(errb)) end
     p:update(dt)
   end
   if offline then
@@ -136,17 +145,19 @@ end
 
 local CUES = { ["1"] = "footstep", ["2"] = "chime", ["3"] = "radio_burst" }
 
-function love.keypressed(key)
+function love.keypressed(key, _, repeatKey)
   if not p then return end
+  if repeatKey and key ~= "up" and key ~= "down" then return end
   if CUES[key] then
     local name = CUES[key]
     local ok, h = pcall(p.cues.fire, p.cues, name)
     if ok and h then addLog("fire " .. name) else addLog("could not fire " .. name) end
   elseif key == "up" or key == "down" then
-    local v = p.macros:get("brightness")
+    local v = safeMacro(p.macros.getTarget, "brightness")
     if v then
-      p.macros:set("brightness", v + (key == "up" and 0.1 or -0.1))
-      addLog(("brightness %.2f"):format(p.macros:get("brightness")))
+      local nextV = math.floor((v + (key == "up" and 0.1 or -0.1)) * 100 + 0.5) / 100
+      local applied = p.macros:set("brightness", nextV)
+      addLog(("brightness -> %.2f"):format(applied))
     end
   elseif key == "r" then
     local ok = p:reload()
@@ -178,11 +189,13 @@ function love.draw()
   local meta = p:getMeta()
   g.print(("pack: %s   version %s   file %s"):format(tostring(meta.name), tostring(p:getData().version), tostring(PACK_PATH)), 24, 76)
   g.print(("reloads: %d   auto-watch: %s"):format(reloads, p:isWatching() and "on" or "off"), 24, 96)
-  local b = p.macros:get("brightness")
-  g.print(("brightness: %s"):format(b and ("%.2f"):format(b) or "-"), 24, 120)
+  local b = safeMacro(p.macros.get, "brightness")
+  local okf, freq = pcall(proj.getCtl, proj, "MusicFilt", "Freq", 0)
+  local hzText = okf and ("   MusicFilt %d Hz"):format(freq) or ""
+  g.print(("brightness: %s%s"):format(b and ("%.2f"):format(b) or "-", hzText), 24, 120)
   if b then
-    g.setColor(0.75, 0.72, 0.66); g.rectangle("fill", 180, 122, 240, 14)
-    g.setColor(0.2, 0.45, 0.7); g.rectangle("fill", 180, 122, 240 * math.max(0, math.min(1, b)), 14)
+    g.setColor(0.75, 0.72, 0.66); g.rectangle("fill", 320, 122, 220, 14)
+    g.setColor(0.2, 0.45, 0.7); g.rectangle("fill", 320, 122, 220 * math.max(0, math.min(1, b)), 14)
   end
 
   g.setColor(0.1, 0.09, 0.08)
