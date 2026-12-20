@@ -588,11 +588,48 @@ Quantized transitions: `quant` (`"bar"`, `"beat"`, `"line"`, `"1/4"`, `"1/8"`, `
 
 `stop(nameOrHandle [, opts])` and `stopAll([opts])` return how many instances they stopped or scheduled to stop. They cancel steps that have not run, including notes already scheduled on the clock for a coming boundary, and release the notes the cue started (and the cues it fired). Note-offs already pending for notes that sounded are kept. `opts.quant` stops on the next boundary. `opts.fade` (seconds) fades the cue's sounding notes out on their module's `Volume`, releases them, and restores the `Volume`.
 
-`on(event, fn)` returns an unsubscribe function; `off(event [, fn])` removes handlers. Two built-in events report element results: `"steal"` (`data = { element, track }`) and `"skip"` (`data = { element, reason }`, reason `"chance"`, `"cooldown"`, `"voices"` or `"weights"`).
+`on(event, fn)` returns an unsubscribe function; `off(event [, fn])` removes handlers. Two built-in events report element results: `"steal"` (`data = { element, track }`) and `"skip"` (`data = { element, reason }`, reason `"chance"`, `"cooldown"`, `"voices"` or `"weights"`). With `buses` attached (D3), elements with `bus` also report `"budget"` skips and steals; see Buses and ducking.
 
 `isActive(nameOrHandle)`, `isWaiting(nameOrHandle)`, `getActive()` (names of active cues, in fire order), and `getVoices(element)` report state. `update(dt)` returns `true`, or `nil, err` for the first engine or handler error since the last update. Definitions are validated when loaded, so unknown keys, modules and controllers fail early.
 
 Example: `love examples/cue_bench` (Cue bench).
+
+### Buses and ducking (D3)
+
+`sunvox/buses.lua`, loaded with `require("sunvox.buses")`. Named mix buses (`music`, `ambience`, `sfx`, `radio`, `ui`, or your own) with gain in dB, mute, solo and fades; ducking (logical, level-following, or a SunVox Compressor side-chain); band carving; priorities and voice budgets; and live state for meters.
+
+```lua
+local buses = require("sunvox.buses")
+local b = buses.new{ proj = proj }             -- level = "rms" (default) or "peak"
+b:loadData{                                   -- plain tables, as a D4 data pack will hold them
+  buses = {
+    music = { module = "MusicBus" },          -- bind a module the project already has
+    sfx   = { build = "Amplifier", from = { "Shots", "Steps" }, budget = 4 },   -- or insert one
+    radio = { module = "RadioBus" },
+  },
+  ducks = {
+    { source = "radio", targets = { "music", "sfx", { bus = "music", module = "MusicEQ", ctl = "Middle" } },
+      amount = -9, attack = 0.05, hold = 0.2, release = 0.4 },
+  },
+}
+```
+
+Buses (`defineBus(name, def)`): `module` binds an existing module; `build` (`"Amplifier"`, `"EQ"`, `"Filter Pro"`, `"Compressor"`) creates one, connects it to `to` (default `Output`), and moves each `from` source from `to` to the new module. Other fields: `gain` (dB, 0), `mute`, `solo`, `priority` (0), `budget` (voices), `ctl` (gain controller, default `Volume`). buses is the only writer of a bus's gain controller: each `update` writes one value combining the gain, mute/solo and the deepest duck, through `setBase`. A macro that should move a bus gain can use a callback target that calls `setGain`.
+
+- `setGain(name, db [, seconds [, curve]])` fades in dB; `getGain(name)`.
+- `mute(name, on [, seconds])`, `solo(name, on)`, `isMuted`, `isSolo`. While any bus is soloed, every bus that is not soloed is silent.
+- Logical ducking: `defineDuck{ source, targets, amount, attack, hold, release }`. `duck(source [, target] [, opts])` returns a handle held until `h:release()`, or a pulse with `opts.duration`. Activity also engages it: while the source bus has active voices (`begin`, or cues elements with `bus`). After the duck disengages it stays down for `hold`, then returns over `release`.
+- Level ducking: `mode = "level"` follows the source bus module's `proj:scope` level (RMS or peak). Above `threshold` (dBFS, -24) the duck grows to `depth`/`amount` over `knee` dB (12).
+- Side-chain ducking: `mode = "sidechain"` uses a SunVox Compressor, `compressor = name` or one inserted after the first target bus. The source bus module is connected into it and `Side-chain input` is set to the source's input slot + 1. Slots follow connection order, but a disconnect leaves a hole, so buses reads the raw slots. Options: `threshold` (0..512, 128), `slope` (0..200, 150), `attack`, `release`, `peakMode`. `setDuckEnabled(duck, on)` turns any duck off or on; for a side-chain duck, off disconnects the source and raises the threshold so the target passes unchanged. `setSidechain(duck, opts)` changes its settings.
+- Band carving: a target `{ bus =, module =, ctl =, amount = }` ducks a band controller, such as `Middle` of an EQ, relative to its value when the duck was defined.
+- Several ducks on one target: the deepest (most negative dB) wins; they are not summed.
+- Budgets and priorities: `request(bus [, priority])` returns `ok, victim` without changing anything. When the budget is full, the victim is the oldest voice of the lowest priority, if that priority is not above the new voice's; otherwise `false`. `admit(bus, voice [, priority])`, `release(bus, voice)`, `begin(bus [, priority [, info]])` (checks, steals the victim, admits) and `finish(voice)` / `v:finish()`. `v:setRelease(fn)` is called when that voice is stolen. buses never stops a sound itself.
+- Telemetry: `getLevel(bus)` (linear 0..1 and dBFS), `getDuck(bus)` (dB, <= 0), `getState()` (per bus: `gain`, `effectiveDb`, `mute`, `solo`, `silenced`, `level`, `levelDb`, `duckDb`, `carve`, `voices`, `budget`, `priority`), `getDucks()`.
+- `update(dt)`: call once per frame after `sunvox.update(dt)` and `cues:update(dt)`.
+
+Cues hook: `cues.new{ buses = b }` plus `bus = "sfx"` (and optional `priority`) on an element makes the element ask the bus budget before it plays. A refused voice is skipped (`"skip"`, reason `"budget"`); a victim is released with a stale-safe note-off (`"steal"`, reason `"budget"`). The voice counts on the bus until it ends. `fire` params `bus` and `priority` override the element. Without `buses`, the `bus` field is ignored.
+
+Example: `love examples/bus_bench` (Bus bench).
 
 ### Metronome garden (P1, v1.2 proof of concept)
 
@@ -609,6 +646,10 @@ Example: `love examples/cue_bench` (Cue bench).
 ### Cue bench (D2)
 
 `examples/cue_bench` runs a pad and bass loop at 100 bpm under two mood cues, day and night, built from a pure data table loaded with `loadData`. F plays footsteps (hold to walk) with pitch, velocity and pan jitter, a 90 ms cooldown and a 3-voice limit that steals the oldest; 1 and 2 switch gravel (weighted variants) and stone (round-robin variants). T fires a thunder cue: a crack, a rumble 0.25 s later, an `emit` flash on screen and a reverb swell through a macro. C plays a chime on the next beat, sometimes skipped by chance. A switches mood immediately, B on the next bar, stopping the other mood with a short fade. The event log shows fired cues, skipped elements, stolen voices and emits. Add `--offline` without an audio device. From the repo root: `love examples/cue_bench`.
+
+### Bus bench (D3)
+
+`examples/bus_bench` plays a chord and bass loop on the `music` bus through an EQ, with an ambience pad, and adds `sfx`, `radio` and `ui` buses. F plays a footstep on the sfx bus through cues, B fires a burst of six so the sfx budget of 3 steals the oldest, and H plays a priority hit that steals a footstep. Hold R for a radio voice: in logical mode it ducks music and ambience and carves the EQ `Middle` band. L cycles how the radio ducks music: logical, level (`proj:scope` follower) and sidechain (Compressor); the active mode is shown on screen. 1-5 mute the buses, Shift+1-5 solo them, -/= change the music gain by 3 dB, U plays a ui blip. Each bus shows a level bar, a ducking bar, carve amount, mute/solo badges and voices against budget. Add `--offline` without an audio device. From the repo root: `love examples/bus_bench`.
 
 ### Skipjack (example game)
 
