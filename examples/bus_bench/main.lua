@@ -121,8 +121,8 @@ function love.load(args)
       { name = "MusicBus", type = "Amplifier" },
       { name = "Pad", type = "Analog generator", ctls = { Volume = 45, Waveform = 1, Attack = 400, Release = 400 } },
       { name = "AmbBus", type = "Amplifier" },
-      { name = "Step", type = "DrumSynth", ctls = { ["Bass volume"] = 0, ["Hihat volume"] = 0, ["Snare volume"] = 220,
-        ["Snare length"] = 40, ["Snare tone"] = 150 } },
+      { name = "Step", type = "Analog generator", ctls = { Volume = 110, Noise = 256, Attack = 0, Release = 35,
+        Filter = 1, ["F.freq"] = 1400 } },
       { name = "Hit", type = "DrumSynth", ctls = { ["Bass volume"] = 250, ["Hihat volume"] = 0, ["Snare volume"] = 0,
         ["Bass length"] = 120 } },
       { name = "SfxBus", type = "Amplifier" },
@@ -150,7 +150,8 @@ function love.load(args)
     { bus = "music", module = "MusicEQ", ctl = "Middle", amount = -6 } }, threshold = -30, depth = -10,
     attack = 0.05, release = 0.4 }
   sidechainDuck = buses:defineDuck{ source = "radio", mode = "sidechain", targets = { "music" },
-    threshold = 110, slope = 180, attack = 5, release = 200 }
+    threshold = 25, slope = 200, attack = 2, release = 220 }
+  buses:setDuckEnabled(ducks.level, false)
   buses:setDuckEnabled(sidechainDuck, false)
 
   clock = assert(clockMod.new(proj, { bpm = 96, beatsPerBar = 4, lookahead = 0.1 }))
@@ -181,6 +182,10 @@ end
 
 local function setDuckMode(mode)
   duckMode = mode
+  if radioOn then
+    if mode == "logical" and not radioVoice then radioVoice = buses:begin("radio")
+    elseif mode ~= "logical" and radioVoice then radioVoice:finish(); radioVoice = nil end
+  end
   buses:setDuckEnabled(sidechainDuck, mode == "sidechain")
   buses:setDuckEnabled(ducks.logical, mode == "logical")
   buses:setDuckEnabled(ducks.level, mode == "level")
@@ -238,10 +243,10 @@ local KEYS = { "1", "2", "3", "4", "5" }
 function love.keypressed(key, _, repeatKey)
   if not proj then return end
   if repeatKey and key ~= "f" then return end
-  if key == "f" then cues:fire("footstep")
+  if key == "f" then cues:fire("footstep"); addLog("footstep")
   elseif key == "b" then cues:fire("burst"); addLog("burst of six footsteps")
   elseif key == "h" then cues:fire("hit"); addLog("priority hit")
-  elseif key == "u" then cues:fire("blip")
+  elseif key == "u" then cues:fire("blip"); addLog("ui blip")
   elseif key == "r" then radioStart()
   elseif key == "l" then cycleDuckMode()
   elseif key == "-" then buses:setGain("music", buses:getGain("music") - 3, 0.3)
@@ -318,7 +323,16 @@ function love.draw()
     love.graphics.setColor(0.08, 0.07, 0.06)
     local carve = ""
     for _, c in ipairs(s.carve) do carve = carve .. ("   carve %s.%s %s dB"):format(c.module, c.ctl, dbText(c.duckDb)) end
-    love.graphics.print(("duck %s dB%s"):format(dbText(s.duckDb), carve), lx + lw + 10, y + 18)
+    local extra = carve
+    if name == "music" and duckMode == "sidechain" and sidechainDuck and sidechainDuck.comp then
+      local bb, nn = proj:scope(sidechainDuck.comp, 1024, 0)
+      local sum = 0
+      for j = 0, nn - 1 do sum = sum + bb[j] * bb[j] end
+      local cRms = nn > 0 and math.sqrt(sum / nn) / 32768 or 0
+      local cDb = cRms > 0 and math.max(-120, 20 * math.log(cRms) / math.log(10)) or -120
+      extra = extra .. ("   comp out %s dB"):format(dbText(cDb))
+    end
+    love.graphics.print(("duck %s dB%s"):format(dbText(s.duckDb), extra), lx + lw + 10, y + 18)
     love.graphics.print(("gain %s   out %s dB   voices %d%s"):format(dbText(s.gain), dbText(s.effectiveDb), s.voices,
       s.budget and ("/" .. s.budget) or ""), x0 + 0, y + 38)
   end

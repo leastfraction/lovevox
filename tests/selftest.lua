@@ -5619,6 +5619,7 @@ function T.macroBenchSmoke()
     check("Macro bench runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
     check("Macro bench makes sound", heard > 0, heard .. " blocks")
     check("Macro bench audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
+    if b.clock then pcall(b.clock.stop, b.clock) end
     pcall(envLove.quit)
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
@@ -6185,6 +6186,7 @@ function T.cueBenchSmoke()
     check("Cue bench makes sound", heard > 0, heard .. " blocks")
     check("Cue bench audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
     check("Cue bench logs events", #b.log > 0, #b.log)
+    if b.clock then pcall(b.clock.stop, b.clock) end
     pcall(envLove.quit)
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
@@ -6194,6 +6196,7 @@ end
 
 -- D3: sunvox/buses.lua and the cues bus hook, in their own function.
 function T.d3Tests()
+  sunvox.setAudioTimeSource(nil)
   local buses = busesMod
   local cues = cuesMod
   local function rejects(name, needle, fn, ...)
@@ -6383,6 +6386,19 @@ function T.d3Tests()
     rejects("defineDuck rejects an unknown mode", "mode", function() b:defineDuck{ source = "radio", targets = { "music" }, mode = "x" } end)
     rejects("defineDuck rejects an unknown target", "no bus named", function() b:defineDuck{ source = "radio", targets = { "nope" } } end)
     rejects("defineDuck rejects an unknown key", "unknown key", function() b:defineDuck{ source = "radio", targets = { "music" }, amont = -3 } end)
+
+    -- setDuckEnabled(false) resets stale envelope and hold state so re-enabling causes no unwanted blip
+    local dlog = b:defineDuck{ source = "ui", targets = { "ambience" }, amount = -10, attack = 0.01, hold = 0.5, release = 0.5 }
+    local hv = b:begin("ui")
+    run(b, 0.1)
+    check("logical duck engaged before disable", b:getDuck("ambience") < -8, b:getDuck("ambience"))
+    hv:finish()
+    b:setDuckEnabled(dlog, false)
+    run(b, 0.05)
+    check("disabling logical duck clears target duck", b:getDuck("ambience") == 0, b:getDuck("ambience"))
+    b:setDuckEnabled(dlog, true)
+    b:update(0.01)
+    check("re-enabling logical duck starts clean with no stale blip", b:getDuck("ambience") == 0, b:getDuck("ambience"))
     p:close()
   end
 
@@ -6494,12 +6510,17 @@ function T.d3Tests()
     b:setDuckEnabled(d, false)
     run(b, 0.4)
     local off = rms(p2, "music sidechain")
+    check("disabled side-chain raises threshold to 512 and clears Side-chain input",
+      p2:getCtl("music sidechain", "Threshold", 0) == 512 and p2:getCtl("music sidechain", "Side-chain input", 0) == 0)
     check("disabled side-chain lets the target through", off > loud * 1.5, ("%.0f vs %.0f"):format(off, loud))
     check("disabled side-chain disconnects the source (it is not mixed in)", not connectedTo(p2, "RadioBus", "music sidechain"))
     b:setDuckEnabled(d, true)
     run(b, 0.4)
     local again = rms(p2, "music sidechain")
-    check("re-enabled side-chain ducks again", again < quiet * 0.7 and connectedTo(p2, "RadioBus", "music sidechain"), again)
+    check("re-enabled side-chain restores threshold and slot and ducks again",
+      again < quiet * 0.7 and connectedTo(p2, "RadioBus", "music sidechain")
+      and p2:getCtl("music sidechain", "Threshold", 0) == 100
+      and p2:getCtl("music sidechain", "Side-chain input", 0) == d.scIndex, again)
     check("getDucks reports the side-chain", b:getDucks()[1].mode == "sidechain" and b:getDucks()[1].enabled == true)
     rejects("sidechain needs a Compressor", "Compressor", function()
       b:defineDuck{ source = "radio", mode = "sidechain", targets = { "music" }, compressor = "MusicBus" } end)
@@ -6656,15 +6677,22 @@ function T.busBenchSmoke()
   check("Bus bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
   if okLoad and type(envLove.getBusBench) == "function" then
     local okRun, runErr = true, nil
-    local heard = 0
-    local frames = math.floor(44100 / 60)
+    local heard, lastPeak = 0, 0
+    local origRender = sunvox.render
+    envSunvox.render = function(n, ...)
+      local buf, e = origRender(n, ...)
+      if buf then
+        local peak = 0
+        for i = 0, n * 2 - 1 do peak = math.max(peak, math.abs(buf[i])) end
+        lastPeak = peak
+        if peak > 0.01 then heard = heard + 1 end
+      end
+      return buf, e
+    end
     local function listen(n)
       for _ = 1, n do
-        local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
-        if not ok then okRun, runErr = false, buf; return end
-        local peak = 0
-        for i = 0, frames * 2 - 1 do peak = math.max(peak, math.abs(buf[i])) end
-        if peak > 0.01 then heard = heard + 1 end
+        local ok, e = pcall(envLove.update, 1 / 60)
+        if not ok then okRun, runErr = false, e; return end
       end
     end
     local function key(k, shift)
@@ -6674,29 +6702,61 @@ function T.busBenchSmoke()
     local b = envLove.getBusBench()
     listen(60)
     check("Bus bench music plays", b.buses:getLevel("music") > 0.01, b.buses:getLevel("music"))
-    for _ = 1, 3 do key("f"); listen(3) end
+    -- mute music and ambience to verify all 10 F footsteps produce real rendered audio
+    key("1"); key("2"); listen(15)
+    local fHeard = 0
+    for _ = 1, 10 do
+      key("f")
+      local maxPeak = 0
+      for _ = 1, 8 do
+        listen(1)
+        maxPeak = math.max(maxPeak, lastPeak)
+      end
+      if maxPeak > 0.005 then fHeard = fHeard + 1 end
+      listen(10)
+    end
+    key("1"); key("2"); listen(15)
+    check("F footsteps trigger consistently (10/10)", fHeard == 10, fHeard .. "/10")
     key("b"); listen(20)
     check("B burst exceeds the sfx budget and steals", b.stolen > 0, b.stolen)
     key("r"); listen(40)
     check("R ducks music in logical mode", b.buses:getDuck("music") < -5, b.buses:getDuck("music"))
     local carve = b.buses:getState().music.carve
     check("R carves the EQ Middle band", #carve == 1 and carve[1].duckDb < -3, carve[1] and carve[1].duckDb)
-    pcall(envLove.keyreleased, "r"); listen(90)
-    check("releasing R restores music", b.buses:getDuck("music") == 0, b.buses:getDuck("music"))
+    -- release R, wait past the 0.1 s radio fade tail (still inside logical hold/release), then switch mode
+    pcall(envLove.keyreleased, "r"); listen(30)
     key("l"); check("L switches to level mode", b.duckMode == "level", b.duckMode)
+    listen(5)
+    check("switching to level mode has no stale duck blip", b.buses:getDuck("music") == 0, b.buses:getDuck("music"))
     key("r"); listen(40)
     check("level mode ducks music while the radio sounds", b.buses:getDuck("music") < -3, b.buses:getDuck("music"))
     pcall(envLove.keyreleased, "r"); listen(90)
     key("l"); check("L switches to sidechain mode", b.duckMode == "sidechain", b.duckMode)
+    listen(30)
+    local function compRms()
+      local bb, nn = b.proj:scope(b.sidechainDuck.comp, 2048, 0)
+      local s2 = 0
+      for i = 0, nn - 1 do s2 = s2 + bb[i] * bb[i] end
+      return nn > 0 and math.sqrt(s2 / nn) or 0
+    end
+    local scQuiet = compRms()
     key("r"); listen(40)
+    local scLoud = compRms()
+    local scDb = 20 * math.log(math.max(1, scLoud) / math.max(1, scQuiet)) / math.log(10)
     check("sidechain mode leaves the logical duck at 0", b.buses:getDuck("music") == 0, b.buses:getDuck("music"))
+    check("sidechain mode audibly compresses music (> 6 dB reduction)", scDb < -6,
+      ("%.0f -> %.0f (%+.1f dB)"):format(scQuiet, scLoud, scDb))
     pcall(envLove.keyreleased, "r"); listen(30)
+    key("l"); check("L cycles back to logical mode", b.duckMode == "logical", b.duckMode)
+    listen(3)
+    check("cycling back to logical mode has no stale duck blip", b.buses:getDuck("music") == 0, b.buses:getDuck("music"))
     key("1"); listen(20)
     check("1 mutes music", b.buses:isMuted("music"))
     key("1"); listen(10)
     local okDraw, drawErr = pcall(envLove.draw)
     check("Bus bench runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
     check("Bus bench makes sound", heard > 0, heard .. " blocks")
+    if b.clock then pcall(b.clock.stop, b.clock) end
     pcall(envLove.quit)
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end

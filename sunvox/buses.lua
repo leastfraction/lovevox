@@ -999,14 +999,27 @@ function Buses:getDucks()
   return out
 end
 
---- b:setDuckEnabled(duck, on) -> on. Turns a duck off or on. A duck that is off does not lower its targets.
---- Side-chain ducks also Off disconnects the source from the Compressor
---- and sets Side-chain input to 0; on reconnects it and selects its slot again.
+--- b:setDuckEnabled(duck, on) -> on. Turns a duck off or on. A duck that is off does not lower its targets,
+--- and turning a logical or level duck off resets its envelope and hold timers so re-enabling it starts clean.
+--- For a side-chain duck, off raises the threshold, disconnects the source and clears Side-chain input; on
+--- reconnects the source, selects its slot and restores the threshold.
 function Buses:setDuckEnabled(d, on)
   local fn = "buses.setDuckEnabled"
   if type(d) ~= "table" or not MODES[d.mode] or d.cur == nil then error(fn .. ": duck must be a duck from defineDuck", 2) end
-  d.enabled = on and true or false
-  if d.mode == "sidechain" then self:_applySidechain(d) end
+  local en = on and true or false
+  d.enabled = en
+  if d.mode == "sidechain" then
+    self:_applySidechain(d)
+  elseif not en then
+    d.cur = 0
+    d.engaged = false
+    d.wasActive = false
+    d.actHoldUntil = nil
+    d.relAt = nil
+    d.pulses = {}
+    d.held = 0
+    d.heldOver = nil
+  end
   return d.enabled
 end
 
@@ -1015,18 +1028,20 @@ function Buses:_applySidechain(d)
   if proj:isClosed() then return end
   local src = self.buses[d.source].m
   if not d.enabled then
-    -- Take the source out, and raise the threshold to its top (512) so the Compressor passes the target
-    -- unchanged; the threshold comes back when the duck is enabled again.
-    if connected(proj, src, d.comp) then pcall(proj.disconnect, proj, src, d.comp) end
+    -- Raise the threshold first so the Compressor never self-compresses the target while disconnecting.
     local ok, err = proj:ctl(d.comp, "Threshold", 512, { scaled = 0 })
     if ok == nil then fail(self, err) end
+    if connected(proj, src, d.comp) then pcall(proj.disconnect, proj, src, d.comp) end
+    local ok2, err2 = proj:ctl(d.comp, "Side-chain input", 0, { scaled = 0 })
+    if ok2 == nil then fail(self, err2) end
   else
-    local ok0, err0 = proj:ctl(d.comp, "Threshold", d.threshold, { scaled = 0 })
-    if ok0 == nil then fail(self, err0) end
+    -- Connect and select the side-chain slot BEFORE lowering the threshold, avoiding a self-compression blip.
     if not connected(proj, src, d.comp) then pcall(proj.connect, proj, src, d.comp) end
     d.scIndex = self:_sidechainIndex(d.comp, src) or d.scIndex
     local ok, err = proj:ctl(d.comp, "Side-chain input", d.scIndex, { scaled = 0 })
     if ok == nil then fail(self, err) end
+    local ok0, err0 = proj:ctl(d.comp, "Threshold", d.threshold, { scaled = 0 })
+    if ok0 == nil then fail(self, err0) end
   end
 end
 
