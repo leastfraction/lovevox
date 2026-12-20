@@ -39,7 +39,7 @@ local clockMod
 local musicMod
 local rhythmMod
 local rngMod
-local macrosMod, cuesMod
+local macrosMod, cuesMod, busesMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -3054,6 +3054,7 @@ function T.run(ctx)
   outputMod = loadStrict("sunvox/output.lua", "sunvox.output")
   macrosMod = loadStrict("sunvox/macros.lua", "sunvox.macros")
   cuesMod = loadStrict("sunvox/cues.lua", "sunvox.cues")
+  busesMod = loadStrict("sunvox/buses.lua", "sunvox.buses")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -4557,6 +4558,8 @@ function T.run(ctx)
   T.macroBenchSmoke()
   T.d2Tests()
   T.cueBenchSmoke()
+  T.d3Tests()
+  T.busBenchSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -6182,6 +6185,518 @@ function T.cueBenchSmoke()
     check("Cue bench makes sound", heard > 0, heard .. " blocks")
     check("Cue bench audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
     check("Cue bench logs events", #b.log > 0, #b.log)
+    pcall(envLove.quit)
+  end
+  for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+  sunvox.new = origNew
+  collectgarbage(); collectgarbage()
+end
+
+-- D3: sunvox/buses.lua and the cues bus hook, in their own function.
+function T.d3Tests()
+  local buses = busesMod
+  local cues = cuesMod
+  local function rejects(name, needle, fn, ...)
+    local e = errmsg(fn, ...)
+    check(name, e ~= nil and e:find(needle, 1, true) ~= nil, e or "no error")
+  end
+  local function newGraph()
+    local p = sunvox.new()
+    p:buildGraph({ modules = {
+      { name = "Music", type = "Generator", ctls = { Volume = 20000 } },
+      { name = "Radio", type = "Generator", ctls = { Volume = 0 } },
+      { name = "Amb", type = "Generator", ctls = { Volume = 12000 } },
+      { name = "Fx", type = "Generator", ctls = { Volume = 12000 } },
+      { name = "MusicEQ", type = "EQ" },
+      { name = "MusicBus", type = "Amplifier" },
+      { name = "RadioBus", type = "Amplifier" },
+      { name = "AmbBus", type = "Amplifier" },
+    }, routes = {
+      { "Music", "MusicEQ" }, { "MusicEQ", "MusicBus" }, { "MusicBus", "Output" },
+      { "Radio", "RadioBus" }, { "RadioBus", "Output" },
+      { "Amb", "AmbBus" }, { "AmbBus", "Output" },
+      { "Fx", "Output" },
+    } })
+    return p
+  end
+  local function run(b, secs)
+    local n = math.max(1, math.floor(secs / 0.01 + 0.5))
+    for _ = 1, n do b:update(0.01); sunvox.update(0.01); sunvox.render(441) end
+  end
+  local function vol(p, m, c) sunvox.render(64); return p:getCtl(m, c or "Volume", 0) end
+  local function rms(p, m)
+    local bb, n = p:scope(m, 2048)
+    local s = 0
+    for i = 0, n - 1 do s = s + bb[i] * bb[i] end
+    return n > 0 and math.sqrt(s / n) or 0
+  end
+  local function connectedTo(p, s, d)
+    for _, e in ipairs(p:getModules()) do
+      if e.index == p:module(s) then for _, o in ipairs(e.outputs) do if o == p:module(d) then return true end end end
+    end
+    return false
+  end
+  local function rawSlot(p, comp, src)
+    local sv = sunvox.raw()
+    local id, sid = p:module(comp), p:module(src)
+    local fl = sv.sv_get_module_flags(p.slot, id)
+    local pin = sv.sv_get_module_inputs(p.slot, id)
+    for j = 0, bit.band(bit.rshift(fl, 16), 255) - 1 do if pin[j] == sid then return j + 1 end end
+    return nil
+  end
+
+  section("D3: buses.new, defineBus, loadData and validation")
+  do
+    local p = newGraph()
+    rejects("buses.new needs a project", "opts.proj", function() buses.new{} end)
+    rejects("buses.new rejects an unknown option", "unknown key", function() buses.new{ proj = p, nope = 1 } end)
+    rejects("buses.new rejects a bad level", "rms", function() buses.new{ proj = p, level = "avg" } end)
+    local b = buses.new{ proj = p }
+    rejects("defineBus needs module or build", "module", function() b:defineBus("x", {}) end)
+    rejects("defineBus rejects module and build together", "not both", function() b:defineBus("x", { module = "MusicBus", build = "Amplifier" }) end)
+    rejects("defineBus rejects an unknown module", "MusicBuzz", function() b:defineBus("x", { module = "MusicBuzz" }) end)
+    rejects("defineBus rejects an unknown key", "unknown key", function() b:defineBus("x", { module = "MusicBus", gian = 1 }) end)
+    rejects("defineBus rejects a bad build type", "build must be", function() b:defineBus("x", { build = "Delay" }) end)
+    rejects("defineBus rejects a positive duck later; gain must be a number", "gain", function() b:defineBus("x", { module = "MusicBus", gain = "loud" }) end)
+    local nb, nd = b:loadData{ buses = {
+      music = { module = "MusicBus" }, radio = { module = "RadioBus" }, ambience = { module = "AmbBus" },
+      sfx = { build = "Amplifier", from = { "Fx" } },
+    } }
+    check("loadData defines four buses", nb == 4 and nd == 0, nb .. "," .. nd)
+    check("bus names keep definition order", table.concat(b:getBusNames(), ",") == "ambience,music,radio,sfx", table.concat(b:getBusNames(), ","))
+    check("build inserts the bus module", p:getModuleType("sfx") == "Amplifier")
+    check("build rewires Sfx -> sfx -> Output", connectedTo(p, "Fx", "sfx") and connectedTo(p, "sfx", "Output") and not connectedTo(p, "Fx", "Output"))
+    rejects("unknown bus name", "no bus named", function() b:getGain("nope") end)
+    rejects("loadData rejects an unknown key", "unknown key", function() b:loadData{ bus = {} } end)
+    p:close()
+  end
+
+  section("D3: gain, fades, mute and solo")
+  do
+    local p = newGraph()
+    local b = buses.new{ proj = p }
+    b:defineBus("music", { module = "MusicBus" })
+    b:defineBus("radio", { module = "RadioBus" })
+    b:defineBus("ambience", { module = "AmbBus" })
+    b:update(0); sunvox.render(64)
+    check("unity gain leaves Amplifier Volume at 256", vol(p, "MusicBus") == 256, vol(p, "MusicBus"))
+    b:setGain("music", -6)
+    b:update(0.01); sunvox.render(64)
+    local v = p:getCtl("MusicBus", "Volume", 0)
+    check("-6 dB writes Volume near 128", math.abs(v - 128) <= 1, v)
+    b:setGain("music", 0)
+    b:setGain("music", -12, 1)
+    run(b, 0.5)
+    local mid = b:getGain("music")
+    check("a dB fade is half way after half the time", near(mid, -6, 0.2), mid)
+    run(b, 0.6)
+    check("the fade lands on -12 dB", near(b:getGain("music"), -12, 1e-9), b:getGain("music"))
+    check("-12 dB writes Volume near 64", math.abs(vol(p, "MusicBus") - 64) <= 1, vol(p, "MusicBus"))
+    b:setGain("music", 0)
+    b:mute("music")
+    b:update(0.01)
+    check("mute silences the bus", vol(p, "MusicBus") == 0, vol(p, "MusicBus"))
+    check("isMuted", b:isMuted("music") == true and b:isMuted("radio") == false)
+    b:mute("music", false)
+    b:update(0.01)
+    check("unmute restores the gain", vol(p, "MusicBus") == 256, vol(p, "MusicBus"))
+    b:mute("radio", true, 0.4)
+    run(b, 0.2)
+    local half = vol(p, "RadioBus")
+    check("a mute fade is part way through", half > 0 and half < 256, half)
+    run(b, 0.3)
+    check("the mute fade ends silent", vol(p, "RadioBus") == 0, vol(p, "RadioBus"))
+    b:mute("radio", false)
+    b:solo("ambience")
+    b:update(0.01); sunvox.render(64)
+    check("solo silences every bus that is not soloed", vol(p, "MusicBus") == 0 and vol(p, "RadioBus") == 0 and vol(p, "AmbBus") == 256,
+      vol(p, "MusicBus") .. "," .. vol(p, "RadioBus") .. "," .. vol(p, "AmbBus"))
+    check("isSolo", b:isSolo("ambience") and not b:isSolo("music"))
+    local st = b:getState()
+    check("getState reports silenced by solo", st.music.silenced == true and st.ambience.silenced == false)
+    b:solo("music")
+    b:update(0.01)
+    check("two soloed buses both sound", vol(p, "MusicBus") == 256 and vol(p, "AmbBus") == 256 and vol(p, "RadioBus") == 0)
+    b:solo("ambience", false); b:solo("music", false)
+    b:update(0.01)
+    check("clearing solo restores all buses", vol(p, "RadioBus") == 256 and vol(p, "MusicBus") == 256)
+    rejects("setGain rejects a non-number", "db", function() b:setGain("music", "low") end)
+    rejects("mute rejects a non-boolean", "true or false", function() b:mute("music", 1) end)
+    p:close()
+  end
+
+  section("D3: logical ducking")
+  do
+    local p = newGraph()
+    local b = buses.new{ proj = p }
+    b:loadData{ buses = { music = { module = "MusicBus" }, radio = { module = "RadioBus" }, ambience = { module = "AmbBus" } },
+      ducks = { { source = "radio", targets = { "music", "ambience" }, amount = -9, attack = 0.1, hold = 0.2, release = 0.4 } } }
+    local h = b:duck("radio")
+    check("duck returns an active handle", h:isActive())
+    run(b, 0.05)
+    local partial = b:getDuck("music")
+    check("the duck moves down over attack", partial < 0 and partial > -9, partial)
+    run(b, 0.1)
+    check("the duck reaches -9 dB", near(b:getDuck("music"), -9, 1e-6), b:getDuck("music"))
+    check("both targets duck", near(b:getDuck("ambience"), -9, 1e-6))
+    local expect = math.floor(256 * 10 ^ (-9 / 20) + 0.5)
+    check("the ducked gain is written to the bus", math.abs(vol(p, "MusicBus") - expect) <= 1, vol(p, "MusicBus") .. " vs " .. expect)
+    h:release()
+    check("release deactivates the handle", not h:isActive())
+    run(b, 0.15)
+    check("the duck holds after release", near(b:getDuck("music"), -9, 1e-6), b:getDuck("music"))
+    run(b, 0.3)
+    local rel = b:getDuck("music")
+    check("then it releases gradually", rel < 0 and rel > -9, rel)
+    run(b, 0.4)
+    check("and returns to 0", b:getDuck("music") == 0, b:getDuck("music"))
+    check("the bus is back to unity", vol(p, "MusicBus") == 256, vol(p, "MusicBus"))
+
+    b:defineBus("ui", { module = "AmbBus" })
+    b:defineDuck{ source = "ui", targets = { "music" }, amount = -6, attack = 0.1, hold = 0.2, release = 0.4 }
+    local pulse = b:duck("ui", "music", { duration = 0.2 })
+    run(b, 0.15)
+    check("a pulse ducks its target", b:getDuck("music") < -5, b:getDuck("music"))
+    check("pulse handle is active while it runs", pulse:isActive())
+    run(b, 0.9)
+    check("a pulse ends by itself", b:getDuck("music") == 0 and not pulse:isActive(), b:getDuck("music"))
+
+    -- activity
+    local v1 = b:begin("radio")
+    run(b, 0.2)
+    check("an active voice on the source engages its logical ducks", near(b:getDuck("music"), -9, 1e-6), b:getDuck("music"))
+    local v2 = b:begin("radio")
+    v1:finish()
+    run(b, 0.3)
+    check("the duck stays while another voice is active", near(b:getDuck("music"), -9, 1e-6), b:getDuck("music"))
+    check("finish returns true once", v2:finish() == true and v2:finish() == false)
+    run(b, 0.1)
+    check("activity holds after the last voice", near(b:getDuck("music"), -9, 1e-6), b:getDuck("music"))
+    run(b, 0.8)
+    check("then releases", b:getDuck("music") == 0, b:getDuck("music"))
+    rejects("duck from a source without a logical duck needs a target", "no logical duck", function() b:duck("music") end)
+    local ad = b:duck("ambience", "music", { amount = -3 })
+    run(b, 0.2)
+    check("an ad-hoc duck is created for a new source/target pair", near(b:getDuck("music"), -3, 1e-6), b:getDuck("music"))
+    ad:release(); run(b, 1)
+    rejects("defineDuck rejects a positive amount", "negative", function() b:defineDuck{ source = "radio", targets = { "music" }, amount = 3 } end)
+    rejects("defineDuck rejects an unknown mode", "mode", function() b:defineDuck{ source = "radio", targets = { "music" }, mode = "x" } end)
+    rejects("defineDuck rejects an unknown target", "no bus named", function() b:defineDuck{ source = "radio", targets = { "nope" } } end)
+    rejects("defineDuck rejects an unknown key", "unknown key", function() b:defineDuck{ source = "radio", targets = { "music" }, amont = -3 } end)
+    p:close()
+  end
+
+  section("D3: overlapping ducks take the deepest")
+  do
+    local p = newGraph()
+    local b = buses.new{ proj = p }
+    b:loadData{ buses = { music = { module = "MusicBus" }, radio = { module = "RadioBus" }, ui = { module = "AmbBus" } } }
+    b:defineDuck{ source = "radio", targets = { "music" }, amount = -6, attack = 0.01, hold = 0, release = 0.01 }
+    b:defineDuck{ source = "ui", targets = { "music" }, amount = -10, attack = 0.01, hold = 0, release = 0.01 }
+    local h1 = b:duck("radio")
+    run(b, 0.1)
+    check("first duck -6", near(b:getDuck("music"), -6, 1e-6), b:getDuck("music"))
+    local h2 = b:duck("ui")
+    run(b, 0.1)
+    check("two ducks: the deepest (-10) wins, not the sum (-16)", near(b:getDuck("music"), -10, 1e-6), b:getDuck("music"))
+    h2:release()
+    run(b, 0.2)
+    check("when the deeper duck ends, the shallower remains", near(b:getDuck("music"), -6, 1e-6), b:getDuck("music"))
+    h1:release()
+    run(b, 0.2)
+    check("all released", b:getDuck("music") == 0)
+    p:close()
+  end
+
+  section("D3: band carving")
+  do
+    local p = newGraph()
+    local b = buses.new{ proj = p }
+    b:defineBus("music", { module = "MusicBus" })
+    b:defineBus("radio", { module = "RadioBus" })
+    b:defineDuck{ source = "radio", targets = { { bus = "music", module = "MusicEQ", ctl = "Middle" } }, amount = -6,
+      attack = 0.01, hold = 0, release = 0.05 }
+    local h = b:duck("radio")
+    run(b, 0.1)
+    local mid = vol(p, "MusicEQ", "Middle")
+    check("carving -6 dB writes EQ Middle near 128", math.abs(mid - 128) <= 1, mid)
+    check("carving leaves the bus gain alone", b:getDuck("music") == 0 and vol(p, "MusicBus") == 256)
+    local st = b:getState()
+    check("getState lists the carve", #st.music.carve == 1 and st.music.carve[1].ctl == "Middle" and near(st.music.carve[1].duckDb, -6, 1e-6))
+    h:release()
+    run(b, 0.3)
+    check("carve returns to the base", vol(p, "MusicEQ", "Middle") == 256, vol(p, "MusicEQ", "Middle"))
+    rejects("a band target needs ctl", "module and ctl", function() b:defineDuck{ source = "radio", targets = { { module = "MusicEQ" } } } end)
+    p:close()
+  end
+
+  section("D3: level ducking with proj:scope")
+  do
+    local p = newGraph()
+    p:note("Music", 40, 1, 0)
+    p:note("Radio", 64, 1, 1)
+    local b = buses.new{ proj = p }
+    b:defineBus("music", { module = "MusicBus" })
+    b:defineBus("radio", { module = "RadioBus" })
+    b:defineDuck{ source = "radio", mode = "level", targets = { "music" }, threshold = -24, depth = -12, attack = 0.05, release = 0.3 }
+    run(b, 0.4)
+    check("a silent source does not duck", b:getDuck("music") == 0, b:getDuck("music"))
+    local _, rdb = b:getLevel("radio")
+    check("silent source level is at the floor", rdb <= -100, rdb)
+    p:ctl("Radio", "Volume", 20000, { scaled = 0 })
+    run(b, 0.4)
+    local lin, ldb = b:getLevel("radio")
+    check("a loud source reads above the threshold", ldb > -24 and lin > 0, ldb)
+    check("level ducking lowers the target", b:getDuck("music") < -6, b:getDuck("music"))
+    check("the ducked gain reached the module", vol(p, "MusicBus") < 200, vol(p, "MusicBus"))
+    p:ctl("Radio", "Volume", 0, { scaled = 0 })
+    run(b, 1.5)
+    check("level ducking releases when the source goes quiet", b:getDuck("music") == 0, b:getDuck("music"))
+    p:close()
+  end
+
+  section("D3: Compressor side-chain")
+  do
+    -- verify slot mapping: connection order, holes after disconnect, reuse of the first free slot
+    local p = sunvox.new()
+    p:buildGraph{ modules = { { name = "A", type = "Amplifier" }, { name = "B", type = "Amplifier" }, { name = "C", type = "Compressor" } } }
+    p:connect("B", "C"); p:connect("A", "C")
+    check("side-chain index follows connection order (B first -> 1)", rawSlot(p, "C", "B") == 1 and rawSlot(p, "C", "A") == 2)
+    p:disconnect("B", "C")
+    check("a disconnect leaves a hole: A stays in slot 2", rawSlot(p, "C", "A") == 2 and rawSlot(p, "C", "B") == nil)
+    local listed
+    for _, e in ipairs(p:getModules()) do if e.name == "C" then listed = e.inputs end end
+    check("getModules compacts the hole, so it cannot give the slot", #listed == 1 and listed[1] == p:module("A"))
+    p:connect("B", "C")
+    check("a later connect fills the first free slot", rawSlot(p, "C", "B") == 1)
+    p:close()
+
+    local p2 = newGraph()
+    p2:note("Music", 40, 1, 0)
+    p2:note("Radio", 64, 1, 1)
+    local b = buses.new{ proj = p2 }
+    b:defineBus("music", { module = "MusicBus" })
+    b:defineBus("radio", { module = "RadioBus" })
+    local d = b:defineDuck{ source = "radio", mode = "sidechain", targets = { "music" }, threshold = 100, slope = 200 }
+    check("a Compressor is inserted after the target bus", d.inserted == "music sidechain" and connectedTo(p2, "MusicBus", "music sidechain")
+      and connectedTo(p2, "music sidechain", "Output") and not connectedTo(p2, "MusicBus", "Output"))
+    check("the source bus feeds the Compressor", connectedTo(p2, "RadioBus", "music sidechain"))
+    check("Side-chain input is the source's slot + 1", d.scIndex == rawSlot(p2, "music sidechain", "RadioBus"), d.scIndex)
+    sunvox.render(64)
+    check("Side-chain input controller holds that index", p2:getCtl("music sidechain", "Side-chain input", 0) == d.scIndex)
+    run(b, 0.4)
+    local quiet = rms(p2, "music sidechain")
+    p2:ctl("Radio", "Volume", 20000, { scaled = 0 })
+    run(b, 0.4)
+    local loud = rms(p2, "music sidechain")
+    check("side-chain: loud source lowers the target output", loud < quiet * 0.7, ("%.0f -> %.0f"):format(quiet, loud))
+    check("the target bus itself is not changed", rms(p2, "MusicBus") > quiet * 0.8, rms(p2, "MusicBus"))
+    b:setDuckEnabled(d, false)
+    run(b, 0.4)
+    local off = rms(p2, "music sidechain")
+    check("disabled side-chain lets the target through", off > loud * 1.5, ("%.0f vs %.0f"):format(off, loud))
+    check("disabled side-chain disconnects the source (it is not mixed in)", not connectedTo(p2, "RadioBus", "music sidechain"))
+    b:setDuckEnabled(d, true)
+    run(b, 0.4)
+    local again = rms(p2, "music sidechain")
+    check("re-enabled side-chain ducks again", again < quiet * 0.7 and connectedTo(p2, "RadioBus", "music sidechain"), again)
+    check("getDucks reports the side-chain", b:getDucks()[1].mode == "sidechain" and b:getDucks()[1].enabled == true)
+    rejects("sidechain needs a Compressor", "Compressor", function()
+      b:defineDuck{ source = "radio", mode = "sidechain", targets = { "music" }, compressor = "MusicBus" } end)
+    p2:close()
+  end
+
+  section("D3: budget, priority and voices")
+  do
+    local p = newGraph()
+    local b = buses.new{ proj = p }
+    b:defineBus("sfx", { module = "AmbBus", budget = 2 })
+    local ok, victim = b:request("sfx")
+    check("request succeeds while under budget", ok == true and victim == nil)
+    local a1 = b:admit("sfx", "a", 0)
+    local a2 = b:admit("sfx", "b", 2)
+    check("two voices admitted", b:getVoices("sfx") == 2)
+    ok, victim = b:request("sfx", 1)
+    check("full budget: victim is the lowest-priority voice", ok == true and victim == a1, victim and victim:getId())
+    ok, victim = b:request("sfx", -1)
+    check("a lower-priority newcomer is refused", ok == false and victim == nil)
+    local calls = 0
+    a1:setRelease(function() calls = calls + 1 end)
+    local a3, why = b:begin("sfx", 1)
+    check("begin steals the victim and calls its release", a3 ~= nil and calls == 1 and a3.stole == a1 and not a1:isActive(), why)
+    check("budget stays at 2", b:getVoices("sfx") == 2)
+    check("release by id", b:release("sfx", "b") == true and b:getVoices("sfx") == 1)
+    check("releasing again returns false", b:release("sfx", "b") == false)
+    b:finish(a3)
+    check("finish removes the voice", b:getVoices("sfx") == 0)
+    b:defineBus("free", { module = "MusicBus" })
+    for i = 1, 5 do b:begin("free") end
+    check("no budget means no limit", b:getVoices("free") == 5)
+    rejects("request on an unknown bus", "no bus named", function() b:request("nope") end)
+    p:close()
+  end
+
+  section("D3: telemetry")
+  do
+    local p = newGraph()
+    p:note("Music", 40, 1, 0)
+    local b = buses.new{ proj = p }
+    b:defineBus("music", { module = "MusicBus", budget = 4, priority = 2 })
+    run(b, 0.3)
+    local lin, db = b:getLevel("music")
+    check("getLevel sees the music", lin > 0.05 and db > -30, lin .. " " .. db)
+    b:setGain("music", -3)
+    b:begin("music")
+    b:update(0.01)
+    local st = b:getState().music
+    check("getState fields", near(st.gain, -3, 1e-9) and st.voices == 1 and st.budget == 4 and st.priority == 2
+      and st.mute == false and st.solo == false and st.duckDb == 0 and type(st.carve) == "table" and st.module == p:module("MusicBus"))
+    check("effectiveDb follows the gain", near(st.effectiveDb, -3, 0.1), st.effectiveDb)
+    p:close()
+    local ok, err = b:update(0.01)
+    check("update on a closed project returns nil, err", ok == nil and err ~= nil, err)
+  end
+
+  section("D3: cues bus hook")
+  do
+    local p = newGraph()
+    local b = buses.new{ proj = p }
+    b:defineBus("sfx", { module = "AmbBus", budget = 2 })
+    b:defineBus("radio", { module = "RadioBus" })
+    b:defineBus("music", { module = "MusicBus" })
+    b:defineDuck{ source = "sfx", targets = { "music" }, amount = -8, attack = 0.01, hold = 0.05, release = 0.1 }
+    local c = cues.new{ proj = p, buses = b }
+    c:defineElement("blip", { module = "Fx", note = "C4", duration = 0.5, bus = "sfx" })
+    c:defineElement("plain", { module = "Fx", note = "C4", duration = 0.5 })
+    c:defineCue("blip", { { element = "blip" } })
+    local skips, steals = {}, {}
+    c:on("skip", function(d) skips[#skips + 1] = d end)
+    c:on("steal", function(d) steals[#steals + 1] = d end)
+    local function step(secs) for _ = 1, math.floor(secs / 0.01 + 0.5) do c:update(0.01); b:update(0.01); sunvox.update(0.01); sunvox.render(441) end end
+    c:fire("blip")
+    check("an element with a bus is admitted to it", b:getVoices("sfx") == 1, b:getVoices("sfx"))
+    step(0.1)
+    check("the admitted voice drives activity ducking", b:getDuck("music") < -7, b:getDuck("music"))
+    c:fire("blip")
+    check("second voice admitted", b:getVoices("sfx") == 2)
+    c:fire("blip")
+    check("a third voice steals the oldest (equal priority)", b:getVoices("sfx") == 2 and #steals == 1 and steals[1].reason == "budget", #steals)
+    check("the stolen cues voice is released", c:getVoices("blip") == 2, c:getVoices("blip"))
+    step(0.6)
+    check("voices leave the bus when they end", b:getVoices("sfx") == 0, b:getVoices("sfx"))
+    step(0.5)
+    check("activity ducking releases afterwards", b:getDuck("music") == 0, b:getDuck("music"))
+
+    -- refusal: budget full of higher priority voices
+    local hi = cues.new{ proj = p, buses = b }
+    hi:defineElement("top", { module = "Fx", note = "C4", duration = 2, bus = "sfx", priority = 5 })
+    hi:defineElement("low", { module = "Fx", note = "C4", duration = 2, bus = "sfx", priority = 0 })
+    for _, n in ipairs({ "top", "low" }) do hi:defineCue(n, { { element = n } }) end
+    local hs = {}
+    hi:on("skip", function(d) hs[#hs + 1] = d end)
+    hi:fire("top"); hi:fire("top")
+    hi:fire("low")
+    check("a lower-priority element is refused by the budget", #hs == 1 and hs[1].reason == "budget" and b:getVoices("sfx") == 2, #hs)
+    hi:stopAll()
+    hi:update(0.01)
+    check("stopping cues releases bus voices", b:getVoices("sfx") == 0, b:getVoices("sfx"))
+
+    -- params override
+    c:fire("blip", { bus = "radio" })
+    check("params.bus overrides the element bus", b:getVoices("radio") == 1 and b:getVoices("sfx") == 0)
+    c:stopAll(); c:update(0.01)
+
+    -- backward compatible: no buses attached, bus field ignored
+    local c2 = cues.new{ proj = p }
+    c2:defineElement("blip", { module = "Fx", note = "C4", duration = 0.2, bus = "sfx" })
+    c2:defineCue("blip", { { element = "blip" } })
+    for _ = 1, 4 do c2:fire("blip") end
+    check("without opts.buses the bus field is ignored and nothing is limited", c2:getVoices("blip") == 4 and b:getVoices("sfx") == 0, c2:getVoices("blip"))
+    rejects("cues.new rejects a bad buses option", "sunvox.buses", function() cues.new{ proj = p, buses = {} } end)
+    rejects("priority without bus is rejected", "priority needs bus", function() c:defineElement("x", { module = "Fx", note = "C4", priority = 2 }) end)
+    p:close()
+  end
+end
+
+-- D3 Bus bench smoke, in its own function.
+function T.busBenchSmoke()
+  section("Bus bench smoke (examples/bus_bench/main.lua, offline)")
+  local path = "examples/bus_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/bus_bench/main.lua is present", false)
+    return
+  end
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    require = function(n)
+      if n == "sunvox" then return envSunvox end
+      if n == "sunvox.clock" then return clockMod end
+      if n == "sunvox.cues" then return cuesMod end
+      if n == "sunvox.buses" then return busesMod end
+      return require(n)
+    end,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table,
+  }, { __index = _G })
+  local created = {}
+  local origNew = sunvox.new
+  envSunvox.new = function(...)
+    local pr, e = origNew(...)
+    if pr then created[#created + 1] = pr end
+    return pr, e
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Bus bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  if okLoad and type(envLove.getBusBench) == "function" then
+    local okRun, runErr = true, nil
+    local heard = 0
+    local frames = math.floor(44100 / 60)
+    local function listen(n)
+      for _ = 1, n do
+        local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+        if not ok then okRun, runErr = false, buf; return end
+        local peak = 0
+        for i = 0, frames * 2 - 1 do peak = math.max(peak, math.abs(buf[i])) end
+        if peak > 0.01 then heard = heard + 1 end
+      end
+    end
+    local function key(k, shift)
+      local ok, e = pcall(envLove.keypressed, k, nil, false)
+      if not ok then okRun, runErr = false, e end
+    end
+    local b = envLove.getBusBench()
+    listen(60)
+    check("Bus bench music plays", b.buses:getLevel("music") > 0.01, b.buses:getLevel("music"))
+    for _ = 1, 3 do key("f"); listen(3) end
+    key("b"); listen(20)
+    check("B burst exceeds the sfx budget and steals", b.stolen > 0, b.stolen)
+    key("r"); listen(40)
+    check("R ducks music in logical mode", b.buses:getDuck("music") < -5, b.buses:getDuck("music"))
+    local carve = b.buses:getState().music.carve
+    check("R carves the EQ Middle band", #carve == 1 and carve[1].duckDb < -3, carve[1] and carve[1].duckDb)
+    pcall(envLove.keyreleased, "r"); listen(90)
+    check("releasing R restores music", b.buses:getDuck("music") == 0, b.buses:getDuck("music"))
+    key("l"); check("L switches to level mode", b.duckMode == "level", b.duckMode)
+    key("r"); listen(40)
+    check("level mode ducks music while the radio sounds", b.buses:getDuck("music") < -3, b.buses:getDuck("music"))
+    pcall(envLove.keyreleased, "r"); listen(90)
+    key("l"); check("L switches to sidechain mode", b.duckMode == "sidechain", b.duckMode)
+    key("r"); listen(40)
+    check("sidechain mode leaves the logical duck at 0", b.buses:getDuck("music") == 0, b.buses:getDuck("music"))
+    pcall(envLove.keyreleased, "r"); listen(30)
+    key("1"); listen(20)
+    check("1 mutes music", b.buses:isMuted("music"))
+    key("1"); listen(10)
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Bus bench runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
+    check("Bus bench makes sound", heard > 0, heard .. " blocks")
     pcall(envLove.quit)
   end
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end

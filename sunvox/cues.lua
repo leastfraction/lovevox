@@ -120,6 +120,10 @@ local function isProject(p) return type(p) == "table" and type(p.note) == "funct
 local function isClock(c) return type(c) == "table" and type(c.getBeat) == "function" and type(c.at) == "function" end
 local function isStream(s) return type(s) == "table" and type(s.float) == "function" end
 local function isScale(s) return type(s) == "table" and type(s.getNote) == "function" end
+local function isBuses(b)
+  return type(b) == "table" and type(b.request) == "function" and type(b.admit) == "function"
+    and type(b.release) == "function"
+end
 local function isMacros(m) return type(m) == "table" and type(m.set) == "function" and type(m.getTarget) == "function" end
 
 local function clockLive(self)
@@ -132,13 +136,15 @@ local function fail(self, err)
 end
 
 -- construction ---------------------------------------------------------------------------------------------
-local NEW_KEYS = { proj = true, clock = true, rng = true, macros = true, seed = true }
+local NEW_KEYS = { proj = true, clock = true, rng = true, macros = true, seed = true, buses = true }
 
 --- cues.new(opts) -> cues.
 --- opts.proj: default project for elements and controller steps. opts.clock: optional sunvox.clock clock, for
 --- quantized starts and stops and atBeats delays. opts.macros: optional sunvox.macros, for macro steps.
 --- opts.rng: optional sunvox.rng stream; cues uses a child stream "cues" of it, so the caller's stream is not
 --- advanced. Without opts.rng, an internal stream from opts.seed (default a fixed seed) is used.
+--- opts.buses: optional sunvox.buses, for elements with bus = name (D3): they ask the bus budget before
+--- playing and count as active voices on the bus while they sound.
 function cues.new(opts)
   local fn = "cues.new"
   opts = tableArg(opts, fn, "opts", 2)
@@ -147,6 +153,7 @@ function cues.new(opts)
   if opts.clock ~= nil and not isClock(opts.clock) then error(fn .. ": opts.clock must be a sunvox.clock clock", 2) end
   if opts.macros ~= nil and not isMacros(opts.macros) then error(fn .. ": opts.macros must be a sunvox.macros object", 2) end
   if opts.rng ~= nil and not isStream(opts.rng) then error(fn .. ": opts.rng must be a sunvox.rng stream", 2) end
+  if opts.buses ~= nil and not isBuses(opts.buses) then error(fn .. ": opts.buses must be a sunvox.buses object", 2) end
   local stream
   if opts.rng ~= nil then
     stream = type(opts.rng.child) == "function" and opts.rng:child("cues") or opts.rng
@@ -157,7 +164,7 @@ function cues.new(opts)
     stream = s
   end
   return setmetatable({
-    proj = opts.proj, clock = opts.clock, macros = opts.macros, rng = stream,
+    proj = opts.proj, clock = opts.clock, macros = opts.macros, rng = stream, buses = opts.buses,
     elements = {}, cues = {}, handlers = {}, voices = {}, instances = {}, fades = {},
     time = 0, serial = 0, depth = 0, panBase = {}, reserved = setmetatable({}, { __mode = "k" }),
   }, Cues)
@@ -166,7 +173,8 @@ end
 -- elements -------------------------------------------------------------------------------------------------
 local SOUND_KEYS = { proj = true, module = true, note = true, freq = true, degree = true, scale = true, vel = true,
   duration = true, durationBeats = true, jitter = true, panCtl = true }
-local ELEMENT_KEYS = { chance = true, cooldown = true, voices = true, steal = true, variants = true, pick = true }
+local ELEMENT_KEYS = { chance = true, cooldown = true, voices = true, steal = true, variants = true, pick = true,
+  bus = true, priority = true }
 for k in pairs(SOUND_KEYS) do ELEMENT_KEYS[k] = true end
 local VARIANT_KEYS = { weight = true }
 for k in pairs(SOUND_KEYS) do VARIANT_KEYS[k] = true end
@@ -251,7 +259,8 @@ end
 --- durationBeats, jitter = { pitch = semitones, vel = 0..1, pan = 0..1 }, panCtl (default "Panning", then
 --- "Pan"; skipped when the module has neither), chance (1), cooldown (0 s), voices (no limit),
 --- steal ("oldest" | "none", default "oldest"), variants = { { ...sound fields..., weight = 1 }, ... },
---- pick ("random" | "roundRobin" | "weighted", default "random").
+--- pick ("random" | "roundRobin" | "weighted", default "random"), bus (a bus name on opts.buses) and
+--- priority (default the bus priority). An element with a bus asks that bus's budget before it plays.
 function Cues:defineElement(name, def)
   local fn = "cues.defineElement"
   nameArg(name, fn, "element name", 2)
@@ -271,6 +280,10 @@ function Cues:defineElement(name, def)
   e.chance, e.cooldown, e.voices = def.chance, def.cooldown, def.voices
   e.steal = def.steal or "oldest"
   e.pick = def.pick or "random"
+  if def.bus ~= nil then nameArg(def.bus, fn, what .. ": bus", 2) end
+  if def.priority ~= nil then finiteArg(def.priority, fn, what .. ": priority", 3) end
+  if def.priority ~= nil and def.bus == nil then error(fn .. ": " .. what .. ": priority needs bus", 2) end
+  e.bus, e.priority = def.bus, def.priority
   if def.variants ~= nil then
     if type(def.variants) ~= "table" or #def.variants == 0 then
       error(fn .. ": " .. what .. ": variants must be a non-empty array", 2)
@@ -501,8 +514,10 @@ local function emitEvent(self, event, data, params, cueName)
 end
 
 -- voices ---------------------------------------------------------------------------------------------------
+local busDone   -- D3, defined below
+
 local function refreshVoice(v)
-  if v.done then return end
+  if v.done then busDone(v); return end
   if v.pending then
     local h = v.clockHandle
     if h.cancelled then v.done = true; return end
@@ -514,6 +529,7 @@ local function refreshVoice(v)
     return
   end
   if v.proj:isClosed() or v.proj._tracks[v.track] ~= v.rec then v.done = true end
+  if v.done then busDone(v) end
 end
 
 local function liveVoices(e)
@@ -528,26 +544,37 @@ end
 
 -- Release a voice's note if it is still the note on its track (stale-safe). A pending clock note is cancelled
 -- instead; if it was already handed to SunVox, cancel keeps its note-off, so it is left to end by itself.
+-- D3: a voice that ended gives its place on the bus back.
+busDone = function(v)
+  if v.busVoice then
+    local bv = v.busVoice
+    v.busVoice = nil
+    bv:finish()
+  end
+end
+
 local function releaseVoice(self, v)
   refreshVoice(v)
-  if v.done then return end
+  if v.done then busDone(v); return end
   if v.pending then
     self.clock:cancel(v.clockHandle)
-    if not v.clockHandle.sent then v.done = true; return end
+    if not v.clockHandle.sent then v.done = true; busDone(v); return end
     refreshVoice(v)
-    if v.done then return end
+    if v.done then busDone(v); return end
   end
   if not v.proj:isClosed() and v.proj._tracks[v.track] == v.rec then
     local n, err = v.proj:noteOff(nil, nil, v.track)
     if n == nil then fail(self, err); return end
   end
   v.done = true
+  busDone(v)
 end
 
 local function dropDone(self)
   local keep = {}
   for _, v in ipairs(self.voices) do
     refreshVoice(v)
+    if v.done then busDone(v) end
     if not v.done then keep[#keep + 1] = v end
   end
   self.voices = keep
@@ -699,6 +726,27 @@ local function playElement(self, e, over, params, inst, beat)
     end
   end
 
+  -- D3: bus budget. Ask before the note starts; a refused voice is skipped, a victim is released.
+  local buses, busName, busPri = self.buses, e.bus, e.priority
+  if params then
+    if params.bus ~= nil then busName = params.bus end
+    if params.priority ~= nil then busPri = params.priority end
+  end
+  if over then
+    if over.bus ~= nil then busName = over.bus end
+    if over.priority ~= nil then busPri = over.priority end
+  end
+  local victim
+  if buses and busName ~= nil then
+    local ok, res, vic = pcall(buses.request, buses, busName, busPri)
+    if not ok then fail(self, "cues: bus '" .. tostring(busName) .. "': " .. strip(res)); return false end
+    if not res then
+      emitEvent(self, "skip", { element = e.name, reason = "budget", bus = busName }, params, cueName)
+      return false
+    end
+    victim = vic
+  end
+
   local track = pickTrack(self, proj)
   self.serial = self.serial + 1
   local v = { element = e, proj = proj, track = track, serial = self.serial, inst = inst }
@@ -730,6 +778,18 @@ local function playElement(self, e, over, params, inst, beat)
     if not t then fail(self, err); return false end
     v.rec = proj._tracks[track]
     v.offAt = self.time + seconds
+  end
+  if buses and busName ~= nil then
+    if victim then
+      local cv = victim:getId()
+      victim:steal()
+      if type(cv) == "table" and cv.element ~= nil and not cv.done then releaseVoice(self, cv) end
+      emitEvent(self, "steal", { element = e.name, track = type(cv) == "table" and cv.track or nil,
+        reason = "budget", bus = busName, victim = type(cv) == "table" and cv.element and cv.element.name or nil },
+        params, cueName)
+    end
+    local ok, bv = pcall(buses.admit, buses, busName, v, busPri)
+    if ok then v.busVoice, v.busName = bv, busName else fail(self, "cues: " .. tostring(bv)) end
   end
   e.lastPlay = self.time
   e.voices_[#e.voices_ + 1] = v
@@ -955,7 +1015,7 @@ function Handle:hasStarted()
 end
 
 local PARAM_KEYS = { quant = true, note = true, freq = true, degree = true, vel = true, module = true,
-  duration = true, durationBeats = true, proj = true }
+  duration = true, durationBeats = true, proj = true, bus = true, priority = true }
 
 --- c:fire(name [, params]) -> handle, or nil, reason when the cue's own chance or cooldown skipped it
 --- (reason "chance" or "cooldown"). params: quant (subdivision, or false for immediate), and note, freq, degree,
