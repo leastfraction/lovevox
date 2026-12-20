@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased (v1.3 pre-release on `main`)
+
+### R6 — Design-layer, examples, CI & docs reliability pass
+- **Packs (`sunvox/pack.lua`):**
+  - `Pack:reload()` now stages and validates candidates against the real context before mutating shared state, rolls back live state on any late/injected error, and routes failures through `failed()` without advancing `reloads` or firing `onReload` (LV04).
+  - `Pack:apply()` now respects constructor `applyGraph = false` via `pick`, preflights prerequisites before mutating the project graph, rolls back owned graph/subsystem changes on error, and sets `applied = true` only on success (LV05).
+  - `applyBuses` tracks only pack-created ducks (preserving host-owned ducks on reload), fixes the `budget = false` clear sentinel, warns on newly added buses at reload, and `cues` pins element/cue definitions needed by in-flight instances (LV13).
+  - `pack.validate` accepts musical subdivision strings for `duration` (`"1/8"`, etc.), validates cue/stop `quant`, detects definite static cue cycles, and `copy()` preserves trusted scale/project objects (LV17, LV22).
+- **Cues (`sunvox/cues.lua`):**
+  - Clocked playback rejects `element.proj ~= clock.project` with an explicit error before any side effects (LV08).
+  - Partial-failure `proj:noteFreq` tracks are cleaned up (or retained for retry if `noteOff` also fails), and `kind == "ctl"` propagates both thrown and returned `nil, err` failures (LV09).
+  - Voice resolution and bus admission now run before element voice stealing (with victim deduplication), and `scheduleSteps` / `update` stop immediately when `inst.stopped` becomes true (LV10).
+  - Cue nesting depth is carried on instances across clock and delay boundaries so cyclic clocked cues cannot bypass `MAX_DEPTH` (LV22).
+  - `pitchOf` uses `scale:getFreq(degree)` for microtonal / non-12-TET-grid scales while keeping the exact integer note path for standard 12-TET (LV24).
+- **Buses (`sunvox/buses.lua`):**
+  - `defineBus` and `setupSidechain` preflight options and journal/roll back owned graph and controller edits on failure (LV11).
+  - `defineDuck` preserves `enabled = false`, unifies hold into a single transition, and applies pulse/hold overrides with deepest-attenuation `amount` and most-recent active handle `attack`/`release`/`hold` (LV12).
+- **Macros (`sunvox/macros.lua`):** `Target:remove()`, `Mod:remove()`, and `Macros:remove()` compact inactive records safely outside active iteration so repeated reloads do not leak retired LFOs or mappings (LV14).
+- **Overlay (`sunvox/overlay.lua`, `sunvox/cues.lua`, `sunvox/pack.lua`):** inspection getters (`getActive`, `isActive`, `getVoices`) are now pure read-only without mutating bus voices, and the overlay reads `pack:getVersion()` instead of deep-copying pack data (LV18).
+- **Examples & packaging:**
+  - `examples/skipjack_v13/build.py` stages root `sunvox.lua`, `sunvox/`, desktop `libs/`, and notices into a self-contained `Skipjack.love` and reads the Windows DLL from root `libs/` (LV20).
+  - `examples/skipjack_v13/conf.lua` invokes the loaded `game/conf.lua` so the wrapper launches at 960×540; both examples align block update order and log update errors (C03).
+  - `examples/pack_bench/main.lua` guards broken initial `pack.lua` startup without crashing and supports retrying with `R` (LV25).
+- **CI & docs:** `tools/run_tests.sh` uses an isolated temp `XDG_DATA_HOME` with cleanup trap and checks `p:note` in the real-time smoke test (C01); synced `README.md`, `ROADMAP.md`, `CONTRIBUTING.md`, and `libs/README.md` with v1.3 status, core/full install recipes, and the Lua vs JSON pack trust boundary (C04, D01–D03).
+
+### R5 — Core reliability pass
+- Ordered per-slot offline clock dispatch (LV01), clean offline timeline teardown on `stop()` (LV02), `OFFLINE` sample-format normalization (LV03), separated clock release debt with bounded retry (LV06), monotonic voice tie-breaker (LV07), unified pulse/ramp failure cleanup (LV15), `units.rampCtl` dB fallback & discrete readback (LV16), `output` preflight/unwind/generation tracking (LV19), full `REQUIRED_SYMBOLS` coverage (LV21), closed-project clock safety (LV23), and FFI sized-array bounds checks (C02).
+
+### v1.3 Design layer (D0–D5, P2)
+- Added optional helpers: `sunvox/output.lua` (D0), `sunvox/macros.lua` (D1), `sunvox/cues.lua` (D2), `sunvox/buses.lua` (D3), `sunvox/pack.lua` (D4), `sunvox/overlay.lua` (D5), and P2 examples `examples/pack_bench/` and `examples/skipjack_v13/`.
+
 ## Unreleased: core reliability (R5, before v1.3)
 
 - Clock, offline: stamped commands are kept in Lua until their render slice and committed in time order per project slot, across clocks, with note-offs first at equal times. A future controller write no longer stretches a note or silences a note inserted later (LV01).

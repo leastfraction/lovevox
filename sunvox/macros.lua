@@ -352,6 +352,31 @@ local function writeTarget(tg, value, srcName)
   return true
 end
 
+local function compactRemoved(list)
+  local w = 1
+  for r = 1, #list do
+    local item = list[r]
+    if not item.removed then
+      if w ~= r then list[w] = item end
+      w = w + 1
+    end
+  end
+  for i = w, #list do list[i] = nil end
+end
+
+local function compactAll(self)
+  compactRemoved(self.mods)
+  compactRemoved(self.chains)
+  for _, n in ipairs(self.order) do
+    local d = self.macros[n]
+    if d then
+      compactRemoved(d.targets)
+      compactRemoved(d.mods)
+    end
+  end
+  self._dirty = false
+end
+
 --- m:remove(name) -> true. Removes a macro added with m:add, for data packs that reload definitions. Its
 --- mappings, the chains into and out of it, and the LFOs and envelopes aimed at it are detached too. Macros
 --- chained from it keep their current values.
@@ -366,6 +391,12 @@ function Macros:remove(name)
   self.macros[name] = nil
   for i, n in ipairs(self.order) do
     if n == name then table.remove(self.order, i); break end
+  end
+  if (self._updating or 0) == 0 then
+    compactRemoved(self.mods)
+    compactRemoved(self.chains)
+  else
+    self._dirty = true
   end
   return true
 end
@@ -396,6 +427,15 @@ end
 function Target:remove()
   if self.removed then return false end
   self.removed = true
+  local owner = self.owner
+  if owner then
+    if (owner._updating or 0) == 0 then
+      if self.src and self.src.targets then compactRemoved(self.src.targets) end
+      if self.kind == "macro" then compactRemoved(owner.chains) end
+    else
+      owner._dirty = true
+    end
+  end
   return true
 end
 function Target:isRemoved() return self.removed == true end
@@ -421,7 +461,7 @@ function Macros:map(name, target)
   local fn = "macros.map"
   local d = getMacro(self, name, fn, 2)
   local tg = parseTarget(self, target, fn, 3)
-  tg.src, tg.srcName = d, name
+  tg.src, tg.srcName, tg.owner = d, name, self
   if tg.kind == "macro" then
     if reaches(self, tg.dest, d, {}) then
       error(fn .. ": mapping " .. show(name) .. " to " .. show(tg.dest.name) .. " would make a cycle of macros", 2)
@@ -670,6 +710,15 @@ end
 function Mod:remove()
   if self.removed then return false end
   self.removed = true
+  local owner = self.owner
+  if owner then
+    if (owner._updating or 0) == 0 then
+      compactRemoved(owner.mods)
+      if self.macro and self.macro.mods then compactRemoved(self.macro.mods) end
+    else
+      owner._dirty = true
+    end
+  end
   return true
 end
 
@@ -701,6 +750,7 @@ function Macros:update(dt)
   local fn = "macros.update"
   dt = dt == nil and 0 or dt
   rangeArg(dt, fn, "dt", 0, nil, 3)
+  self._updating = (self._updating or 0) + 1
   for _, mo in ipairs(self.mods) do
     if not mo.removed then
       if mo.kind == "lfo" then self:_stepLfo(mo, dt) else envAdvance(mo, dt) end
@@ -743,6 +793,8 @@ function Macros:update(dt)
       note(writeTarget(tg, tg.out, mo.name))
     end
   end
+  self._updating = self._updating - 1
+  if self._updating == 0 and self._dirty then compactAll(self) end
   if #errs > 0 then return nil, table.concat(errs, "; ") end
   return true
 end

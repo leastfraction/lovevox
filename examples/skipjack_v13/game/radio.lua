@@ -71,18 +71,29 @@ local function wireAudio(fxData,musicData)
     A.cues:loadData{elements=fxData.elements,cues=fxData.cues}
 end
 
+A.diag = A.diag or {}
+local function noteDiag(tag, ok, err)
+    if ok == nil and err ~= nil then
+        local msg = tag .. ": " .. tostring(err)
+        table.insert(A.diag, 1, msg)
+        A.diag[17] = nil
+        A.error = msg
+    end
+end
+
 -- advance the score clock, cues, macros, buses and ramps by one block (called before sunvox.render).
 local function stepBlock(dt)
     dt=dt or (A.n/A.hz)
     if A.clock then
-        assert(A.clock:update(dt))
+        local ok, err = A.clock:update(dt)
+        noteDiag("clock", ok, err)
         A.beat=A.clock:getBeat()
     end
-    if A.cues then A.cues:update(dt) end
-    if A.macros then A.macros:update(dt) end
-    if A.fxBuses then A.fxBuses:update(dt) end
-    if A.musicBuses then A.musicBuses:update(dt) end
-    sv.update(dt)
+    if A.cues then noteDiag("cues", A.cues:update(dt)) end
+    if A.macros then noteDiag("macros", A.macros:update(dt)) end
+    if A.fxBuses then noteDiag("fxBuses", A.fxBuses:update(dt)) end
+    if A.musicBuses then noteDiag("musicBuses", A.musicBuses:update(dt)) end
+    noteDiag("sunvox", sv.update(dt))
     A.blocks=A.blocks+1
 end
 
@@ -412,7 +423,7 @@ function A.audibleBeat()
 end
 function A.pump()
     if A.active and A.out then
-        A.out:update()
+        noteDiag("output", A.out:update())
     elseif A.active and A.source then
         local s=A.source
         for i=1,s:getFreeBufferCount() do

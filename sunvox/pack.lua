@@ -78,8 +78,16 @@ local function isArray(t)
   return n == #t
 end
 
+local function isTrustedObject(v)
+  if type(v) ~= "table" or getmetatable(v) == nil then return false end
+  if type(v.getNote) == "function" then return true end
+  if type(v.module) == "function" and type(v.ctlIndex) == "function" then return true end
+  return false
+end
+
 local function copy(v, seen)
   if type(v) ~= "table" then return v end
+  if isTrustedObject(v) then return v end
   seen = seen or {}
   if seen[v] then return seen[v] end
   local out = {}
@@ -581,6 +589,20 @@ function V:ctl(m, c, path)
   if not ok then self:err(path, strip(e)) end
 end
 
+local DUR_NAMES = { bar = true, beat = true, line = true, ["1/4"] = true, ["1/8"] = true, ["1/16"] = true }
+local SUBS_HELP = [["bar", "beat", "line", "1/4", "1/8", "1/16" or a number of beats > 0]]
+
+function V:sub(v, path, allowFalse)
+  if v == nil then return end
+  if allowFalse and v == false then return end
+  if type(v) == "number" then
+    if isFinite(v) and v > 0 then return end
+  elseif type(v) == "string" and DUR_NAMES[v] then
+    return
+  end
+  self:err(path, "bad subdivision " .. show(v) .. ". Valid: " .. SUBS_HELP)
+end
+
 function V:scale(s, path)
   if s == nil then return end
   if type(s) == "table" and type(s.getNote) == "function" then
@@ -614,11 +636,16 @@ function V:sound(t, path)
   self:num(t.degree, joinPath(path, "degree"))
   self:scale(t.scale, joinPath(path, "scale"))
   self:num(t.vel, joinPath(path, "vel"), 0, 1)
-  self:num(t.duration, joinPath(path, "duration"), 0)
   if type(t.duration) == "string" then
-    -- subdivision names are checked by cues when applied
-  elseif t.duration ~= nil and type(t.duration) ~= "number" then
-    self:err(joinPath(path, "duration"), "duration must be seconds or a subdivision name, got " .. show(t.duration))
+    if not DUR_NAMES[t.duration] then
+      self:err(joinPath(path, "duration"), "bad subdivision " .. show(t.duration) .. ". Valid: " .. SUBS_HELP)
+    end
+  elseif t.duration ~= nil then
+    if type(t.duration) == "number" then
+      self:num(t.duration, joinPath(path, "duration"), 0)
+    else
+      self:err(joinPath(path, "duration"), "duration must be seconds or a subdivision name, got " .. show(t.duration))
+    end
   end
   self:num(t.durationBeats, joinPath(path, "durationBeats"), 0)
   if t.duration ~= nil and t.durationBeats ~= nil then self:err(path, "give duration or durationBeats, not both") end
@@ -912,6 +939,7 @@ function pack.validate(data, opts)
         if d.steps ~= nil or d.quant ~= nil or d.cooldown ~= nil or d.chance ~= nil then
           v:keys(d, CUE_KEYS, p)
           steps = d.steps
+          v:sub(d.quant, p .. ".quant", true)
           v:num(d.cooldown, p .. ".cooldown", 0)
           v:num(d.chance, p .. ".chance", 0, 1)
         end
@@ -950,6 +978,7 @@ function pack.validate(data, opts)
               elseif kind == "emit" then
                 v:str(s.emit, sp .. ".emit", "emit")
               elseif kind == "stop" then
+                v:sub(s.quant, sp .. ".quant", true)
                 if s.stop ~= true then
                   if v:str(s.stop, sp .. ".stop", "stop") then v:named(v.cues, s.stop, sp .. ".stop", "cue") end
                 end
@@ -962,6 +991,51 @@ function pack.validate(data, opts)
           end
         end
       end
+    end
+  end
+
+  -- LV22: detect definite static cue cycles (e.g. a -> b -> a)
+  if type(data.cues) == "table" then
+    local edges = {}
+    for _, name in ipairs(sortedNames(data.cues)) do
+      local d = data.cues[name]
+      if type(d) == "table" then
+        local steps = d
+        if d.steps ~= nil or d.quant ~= nil or d.cooldown ~= nil or d.chance ~= nil then
+          steps = d.steps
+        end
+        if type(steps) == "table" and (d.chance == nil or d.chance > 0) then
+          local list = {}
+          for _, s in ipairs(steps) do
+            if type(s) == "table" and type(s.cue) == "string" and data.cues[s.cue] ~= nil then
+              list[#list + 1] = s.cue
+            end
+          end
+          edges[name] = list
+        end
+      end
+    end
+    local color, stack, stackPos = {}, {}, {}
+    local function dfs(u)
+      color[u] = 1
+      stack[#stack + 1] = u
+      stackPos[u] = #stack
+      for _, w in ipairs(edges[u] or {}) do
+        if color[w] == 1 then
+          local cyc = {}
+          for i = stackPos[w], #stack do cyc[#cyc + 1] = stack[i] end
+          cyc[#cyc + 1] = w
+          v:err("cues." .. u, "cue cycle detected: " .. table.concat(cyc, " -> "))
+        elseif not color[w] then
+          dfs(w)
+        end
+      end
+      stackPos[u] = nil
+      stack[#stack] = nil
+      color[u] = 2
+    end
+    for _, name in ipairs(sortedNames(data.cues)) do
+      if not color[name] then dfs(name) end
     end
   end
 
@@ -1139,28 +1213,27 @@ local function applyBuses(self, data, reload, issues)
   local b = self.buses
   local defs = data.buses or {}
   if not reload then
+    local existing = {}
+    for _, d in ipairs(b.ducks) do existing[d] = true end
     if data.buses ~= nil or data.ducks ~= nil then
       local ok, e = pcall(b.loadData, b, { buses = copy(data.buses), ducks = copy(data.ducks) })
       if not ok then applyError(issues, "buses", e) end
     end
     self.packDucks = {}
-    for _, d in ipairs(b.ducks) do self.packDucks[#self.packDucks + 1] = d end
-    if data.ducks == nil then self.packDucks = {} end
+    for _, d in ipairs(b.ducks) do
+      if not existing[d] then self.packDucks[#self.packDucks + 1] = d end
+    end
     self.appliedBuses = copy(defs)
     self.appliedDucks = copy(data.ducks)
     return
   end
   local prev = self.appliedBuses or {}
+  local installedBuses = copy(prev)
   for _, name in ipairs(sortedNames(defs)) do
     local d = defs[name]
     local p = "buses." .. name
     if not b.buses[name] then
-      if d.build ~= nil then
-        issue(issues, p, "new built bus " .. show(name) .. " changes the graph; restart to apply it", "warn")
-      else
-        local ok, e = pcall(b.defineBus, b, name, copy(d))
-        if not ok then applyError(issues, p, e) end
-      end
+      issue(issues, p, "new bus " .. show(name) .. " was added; restart to apply it", "warn")
     elseif prev[name] and not deepEqual(busTopology(prev[name]), busTopology(d)) then
       issue(issues, p, "bus topology changed (module/build/from/to); restart to apply it", "warn")
     end
@@ -1170,9 +1243,11 @@ local function applyBuses(self, data, reload, issues)
       if ok then ok, e = pcall(b.mute, b, name, d.mute or false) end
       if ok then ok, e = pcall(b.solo, b, name, d.solo or false) end
       if ok then
-        ok, e = pcall(b.configure, b, name, { budget = d.budget == nil and false or d.budget, priority = d.priority or 0 })
+        local bud = d.budget
+        if bud == nil then bud = false end
+        ok, e = pcall(b.configure, b, name, { budget = bud, priority = d.priority or 0 })
       end
-      if not ok then applyError(issues, p, e) end
+      if not ok then applyError(issues, p, e) else installedBuses[name] = copy(d) end
     end
   end
   for name in pairs(prev) do
@@ -1180,7 +1255,7 @@ local function applyBuses(self, data, reload, issues)
       issue(issues, "buses." .. name, "bus " .. show(name) .. " was removed from the pack; restart to remove it", "warn")
     end
   end
-  self.appliedBuses = copy(defs)
+  self.appliedBuses = installedBuses
 
   -- ducks: replace the ones the pack defined, unless a side-chain duck is involved (it may own a Compressor)
   if not deepEqual(self.appliedDucks, data.ducks) then
@@ -1246,45 +1321,122 @@ function Pack:apply(ctx)
   local function pick(k) if ctx[k] ~= nil then return ctx[k] end return o[k] end
   local issues = {}
   for _, i in ipairs(self.issues) do issues[#issues + 1] = i end
-  self.proj = pick("proj")
-  if self.proj ~= nil and not isProject(self.proj) then error(fn .. ": proj must be a SunVox project", 2) end
-  for k, h in pairs(pick("hooks") or {}) do self.hooks[k] = h end
+  local proj = pick("proj")
+  if proj ~= nil and not isProject(proj) then error(fn .. ": proj must be a SunVox project", 2) end
   local data = self.data
-  local proj = self.proj
 
-  if proj and ctx.applyGraph ~= false then
+  -- Preflight context requirements before mutating the project graph.
+  if (data.buses ~= nil or data.ducks ~= nil) and pick("buses") == nil and proj == nil then
+    issue(issues, "buses", "buses need a project (give proj)", "error")
+  end
+  if hasErrors(issues) then
+    self.issues = issues
+    return nil, issues
+  end
+
+  self.proj = proj
+  self.clock = pick("clock")
+  self.rng = pick("rng")
+  local savedHooks = {}
+  for k, h in pairs(self.hooks) do savedHooks[k] = h end
+  for k, h in pairs(pick("hooks") or {}) do self.hooks[k] = h end
+
+  local createdMods = {}
+  local function rollbackGraph()
+    if not proj or #createdMods == 0 then return end
+    for i = #createdMods, 1, -1 do
+      pcall(proj.removeModule, proj, createdMods[i])
+    end
+    createdMods = {}
+  end
+
+  local applyGraph = pick("applyGraph") ~= false
+  if proj and applyGraph then
     if data.graph then
-      local ok, e = pcall(proj.buildGraph, proj, copy(data.graph))
-      if not ok then applyError(issues, "graph", e) end
-      -- module and controller names can only be checked once the graph exists
-      local _, vi = pack.validate(data, { trusted = self.trusted, proj = proj })
-      for _, i in ipairs(vi) do
-        local dup = false
-        for _, j in ipairs(issues) do if j.path == i.path and j.message == i.message then dup = true end end
-        if not dup then issues[#issues + 1] = i end
+      local before = {}
+      if type(proj.getModules) == "function" then
+        for _, m in ipairs(proj:getModules()) do before[m.index] = true end
+      end
+      local ok, ids = pcall(proj.buildGraph, proj, copy(data.graph))
+      if not ok then
+        -- Collect any partially created modules for rollback
+        if type(proj.getModules) == "function" then
+          for _, m in ipairs(proj:getModules()) do
+            if not before[m.index] then createdMods[#createdMods + 1] = m.index end
+          end
+        end
+        applyError(issues, "graph", ids)
+      else
+        if type(ids) == "table" then
+          for _, id in pairs(ids) do
+            if type(id) == "number" and not before[id] then createdMods[#createdMods + 1] = id end
+          end
+        end
+        -- module and controller names can only be checked once the graph exists
+        local _, vi = pack.validate(data, { trusted = self.trusted, proj = proj })
+        for _, i in ipairs(vi) do
+          local dup = false
+          for _, j in ipairs(issues) do if j.path == i.path and j.message == i.message then dup = true end end
+          if not dup then issues[#issues + 1] = i end
+        end
       end
     elseif data.project then
       issue(issues, "project", "project names a .sunvox file; load it with sunvox.load before applying the pack", "warn")
     end
   end
 
-  self.macros = pick("macros") or macrosMod.new{ clock = pick("clock"), rng = pick("rng") }
-  if data.buses ~= nil or data.ducks ~= nil or pick("buses") ~= nil then
-    if pick("buses") then self.buses = pick("buses")
-    elseif proj then self.buses = busesMod.new{ proj = proj }
-    else issue(issues, "buses", "buses need a project (give proj)", "error") end
+  if hasErrors(issues) then
+    rollbackGraph()
+    self.hooks = savedHooks
+    self.issues = issues
+    return nil, issues
   end
-  local copts = { proj = proj, clock = pick("clock"), rng = pick("rng"), macros = self.macros }
+
+  local extMacros, extBuses, extCues = pick("macros"), pick("buses"), pick("cues")
+  self.macros = extMacros or macrosMod.new{ clock = self.clock, rng = self.rng }
+  if data.buses ~= nil or data.ducks ~= nil or extBuses ~= nil then
+    self.buses = extBuses or busesMod.new{ proj = proj }
+  end
+  local copts = { proj = proj, clock = self.clock, rng = self.rng, macros = self.macros }
   if self.buses then copts.buses = self.buses end
-  self.cues = pick("cues") or cuesMod.new(copts)
+  self.cues = extCues or cuesMod.new(copts)
+
+  local prevCuesEl, prevCuesDef = {}, {}
+  for k, v in pairs(self.cues.elements) do prevCuesEl[k] = v end
+  for k, v in pairs(self.cues.cues) do prevCuesDef[k] = v end
 
   applyMacros(self, data, false, issues)
-  if self.buses then applyBuses(self, data, false, issues) end
-  applyCues(self, data, issues)
-  applySnapshots(self, data, issues)
+  if not hasErrors(issues) and self.buses then applyBuses(self, data, false, issues) end
+  if not hasErrors(issues) then applyCues(self, data, issues) end
+  if not hasErrors(issues) then applySnapshots(self, data, issues) end
+
+  if hasErrors(issues) then
+    -- Roll back owned side effects so retry on the same caller-owned objects is clean.
+    for _, h in ipairs(self.macroHandles or {}) do pcall(h.remove, h) end
+    for _, h in ipairs(self.modHandles or {}) do pcall(h.remove, h) end
+    for name in pairs(self.ownedMacros or {}) do
+      if self.macros and self.macros.macros[name] then pcall(self.macros.remove, self.macros, name) end
+    end
+    for _, d in ipairs(self.packDucks or {}) do
+      if self.buses then pcall(self.buses.removeDuck, self.buses, d) end
+    end
+    if extCues then
+      self.cues.elements = prevCuesEl
+      self.cues.cues = prevCuesDef
+    end
+    rollbackGraph()
+    self.macroHandles, self.modHandles, self.ownedMacros = nil, nil, nil
+    self.appliedMacros, self.packDucks, self.appliedBuses, self.appliedDucks = nil, nil, nil, nil
+    self.appliedElements, self.appliedCues = nil, nil
+    self.snapshots = {}
+    self.hooks = savedHooks
+    self.issues = issues
+    self.applied = false
+    return nil, issues
+  end
+
   self.applied = true
   self.issues = issues
-  if hasErrors(issues) then return nil, issues end
   return true, issues
 end
 
@@ -1359,6 +1511,7 @@ end
 -- accessors ------------------------------------------------------------------------------------------------
 function Pack:getData() return copy(self.data) end
 function Pack:getMeta() return copy(self.data.meta or {}) end
+function Pack:getVersion() return self.data.version end
 function Pack:getSnapshots() return self.snapshots end
 function Pack:getIssues() return self.issues end
 function Pack:getPath() return self.path end
@@ -1459,6 +1612,43 @@ end
 
 --- p:reload() -> true, warnings, or false, issues. Reads, parses and validates the file first. If it is
 --- broken, nothing live changes. If it is valid, definitions are replaced (see the notes at the top).
+local function snapshotMacros(m)
+  local snap = { order = {}, macros = {}, mods = {}, chains = {}, values = {} }
+  for i, n in ipairs(m.order) do snap.order[i] = n end
+  for k, d in pairs(m.macros) do
+    snap.macros[k] = d
+    local tgs, dmods = {}, {}
+    for i, tg in ipairs(d.targets) do tgs[i] = tg end
+    for i, mo in ipairs(d.mods) do dmods[i] = mo end
+    snap.values[k] = { min = d.min, max = d.max, smooth = d.smooth, base = d.base, target = d.target,
+      targets = tgs, mods = dmods }
+  end
+  for i, mo in ipairs(m.mods) do snap.mods[i] = mo end
+  for i, ch in ipairs(m.chains) do snap.chains[i] = ch end
+  return snap
+end
+
+local function restoreMacros(m, snap)
+  m.order = snap.order
+  m.macros = snap.macros
+  m.mods = snap.mods
+  m.chains = snap.chains
+  for k, v in pairs(snap.values) do
+    local d = m.macros[k]
+    if d then
+      d.min, d.max, d.smooth, d.base, d.target = v.min, v.max, v.smooth, v.base, v.target
+      d.targets = v.targets
+      d.mods = v.mods
+    end
+  end
+  for _, mo in ipairs(m.mods) do mo.removed = false end
+  for _, ch in ipairs(m.chains) do ch.removed = false end
+  for _, d in pairs(m.macros) do
+    for _, tg in ipairs(d.targets) do tg.removed = false end
+    for _, mo in ipairs(d.mods) do mo.removed = false end
+  end
+end
+
 function Pack:reload()
   if not self.path then return failed(self, { { path = "", message = "this pack was not loaded from a file", severity = "error" } }) end
   local data, issues = pack.loadFile(self.path, self.opts)
@@ -1468,6 +1658,7 @@ function Pack:reload()
   local warnings = {}
   for _, i in ipairs(vi) do warnings[#warnings + 1] = i end
   local old = self.data
+
   if self.applied then
     if not deepEqual(old.project, data.project) then
       issue(warnings, "project", "project changed; restart to load it", "warn")
@@ -1475,18 +1666,107 @@ function Pack:reload()
     if not deepEqual(old.graph, data.graph) then
       issue(warnings, "graph", "graph changed; restart to rebuild it", "warn")
     end
+
+    -- Stage & validate candidate definitions against real context before mutating live objects.
+    local stageIssues = {}
+    local stagedMacros = macrosMod.new{ clock = self.clock, rng = self.rng }
+    for _, n in ipairs(self.macros.order) do
+      if not (self.ownedMacros and self.ownedMacros[n]) then
+        local d = self.macros.macros[n]
+        pcall(stagedMacros.add, stagedMacros, n, { min = d.min, max = d.max, value = d.base, smooth = d.smooth })
+      end
+    end
+    local stageProxy = {
+      proj = self.proj, clock = self.clock, rng = self.rng, hooks = self.hooks,
+      macros = stagedMacros, buses = self.buses,
+      cues = cuesMod.new{ proj = self.proj, clock = self.clock, rng = self.rng, macros = stagedMacros, buses = self.buses },
+      ownedMacros = {}, appliedMacros = {}, macroHandles = {}, modHandles = {},
+      appliedElements = {}, appliedCues = {}, snapshots = {},
+    }
+    applyMacros(stageProxy, data, false, stageIssues)
+    applyCues(stageProxy, data, stageIssues)
+    applySnapshots(stageProxy, data, stageIssues)
+    if hasErrors(stageIssues) then
+      for _, si in ipairs(stageIssues) do warnings[#warnings + 1] = si end
+      return failed(self, warnings)
+    end
+
+    -- Snapshot live state so even a late/injected installation error rolls back cleanly.
+    local savedMacros = snapshotMacros(self.macros)
+    local savedMacroHandles = self.macroHandles
+    local savedModHandles = self.modHandles
+    local savedOwnedMacros = copy(self.ownedMacros or {})
+    local savedAppliedMacros = copy(self.appliedMacros or {})
+    local savedBusStates, savedPackDucks, savedAppliedBuses, savedAppliedDucks
+    if self.buses then
+      savedBusStates = {}
+      for _, name in ipairs(self.buses:getBusNames()) do
+        local b = self.buses.buses[name]
+        savedBusStates[name] = { gain = b.gain, mute = b.mute, solo = b.solo, budget = b.budget, priority = b.priority }
+      end
+      savedPackDucks = {}
+      for i, d in ipairs(self.packDucks or {}) do savedPackDucks[i] = d end
+      savedAppliedBuses = copy(self.appliedBuses or {})
+      savedAppliedDucks = copy(self.appliedDucks)
+    end
+    local savedCuesEl, savedCuesDef = {}, {}
+    for k, v in pairs(self.cues.elements) do savedCuesEl[k] = v end
+    for k, v in pairs(self.cues.cues) do savedCuesDef[k] = v end
+    local savedAppliedEl = copy(self.appliedElements or {})
+    local savedAppliedCues = copy(self.appliedCues or {})
+    local savedSnapshots = self.snapshots
+
     applyMacros(self, data, true, warnings)
-    if self.buses then applyBuses(self, data, true, warnings)
-    elseif data.buses ~= nil then issue(warnings, "buses", "buses were added; restart to apply them", "warn") end
-    applyCues(self, data, warnings)
-    applySnapshots(self, data, warnings)
+    if not hasErrors(warnings) then
+      if self.buses then applyBuses(self, data, true, warnings)
+      elseif data.buses ~= nil then issue(warnings, "buses", "buses were added; restart to apply them", "warn") end
+    end
+    if not hasErrors(warnings) then applyCues(self, data, warnings) end
+    if not hasErrors(warnings) then applySnapshots(self, data, warnings) end
+
+    if hasErrors(warnings) then
+      -- Roll back all live state to pre-reload snapshot.
+      for _, h in ipairs(self.macroHandles or {}) do pcall(h.remove, h) end
+      for _, h in ipairs(self.modHandles or {}) do pcall(h.remove, h) end
+      restoreMacros(self.macros, savedMacros)
+      self.macroHandles = savedMacroHandles
+      self.modHandles = savedModHandles
+      self.ownedMacros = savedOwnedMacros
+      self.appliedMacros = savedAppliedMacros
+      if self.buses and savedBusStates then
+        for name, st in pairs(savedBusStates) do
+          if self.buses.buses[name] then
+            pcall(self.buses.setGain, self.buses, name, st.gain)
+            pcall(self.buses.mute, self.buses, name, st.mute)
+            pcall(self.buses.solo, self.buses, name, st.solo)
+            local bud = st.budget; if bud == nil then bud = false end
+            pcall(self.buses.configure, self.buses, name, { budget = bud, priority = st.priority })
+          end
+        end
+        for _, d in ipairs(self.packDucks or {}) do pcall(self.buses.removeDuck, self.buses, d) end
+        for _, d in ipairs(savedPackDucks or {}) do
+          local found = false
+          for _, cur in ipairs(self.buses.ducks) do if cur == d then found = true; break end end
+          if not found then self.buses.ducks[#self.buses.ducks + 1] = d end
+        end
+        self.packDucks = savedPackDucks
+        self.appliedBuses = savedAppliedBuses
+        self.appliedDucks = savedAppliedDucks
+      end
+      self.cues.elements = savedCuesEl
+      self.cues.cues = savedCuesDef
+      self.appliedElements = savedAppliedEl
+      self.appliedCues = savedAppliedCues
+      self.snapshots = savedSnapshots
+      return failed(self, warnings)
+    end
   end
+
   self.data = data
   self.issues = warnings
   self.reloads = self.reloads + 1
   self.lastError = nil
   fire(self.reloadFns or {}, self, warnings)
-  if hasErrors(warnings) then return false, warnings end
   return true, warnings
 end
 

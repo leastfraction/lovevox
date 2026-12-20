@@ -541,15 +541,27 @@ end
 -- voices ---------------------------------------------------------------------------------------------------
 local busDone   -- D3, defined below
 
+local function voiceAlive(v)
+  if v.done then return false end
+  if v.pending then
+    local h = v.clockHandle
+    if h.cancelled then return false end
+    if h.sent and h.firedRec == nil then return false end
+    return true
+  end
+  if v.proj:isClosed() or v.proj._tracks[v.track] ~= v.rec then return false end
+  return true
+end
+
 local function refreshVoice(v)
   if v.done then busDone(v); return end
   if v.pending then
     local h = v.clockHandle
-    if h.cancelled then v.done = true; return end
+    if h.cancelled then v.done = true; busDone(v); return end
     if h.sent then
       v.pending = false
       v.rec = h.firedRec
-      if v.rec == nil then v.done = true end       -- the note-on was refused
+      if v.rec == nil then v.done = true; busDone(v) end       -- the note-on was refused
     end
     return
   end
@@ -682,7 +694,19 @@ end
 
 local function pitchOf(s)
   if s.freq ~= nil then return nil, s.freq end
-  if s.degree ~= nil then return s.scale:getNote(s.degree), nil end
+  if s.degree ~= nil then
+    local n = s.scale:getNote(s.degree)
+    if type(s.scale.getFreq) == "function" then
+      local nearest = math.floor(n + 0.5)
+      local freq = s.scale:getFreq(s.degree)
+      local gridFreq = sunvox.noteToFreq(nearest)
+      if math.abs(n - nearest) < 1e-6 and gridFreq > 0 and math.abs(freq - gridFreq) / gridFreq < 1e-6 then
+        return nearest, nil
+      end
+      return nil, freq
+    end
+    return n, nil
+  end
   return sunvox.noteNumber(s.note), nil
 end
 
@@ -698,15 +722,14 @@ local function playElement(self, e, over, params, inst, beat)
     emitEvent(self, "skip", { element = e.name, reason = "cooldown" }, params, cueName)
     return false
   end
+  -- LV10: evaluate element limit without stealing yet; resolve & check bus admission first.
+  local elemVictim
   if e.voices and #live >= e.voices then
     if e.steal == "none" then
       emitEvent(self, "skip", { element = e.name, reason = "voices" }, params, cueName)
       return false
     end
-    local oldest
-    for _, v in ipairs(live) do if not oldest or v.serial < oldest.serial then oldest = v end end
-    releaseVoice(self, oldest)
-    emitEvent(self, "steal", { element = e.name, track = oldest.track }, params, cueName)
+    for _, lv in ipairs(live) do if not elemVictim or lv.serial < elemVictim.serial then elemVictim = lv end end
   end
 
   local s, why = resolveSound(self, e, over, params)
@@ -717,6 +740,11 @@ local function playElement(self, e, over, params, inst, beat)
   local proj = s.proj or self.proj
   if not proj then error("cues: element '" .. e.name .. "' has no project", 0) end
   if proj:isClosed() then fail(self, "cues: element '" .. e.name .. "': project is closed"); return false end
+  local onClock = beat ~= nil and clockLive(self)
+  if onClock and self.clock.project and proj ~= self.clock.project then
+    fail(self, "cues: element '" .. e.name .. "': clocked playback cannot target a different project than the clock's project")
+    return false
+  end
   local module = proj:module(s.module)
 
   local note, hz = pitchOf(s)
@@ -738,20 +766,7 @@ local function playElement(self, e, over, params, inst, beat)
     vel = clamp((vel or 1) + self.rng:range(-j.vel, j.vel), 0, 1)
   end
 
-  local onClock = beat ~= nil and clockLive(self)
-  if j and j.pan and j.pan > 0 then
-    local pc = panCtlOf(proj, module, s.panCtl)
-    if pc then
-      local info = proj:ctlInfo(module, pc)
-      local key = tostring(proj.slot) .. ":" .. module .. ":" .. pc
-      local cur = self.panBase[key]
-      if cur == nil then cur = proj:getCtl(module, pc, 0); self.panBase[key] = cur end
-      local v = clamp(math.floor(cur + self.rng:range(-j.pan, j.pan) * (info.max - info.min) / 2 + 0.5), info.min, info.max)
-      proj:ctl(module, pc, v, { scaled = 0 })
-    end
-  end
-
-  -- D3: bus budget. Ask before the note starts; a refused voice is skipped, a victim is released.
+  -- D3: bus budget. Check admission before stealing any element voice or mutating pan.
   local buses, busName, busPri = self.buses, e.bus, e.priority
   if params then
     if params.bus ~= nil then busName = params.bus end
@@ -770,6 +785,32 @@ local function playElement(self, e, over, params, inst, beat)
       return false
     end
     victim = vic
+  end
+
+  if j and j.pan and j.pan > 0 then
+    local pc = panCtlOf(proj, module, s.panCtl)
+    if pc then
+      local info = proj:ctlInfo(module, pc)
+      local key = tostring(proj.slot) .. ":" .. module .. ":" .. pc
+      local cur = self.panBase[key]
+      if cur == nil then cur = proj:getCtl(module, pc, 0); self.panBase[key] = cur end
+      local pv = clamp(math.floor(cur + self.rng:range(-j.pan, j.pan) * (info.max - info.min) / 2 + 0.5), info.min, info.max)
+      proj:ctl(module, pc, pv, { scaled = 0 })
+    end
+  end
+
+  local sameVictim = victim ~= nil and elemVictim ~= nil and victim:getId() == elemVictim
+  if elemVictim then
+    releaseVoice(self, elemVictim)
+    emitEvent(self, "steal", { element = e.name, track = elemVictim.track }, params, cueName)
+  end
+  if victim and not sameVictim then
+    local cv = victim:getId()
+    victim:steal()
+    if type(cv) == "table" and cv.element ~= nil and not cv.done then releaseVoice(self, cv) end
+    emitEvent(self, "steal", { element = e.name, track = type(cv) == "table" and cv.track or nil,
+      reason = "budget", bus = busName, victim = type(cv) == "table" and cv.element and cv.element.name or nil },
+      params, cueName)
   end
 
   local track = pickTrack(self, proj)
@@ -797,22 +838,29 @@ local function playElement(self, e, over, params, inst, beat)
       seconds = dur
     end
     if seconds == nil then seconds = DEFAULT_HOLD end
-    local t, err
-    if hz then t, err = proj:noteFreq(module, hz, vel, track)
+    local t, err, partialTrack
+    if hz then t, err, partialTrack = proj:noteFreq(module, hz, vel, track)
     else t, err = proj:note(module, note, vel, track) end
-    if not t then fail(self, err); return false end
+    if not t then
+      if partialTrack ~= nil then
+        local offOk, offErr = proj:noteOff(nil, nil, partialTrack)
+        if offOk == nil then
+          v.track = partialTrack
+          v.rec = proj._tracks[partialTrack]
+          v.offAt = self.time
+          e.voices_[#e.voices_ + 1] = v
+          self.voices[#self.voices + 1] = v
+          if inst then inst.voices[#inst.voices + 1] = v end
+          fail(self, tostring(err) .. "; cleanup noteOff failed: " .. tostring(offErr))
+          return false
+        end
+      end
+      fail(self, err); return false
+    end
     v.rec = proj._tracks[track]
     v.offAt = self.time + seconds
   end
   if buses and busName ~= nil then
-    if victim then
-      local cv = victim:getId()
-      victim:steal()
-      if type(cv) == "table" and cv.element ~= nil and not cv.done then releaseVoice(self, cv) end
-      emitEvent(self, "steal", { element = e.name, track = type(cv) == "table" and cv.track or nil,
-        reason = "budget", bus = busName, victim = type(cv) == "table" and cv.element and cv.element.name or nil },
-        params, cueName)
-    end
     local ok, bv = pcall(buses.admit, buses, busName, v, busPri)
     if ok then v.busVoice, v.busName = bv, busName else fail(self, "cues: " .. tostring(bv)) end
   end
@@ -824,6 +872,17 @@ local function playElement(self, e, over, params, inst, beat)
 end
 
 -- instances and steps --------------------------------------------------------------------------------------
+local function instAlive(inst)
+  if inst.stopped then return false end
+  if inst.waiting or inst.stopPending then return true end
+  for _, p in ipairs(inst.pending) do if not p.done then return true end end
+  for _, v in ipairs(inst.voices) do
+    if voiceAlive(v) then return true end
+  end
+  for _, ch in ipairs(inst.children) do if instAlive(ch) then return true end end
+  return false
+end
+
 local function instActive(inst)
   if inst.stopped then return false end
   if inst.waiting or inst.stopPending then return true end
@@ -842,18 +901,16 @@ local function runStep(self, inst, st, beat)
   local params = inst.params
   local kind = st.kind
   if kind == "element" then
-    local e = self.elements[st.element]
+    local e = self.elements[st.element] or (inst.pinnedElements and inst.pinnedElements[st.element])
     if not e then error("cues: cue '" .. inst.name .. "' plays unknown element '" .. st.element .. "'", 0) end
     playElement(self, e, st, params, inst, beat)
   elseif kind == "cue" then
-    self.depth = self.depth + 1
-    if self.depth > MAX_DEPTH then
-      self.depth = self.depth - 1
+    local nextDepth = (inst.depth or 0) + 1
+    if nextDepth > MAX_DEPTH then
       fail(self, ("cues: cue nesting deeper than %d at '%s' (cues firing each other?)"):format(MAX_DEPTH, st.cue))
       return
     end
     local ok, child = pcall(fireCue, self, st.cue, st.params, inst, beat)
-    self.depth = self.depth - 1
     if not ok then fail(self, strip(child)); return end
     if child then inst.children[#inst.children + 1] = child end
   elseif kind == "macro" then
@@ -862,16 +919,17 @@ local function runStep(self, inst, st, beat)
   elseif kind == "ctl" then
     local proj = st.proj or self.proj
     local target = st.to ~= nil and st.to or st.value
-    local ok, e = pcall(function()
+    local ok, res, cerr = pcall(function()
       if st.ramp and st.back then
-        proj:ctlPulse(st.module, st.ctl, target, st.ramp, st.back, st.curve, { scaled = st.scaled, hold = st.hold, from = st.from })
+        return proj:ctlPulse(st.module, st.ctl, target, st.ramp, st.back, st.curve, { scaled = st.scaled, hold = st.hold, from = st.from })
       elseif st.ramp then
-        proj:ctlRamp(st.module, st.ctl, target, st.ramp, st.curve, { scaled = st.scaled, from = st.from })
+        return proj:ctlRamp(st.module, st.ctl, target, st.ramp, st.curve, { scaled = st.scaled, from = st.from })
       else
-        proj:ctl(st.module, st.ctl, target, { scaled = st.scaled })
+        return proj:ctl(st.module, st.ctl, target, { scaled = st.scaled })
       end
     end)
-    if not ok then fail(self, "cues: " .. strip(e)) end
+    if not ok then fail(self, "cues: " .. strip(res))
+    elseif res == nil and cerr ~= nil then fail(self, "cues: " .. tostring(cerr)) end
   elseif kind == "emit" then
     emitEvent(self, st.emit, st.data, params, inst.name)
   elseif kind == "stop" then
@@ -896,6 +954,7 @@ local function scheduleSteps(self, inst, startBeat)
   inst.startBeat = startBeat
   local look = self.clock and self.clock.lookahead or 0.1
   for i, st in ipairs(inst.def.steps) do
+    if inst.stopped then break end
     local p = { step = st, index = i }
     inst.pending[#inst.pending + 1] = p
     if startBeat ~= nil then
@@ -980,8 +1039,22 @@ end
 
 -- Start cue `name`. parent: the instance whose cue step fired it (nested); anchorBeat: the nested step's beat.
 -- Returns the instance, or nil, reason.
+local function pinReachable(self, def, pinE, pinC, seen)
+  if not def or seen[def] then return end
+  seen[def] = true
+  for _, st in ipairs(def.steps) do
+    if st.kind == "element" and self.elements[st.element] then
+      pinE[st.element] = self.elements[st.element]
+    elseif st.kind == "cue" and self.cues[st.cue] then
+      local cdef = self.cues[st.cue]
+      pinC[st.cue] = cdef
+      pinReachable(self, cdef, pinE, pinC, seen)
+    end
+  end
+end
+
 fireCue = function(self, name, params, parent, anchorBeat)
-  local def = self.cues[name]
+  local def = self.cues[name] or (parent and parent.pinnedCues and parent.pinnedCues[name])
   if not def then error("cues: no cue named " .. show(name), 0) end
   params = tableArg(params, "cues.fire", "params", 3)
   if def.chance ~= nil and def.chance < 1 and not self.rng:chance(def.chance) then
@@ -994,8 +1067,17 @@ fireCue = function(self, name, params, parent, anchorBeat)
   end
   def.lastFire = self.time
   self.serial = self.serial + 1
+  local pinE, pinC = {}, {}
+  if parent and parent.pinnedElements then
+    for k, v in pairs(parent.pinnedElements) do pinE[k] = v end
+  end
+  if parent and parent.pinnedCues then
+    for k, v in pairs(parent.pinnedCues) do pinC[k] = v end
+  end
+  pinReachable(self, def, pinE, pinC, {})
   local inst = { def = def, name = name, params = copyParams(params), pending = {}, voices = {}, children = {},
-    serial = self.serial, stopped = false, parent = parent }
+    serial = self.serial, stopped = false, parent = parent, depth = parent and ((parent.depth or 0) + 1) or 0,
+    pinnedElements = pinE, pinnedCues = pinC }
   self.instances[#self.instances + 1] = inst
   logPush(self, { kind = "fire", cue = name, nested = parent ~= nil or nil })
 
@@ -1030,7 +1112,7 @@ end
 --- h:stop([opts]): stop this cue instance (opts.quant, opts.fade; see c:stop).
 function Handle:stop(opts) return self._c:_stopInst(self._i, checkStopOpts(opts, "handle:stop")) end
 --- h:isActive() -> true while the cue waits for its boundary, has steps to run, or its notes still sound.
-function Handle:isActive() return instActive(self._i) end
+function Handle:isActive() return instAlive(self._i) end
 function Handle:getName() return self._i.name end
 --- h:isWaiting() -> true while the cue waits for its quantized boundary.
 function Handle:isWaiting() return self._i.waiting == true and not self._i.stopped end
@@ -1171,10 +1253,10 @@ end
 --- c:isActive(nameOrHandle) -> true while that instance, or any instance of that cue, is active.
 function Cues:isActive(target)
   local inst, name = findInst(self, target, "cues.isActive")
-  if inst then return instActive(inst) end
+  if inst then return instAlive(inst) end
   if not self.cues[name] then error("cues.isActive: no cue named " .. show(name), 2) end
   for _, i in ipairs(self.instances) do
-    if i.name == name and instActive(i) then return true end
+    if i.name == name and instAlive(i) then return true end
   end
   return false
 end
@@ -1192,7 +1274,7 @@ end
 function Cues:getActive()
   local out, seen = {}, {}
   for _, i in ipairs(self.instances) do
-    if not i.parent and instActive(i) and not seen[i.name] then
+    if not i.parent and instAlive(i) and not seen[i.name] then
       seen[i.name] = true
       out[#out + 1] = i.name
     end
@@ -1245,7 +1327,11 @@ function Cues:getVoices(name)
   nameArg(name, "cues.getVoices", "element name", 2)
   local e = self.elements[name]
   if not e then error("cues.getVoices: no element named " .. show(name), 2) end
-  return #liveVoices(e)
+  local n = 0
+  for _, v in ipairs(e.voices_) do
+    if voiceAlive(v) then n = n + 1 end
+  end
+  return n
 end
 
 --- c:update(dt) -> true, or nil, err for the first engine or handler error since the last update.
@@ -1262,6 +1348,7 @@ function Cues:update(dt)
   for _, inst in ipairs(self.instances) do
     if not inst.stopped and not inst.onClock and not inst.waiting then
       for _, p in ipairs(inst.pending) do
+        if inst.stopped then break end
         if not p.done and p.due and p.due <= self.time + 1e-12 then
           p.done = true
           safeRun(self, inst, p.step, nil)

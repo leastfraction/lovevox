@@ -29,6 +29,6 @@ What the loader does (see `lib.libraryPath()` to find out which path won):
 1. `opts.libpath` if you passed one to `sunvox.init`;
 2. `libs/<platform>/<arch>/<file>` through `love.filesystem`: loaded in place when the game runs from a folder; when it
    runs from a `.love` or a fused exe (a DLL cannot be loaded from inside a zip), it is copied once into the save
-   directory as `sunvox_lib/2.1.4d-<platform>-<arch>/<file>` (again only if the size differs) and loaded from there;
+   directory as `sunvox_lib/2.1.4d-<platform>-<arch>/<file>` (compared by SHA-256 content when `love.data.hash` is available, falling back to size, written via a `.part` file and verified before loading) and loaded from there;
 3. `<folder of the .love/exe>/libs/<platform>/<arch>/<file>` and `<folder>/<file>`;
 4. the bare file name (system search path).

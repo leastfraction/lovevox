@@ -277,15 +277,57 @@ function Buses:defineBus(name, def)
     if not okd then error(fn .. ": " .. what .. ": to: " .. strip(dst), 2) end
     local modName = def.name or name
     nameArg(modName, fn, what .. ": name", 2)
+    local undo = {}
+    local function rollback()
+      local errs = {}
+      for i = #undo, 1, -1 do
+        local uok, uerr = pcall(undo[i])
+        if not uok then errs[#errs + 1] = strip(uerr) end
+      end
+      return errs
+    end
     local ok, ids = pcall(proj.buildGraph, proj, {
       modules = { { name = modName, type = def.build, x = def.x, y = def.y } },
-      routes = { { modName, dst } },
     })
     if not ok then error(fn .. ": " .. what .. ": " .. strip(ids), 2) end
     m = ids[modName]
-    for _, s in ipairs(srcs) do
-      if connected(proj, s, dst) then proj:disconnect(s, dst) end
-      if not connected(proj, s, m) then proj:connect(s, m) end
+    undo[#undo + 1] = function() proj:removeModule(m) end
+
+    local okc, desc = pcall(ctlDesc, proj, m, def.ctl or "Volume")
+    if not okc then
+      local rerrs = rollback()
+      local msg = fn .. ": " .. what .. ": ctl: " .. strip(desc)
+      if #rerrs > 0 then msg = msg .. " (rollback: " .. table.concat(rerrs, "; ") .. ")" end
+      error(msg, 2)
+    end
+
+    local okw, werr = pcall(function()
+      if not connected(proj, m, dst) then
+        proj:connect(m, dst)
+        undo[#undo + 1] = function()
+          if connected(proj, m, dst) then proj:disconnect(m, dst) end
+        end
+      end
+      for _, s in ipairs(srcs) do
+        if connected(proj, s, dst) then
+          proj:disconnect(s, dst)
+          undo[#undo + 1] = function()
+            if not connected(proj, s, dst) then proj:connect(s, dst) end
+          end
+        end
+        if not connected(proj, s, m) then
+          proj:connect(s, m)
+          undo[#undo + 1] = function()
+            if connected(proj, s, m) then proj:disconnect(s, m) end
+          end
+        end
+      end
+    end)
+    if not okw then
+      local rerrs = rollback()
+      local msg = fn .. ": " .. what .. ": " .. strip(werr)
+      if #rerrs > 0 then msg = msg .. " (rollback: " .. table.concat(rerrs, "; ") .. ")" end
+      error(msg, 2)
     end
   end
 
@@ -396,52 +438,103 @@ end
 local function setupSidechain(self, d, def, fn, what)
   local proj = self.proj
   local src = self.buses[d.source]
-  local comp
-  if def.compressor ~= nil then
-    local ok, id = pcall(proj.module, proj, def.compressor)
-    if not ok then error(fn .. ": " .. what .. ": compressor: " .. strip(id), 3) end
-    comp = id
-  else
-    local tb = d.targets[1] and d.targets[1].bus and self.buses[d.targets[1].bus]
-    if not tb then error(fn .. ": " .. what .. ": give compressor, or a target bus to insert one after", 3) end
-    local cname, k = tb.name .. " sidechain", 2
-    while moduleExists(proj, cname) do cname = tb.name .. " sidechain " .. k; k = k + 1 end
-    local outs = outputsOf(proj, tb.m)
-    local ok, ids = pcall(proj.buildGraph, proj, { modules = { { name = cname, type = "Compressor" } } })
-    if not ok then error(fn .. ": " .. what .. ": " .. strip(ids), 3) end
-    comp = ids[cname]
-    for _, o in ipairs(outs) do proj:disconnect(tb.m, o); proj:connect(comp, o) end
-    proj:connect(tb.m, comp)
-    d.inserted = cname
-  end
-  if proj:getModuleType(comp) ~= "Compressor" then
-    error(fn .. ": " .. what .. ": sidechain needs a Compressor module", 3)
-  end
-  d.comp = comp
-  d.threshold = def.threshold or 128
-  d.slope = def.slope or 150
-  intArg(d.threshold, fn, what .. ": threshold", 0, 512, 4)
-  intArg(d.slope, fn, what .. ": slope", 0, 200, 4)
+  -- Preflight all options and targets before mutating the graph.
+  local threshold = def.threshold or 128
+  local slope = def.slope or 150
+  intArg(threshold, fn, what .. ": threshold", 0, 512, 4)
+  intArg(slope, fn, what .. ": slope", 0, 200, 4)
   if def.attack ~= nil then intArg(def.attack, fn, what .. ": attack", 0, 500, 4) end
   if def.release ~= nil then intArg(def.release, fn, what .. ": release", 1, 1000, 4) end
   if def.peakMode ~= nil then intArg(def.peakMode, fn, what .. ": peakMode", 0, 2, 4) end
   if def.enabled ~= nil then boolArg(def.enabled, fn, what .. ": enabled", 3) end
-  local function set(ctl, v)
-    if v ~= nil then
-      local ok, err = proj:ctl(comp, ctl, v, { scaled = 0 })
-      if ok == nil then error(fn .. ": " .. what .. ": " .. tostring(err), 3) end
+
+  local comp, tb
+  if def.compressor ~= nil then
+    local ok, id = pcall(proj.module, proj, def.compressor)
+    if not ok then error(fn .. ": " .. what .. ": compressor: " .. strip(id), 3) end
+    if proj:getModuleType(id) ~= "Compressor" then
+      error(fn .. ": " .. what .. ": sidechain needs a Compressor module", 3)
     end
+    comp = id
+  else
+    tb = d.targets[1] and d.targets[1].bus and self.buses[d.targets[1].bus]
+    if not tb then error(fn .. ": " .. what .. ": give compressor, or a target bus to insert one after", 3) end
   end
-  set("Threshold", d.threshold)
-  set("Slope", d.slope)
-  set("Attack", def.attack)
-  set("Release", def.release)
-  set("Mode", def.peakMode)
-  if not connected(proj, src.m, comp) then proj:connect(src.m, comp) end
-  d.scIndex = self:_sidechainIndex(comp, src.m)
-  if not d.scIndex then error(fn .. ": " .. what .. ": could not find the source among the Compressor inputs", 3) end
-  d.enabled = def.enabled ~= false
-  self:_applySidechain(d)
+
+  local undo = {}
+  local function rollback()
+    local errs = {}
+    for i = #undo, 1, -1 do
+      local uok, uerr = pcall(undo[i])
+      if not uok then errs[#errs + 1] = strip(uerr) end
+    end
+    return errs
+  end
+
+  local okm, merr = pcall(function()
+    if comp == nil then
+      local cname, k = tb.name .. " sidechain", 2
+      while moduleExists(proj, cname) do cname = tb.name .. " sidechain " .. k; k = k + 1 end
+      local outs = outputsOf(proj, tb.m)
+      local ids = proj:buildGraph({ modules = { { name = cname, type = "Compressor" } } })
+      comp = ids[cname]
+      undo[#undo + 1] = function() proj:removeModule(comp) end
+      for _, o in ipairs(outs) do
+        proj:disconnect(tb.m, o)
+        undo[#undo + 1] = function()
+          if not connected(proj, tb.m, o) then proj:connect(tb.m, o) end
+        end
+        proj:connect(comp, o)
+        undo[#undo + 1] = function()
+          if connected(proj, comp, o) then proj:disconnect(comp, o) end
+        end
+      end
+      proj:connect(tb.m, comp)
+      undo[#undo + 1] = function()
+        if connected(proj, tb.m, comp) then proj:disconnect(tb.m, comp) end
+      end
+      d.inserted = cname
+    else
+      for _, ctl in ipairs({ "Threshold", "Slope", "Attack", "Release", "Mode", "Side-chain input" }) do
+        local prev = proj:ctl(comp, ctl, nil, { scaled = 0 })
+        if prev ~= nil then
+          undo[#undo + 1] = function() proj:ctl(comp, ctl, prev, { scaled = 0 }) end
+        end
+      end
+    end
+
+    d.comp = comp
+    d.threshold = threshold
+    d.slope = slope
+    local function set(ctl, v)
+      if v ~= nil then
+        local ok, err = proj:ctl(comp, ctl, v, { scaled = 0 })
+        if ok == nil then error(fn .. ": " .. what .. ": " .. tostring(err), 0) end
+      end
+    end
+    set("Threshold", d.threshold)
+    set("Slope", d.slope)
+    set("Attack", def.attack)
+    set("Release", def.release)
+    set("Mode", def.peakMode)
+    if not connected(proj, src.m, comp) then
+      proj:connect(src.m, comp)
+      undo[#undo + 1] = function()
+        if connected(proj, src.m, comp) then proj:disconnect(src.m, comp) end
+      end
+    end
+    d.scIndex = self:_sidechainIndex(comp, src.m)
+    if not d.scIndex then error(fn .. ": " .. what .. ": could not find the source among the Compressor inputs", 0) end
+    d.enabled = def.enabled ~= false
+    self:_applySidechain(d)
+  end)
+  if not okm then
+    d.inserted = nil
+    local rerrs = rollback()
+    local msg = strip(merr)
+    if #rerrs > 0 then msg = msg .. " (rollback: " .. table.concat(rerrs, "; ") .. ")" end
+    error(msg, 3)
+  end
 end
 
 --- b:defineDuck(def) -> duck. def: source (bus name), targets (array of bus names or band tables
@@ -467,12 +560,13 @@ function Buses:defineDuck(def)
   local tl = def.targets
   if tl == nil and def.target ~= nil then tl = { def.target } end
   if type(tl) ~= "table" or #tl == 0 then error(fn .. ": " .. what .. ": targets must be a non-empty array", 2) end
+  if def.enabled ~= nil then boolArg(def.enabled, fn, what .. ": enabled", 2) end
   local d = { source = source, mode = mode, amount = amount, targets = {},
-    enabled = mode ~= "sidechain" and def.enabled ~= false or nil,
+    enabled = (def.enabled ~= false),
     attack = def.attack ~= nil and mode ~= "sidechain" and def.attack or 0.05,
     hold = def.hold or 0.1,
     release = def.release ~= nil and mode ~= "sidechain" and def.release or 0.3,
-    held = 0, pulses = {}, cur = 0, wasActive = false, engaged = false }
+    holds = {}, pulses = {}, seq = 0, holdLeft = 0, cur = 0, engaged = false }
   if mode ~= "sidechain" then
     rangeArg(d.attack, fn, what .. ": attack", 0, nil, 3)
     rangeArg(d.hold, fn, what .. ": hold", 0, nil, 3)
@@ -656,14 +750,14 @@ function Buses:duck(source, target, opts)
   end
   local entries = {}
   for _, d in ipairs(ds) do
+    d.seq = (d.seq or 0) + 1
     local e = { d = d, over = { attack = opts.attack, release = opts.release, hold = opts.hold, amount = opts.amount } }
     if opts.duration ~= nil then
-      e.pulse = { left = opts.duration, over = e.over }
+      e.pulse = { left = opts.duration, over = e.over, seq = d.seq }
       d.pulses[#d.pulses + 1] = e.pulse
     else
-      d.held = d.held + 1
-      e.held = true
-      d.heldOver = e.over
+      e.holdEntry = { over = e.over, seq = d.seq }
+      d.holds[#d.holds + 1] = e.holdEntry
     end
     entries[#entries + 1] = e
   end
@@ -675,8 +769,20 @@ function DuckHandle:release()
   if not self.active then return false end
   self.active = false
   for _, e in ipairs(self.entries) do
-    if e.held then e.d.held = math.max(0, e.d.held - 1); e.held = false end
-    if e.pulse then e.pulse.left = 0 end
+    if e.holdEntry then
+      local holds = e.d.holds
+      for i = #holds, 1, -1 do
+        if holds[i] == e.holdEntry then table.remove(holds, i); break end
+      end
+      e.holdEntry = nil
+    end
+    if e.pulse then
+      e.pulse.left = 0
+      local pulses = e.d.pulses
+      for i = #pulses, 1, -1 do
+        if pulses[i] == e.pulse then table.remove(pulses, i); break end
+      end
+    end
   end
   return true
 end
@@ -685,7 +791,7 @@ end
 function DuckHandle:isActive()
   if not self.active then return false end
   for _, e in ipairs(self.entries) do
-    if e.held then return true end
+    if e.holdEntry then return true end
     if e.pulse and e.pulse.left > 0 then return true end
   end
   return false
@@ -854,37 +960,70 @@ function Buses:update(dt)
   for _, d in ipairs(self.ducks) do
     if d.mode ~= "sidechain" and d.enabled ~= false then
       local src = self.buses[d.source]
-      local engaged, level = false, 0
+      local level = 0
       for i = #d.pulses, 1, -1 do
         local p = d.pulses[i]
         p.left = p.left - dt
         if p.left <= EPS_TIME then table.remove(d.pulses, i) end
       end
-      local amount = d.amount
+      local amount, attack, release = d.amount, d.attack, d.release
+      local active = false
       if d.mode == "logical" then
         local act = voiceCount(src) > 0
-        if act then d.actHoldUntil = nil; d.wasActive = true
-        elseif d.wasActive then d.wasActive = false; d.actHoldUntil = self.time + d.hold end
-        engaged = d.held > 0 or #d.pulses > 0 or act or (d.actHoldUntil ~= nil and self.time < d.actHoldUntil)
-        if engaged then
+        local holds, pulses = d.holds, d.pulses
+        active = #holds > 0 or #pulses > 0 or act
+        if active then
+          local bestAmt, newestSeq, newestOver = nil, -1, nil
+          local function consider(list)
+            for _, h in ipairs(list) do
+              local ov = h.over
+              local a = (ov and ov.amount ~= nil) and ov.amount or d.amount
+              if bestAmt == nil or a < bestAmt then bestAmt = a end
+              if (h.seq or 0) > newestSeq then newestSeq = h.seq or 0; newestOver = ov end
+            end
+          end
+          consider(holds)
+          consider(pulses)
+          if act then
+            if bestAmt == nil or d.amount < bestAmt then bestAmt = d.amount end
+          end
+          amount = bestAmt ~= nil and bestAmt or d.amount
+          local hold = d.hold
+          if newestOver then
+            if newestOver.attack ~= nil then attack = newestOver.attack end
+            if newestOver.release ~= nil then release = newestOver.release end
+            if newestOver.hold ~= nil then hold = newestOver.hold end
+          end
+          d.lastAmount, d.lastAttack, d.lastRelease, d.lastHold = amount, attack, release, hold
           d.engaged = true
-          d.relAt = nil
+          d.holdLeft = hold
           level = 1
         else
-          if d.engaged then d.engaged = false; d.relAt = self.time + d.hold end
-          -- after a held duck or pulse ends, hold, then release (activity already held above)
-          level = (d.relAt ~= nil and self.time < d.relAt) and 1 or 0
+          amount = d.lastAmount ~= nil and d.lastAmount or d.amount
+          attack = d.lastAttack ~= nil and d.lastAttack or d.attack
+          release = d.lastRelease ~= nil and d.lastRelease or d.release
+          if d.engaged then d.engaged = false end
+          if d.holdLeft > EPS_TIME then
+            d.holdLeft = d.holdLeft - dt
+            if d.holdLeft > EPS_TIME then
+              level = 1
+            else
+              d.holdLeft = 0
+              level = 0
+            end
+          else
+            level = 0
+          end
         end
-        if d.heldOver and d.heldOver.amount then amount = d.heldOver.amount end
       else
         local over = src.levelDb - d.threshold
         level = over > 0 and math.min(1, over / d.knee) or 0
       end
       local goal = amount * level
-      local attack = (d.heldOver and d.heldOver.attack) or d.attack
-      local release = (d.heldOver and d.heldOver.release) or d.release
       d.cur = advance(d.cur, goal, dt, attack, release, amount)
-      if d.mode == "logical" and not engaged and level == 0 and d.cur == 0 then d.heldOver = nil end
+      if d.mode == "logical" and not active and level == 0 and d.cur == 0 then
+        d.lastAmount, d.lastAttack, d.lastRelease, d.lastHold = nil, nil, nil, nil
+      end
       for _, t in ipairs(d.targets) do
         local amt = d.cur
         if t.amount ~= nil then amt = amount ~= 0 and d.cur * (t.amount / amount) or 0 end
@@ -1044,12 +1183,10 @@ function Buses:setDuckEnabled(d, on)
   elseif not en then
     d.cur = 0
     d.engaged = false
-    d.wasActive = false
-    d.actHoldUntil = nil
-    d.relAt = nil
+    d.holdLeft = 0
     d.pulses = {}
-    d.held = 0
-    d.heldOver = nil
+    d.holds = {}
+    d.lastAmount, d.lastAttack, d.lastRelease, d.lastHold = nil, nil, nil, nil
   end
   return d.enabled
 end
