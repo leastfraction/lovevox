@@ -1,3 +1,12 @@
+-- If game/ is launched directly (e.g. dragged onto love.exe), make sure the repo root is on package.path.
+do
+    local base = love.filesystem.getSourceBaseDirectory() or "."
+    local src = love.filesystem.getSource and love.filesystem.getSource() or "."
+    for _, r in ipairs({ base .. "/..", base .. "/../..", base .. "/../../..", base,
+        src .. "/../..", src .. "/../../.." }) do
+        package.path = r .. "/?.lua;" .. r .. "/?/init.lua;" .. package.path
+    end
+end
 local P=require("pixel")
 local Bridge=require("bridge")
 local G,stick,testing,driver

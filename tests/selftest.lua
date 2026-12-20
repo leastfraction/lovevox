@@ -7415,6 +7415,9 @@ function T.d5Tests()
   full:setCompact(true)
   check("draw works in compact mode", pcall(full.draw, full))
   check("draw works with no subsystems", pcall(function() empty:setVisible(true); empty:draw() end))
+  local edge = overlayMod.new{ proj = proj, clock = clock, buses = buses, macros = macros, cues = cues2, pack = pk,
+    visible = true, x = 9999, y = 9999 }
+  check("draw clamps an off-edge overlay inside the window", pcall(edge.draw, edge))
   local after = { g.getColor() }
   check("draw restores the colour", math.abs(before[1] - after[1]) < 1e-6 and math.abs(before[4] - after[4]) < 1e-6)
   g.setColor(1, 1, 1, 1)
@@ -7485,6 +7488,12 @@ function T.packBenchSmoke()
     check("Pack bench makes sound", heard > 0, heard .. " blocks")
     local pk = b.pack
     check("pack bench loaded its pack", pk:getMeta().name == "Pack bench")
+    do
+      local mn = pk:getData().cues.mood_night
+      local hasChime = false
+      for _, st in ipairs(mn.steps or mn) do if st.element == "chime" then hasChime = true end end
+      check("mood_night does not unexpectedly trigger chime", not hasChime)
+    end
     for i, cue in ipairs({ "footstep", "chime", "thunder", "radio_burst", "mood_night" }) do
       key(tostring(i))
     end

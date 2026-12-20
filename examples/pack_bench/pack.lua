@@ -91,7 +91,7 @@ return {
     },
     mood_night = { quant = "bar", steps = {
       { macro = "brightness", to = 0.2, seconds = 1.5 }, { macro = "space", to = 0.7, seconds = 1.5 },
-      { element = "chime", degree = 1 }, { emit = "mood", data = "night" },
+      { emit = "mood", data = "night" },
     } },
     ui_blip = { { element = "blip" } },
   },

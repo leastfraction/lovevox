@@ -2,7 +2,9 @@
 -- It uses the repository's own sunvox.lua and sunvox/ instead of a vendored copy.
 -- Run from the repository root:  love examples/skipjack_v13 [--check | --live-check]
 local base = love.filesystem.getSourceBaseDirectory() or "."
-for _, r in ipairs({ base .. "/../..", base .. "/../../..", "../..", "../../.." }) do
+local src = love.filesystem.getSource and love.filesystem.getSource() or "."
+for _, r in ipairs({ base .. "/..", base .. "/../..", base .. "/../../..", base,
+    src .. "/../..", src .. "/../../..", "../..", "../../.." }) do
   package.path = r .. "/?.lua;" .. r .. "/?/init.lua;" .. package.path
 end
 -- game modules live in game/: look there too (require "pixel" -> game/pixel.lua)

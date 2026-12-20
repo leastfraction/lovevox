@@ -79,16 +79,16 @@ local basses = { "C2", "A1", "F1", "G1" }
 function love.load(args)
   if love.keyboard and love.keyboard.setKeyRepeat then love.keyboard.setKeyRepeat(true) end
   offline = wantOffline(args)
+  if not sunvox.isInitialized() then
+    local ok, err = sunvox.init{ offline = true, freq = 48000, libpath = libPath() }
+    if not ok then status = tostring(err); return end
+  end
   if not offline then
     local o, err = outputMod.new{ sampleRate = 48000, block = 480, buffers = 7, limiter = true }
     if o then out = o else
       offline = true
       status = "no LÖVE output (" .. tostring(err):sub(1, 50) .. "); rendering offline"
     end
-  end
-  if offline and not sunvox.isInitialized() then
-    local ok, err = sunvox.init{ offline = true, libpath = libPath() }
-    if not ok then status = tostring(err); return end
   end
 
   PACK_PATH = findPack()
@@ -136,7 +136,7 @@ function love.load(args)
   end
 
   ov = overlayMod.new{ proj = proj, clock = clock, output = out, buses = p.buses, macros = p.macros,
-    cues = p.cues, pack = p, toggleKey = "f3", title = "pack bench", x = 720, y = 380, width = 370 }
+    cues = p.cues, pack = p, toggleKey = "f3", title = "pack bench", x = 718, y = 12, width = 370 }
   addLog("loaded " .. PACK_PATH)
   status = status or (offline and "offline" or "LÖVE output (D0)")
 end

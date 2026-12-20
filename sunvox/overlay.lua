@@ -224,8 +224,8 @@ function Overlay:draw()
 
   local sc = self.scale
   local fh = font and font:getHeight() or 12
-  local lh = fh + 3
-  local pad = 8
+  local lh = fh + 2
+  local pad = 6
   local x, y, w = self.x, self.y, self.width
   local s = self:getSnapshot()
   local lines = {}   -- { text, colour, bar = { frac, colour, marker } , right }
@@ -325,8 +325,19 @@ function Overlay:draw()
   end
 
   local h = pad * 2 + #lines * lh
+  local dx, dy = x, y
+  if g.getDimensions then
+    local winW, winH = g.getDimensions()
+    local margin = 8
+    if winW and winW > 0 and dx + w * sc > winW - margin then
+      dx = math.max(margin, winW - w * sc - margin)
+    end
+    if winH and winH > 0 and dy + h * sc > winH - margin then
+      dy = math.max(margin, winH - h * sc - margin)
+    end
+  end
   g.push()
-  g.translate(x, y)
+  g.translate(dx, dy)
   g.scale(sc, sc)
   g.setColor(COL.bg); g.rectangle("fill", 0, 0, w, h, 4, 4)
   g.setColor(COL.border); g.rectangle("line", 0, 0, w, h, 4, 4)
