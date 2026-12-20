@@ -71,9 +71,9 @@ local function wireAudio(fxData,musicData)
     A.cues:loadData{elements=fxData.elements,cues=fxData.cues}
 end
 
--- one rendered block: advance the score clock, cues, macros and buses, render, shape, meter, tape.
-local function renderInto(dst)
-    local dt=A.n/A.hz
+-- advance the score clock, cues, macros, buses and ramps by one block (called before sunvox.render).
+local function stepBlock(dt)
+    dt=dt or (A.n/A.hz)
     if A.clock then
         assert(A.clock:update(dt))
         A.beat=A.clock:getBeat()
@@ -83,16 +83,7 @@ local function renderInto(dst)
     if A.fxBuses then A.fxBuses:update(dt) end
     if A.musicBuses then A.musicBuses:update(dt) end
     sv.update(dt)
-    local raw=assert(sv.render(A.n))
-    local peak=0
-    for i=0,A.n*2-1 do
-        local v=raw[i]
-        dst[i]=v
-        local z=abs(v)
-        if z>peak then peak=z end
-    end
     A.blocks=A.blocks+1
-    return peak
 end
 
 local function meter(samples,frames)
@@ -148,11 +139,10 @@ local function init(opts,headless)
         A.ptr=ffi.new("int16_t[?]",A.n*2)
         A.data={getFFIPointer=function() return A.ptr end}
     end
-    A.fbuf=ffi.new("float[?]",A.n*2)
     A.active=true
     if A.out then
         A.source=A.out:getSource()
-        A.out:onBlock(function() renderInto(A.fbuf) end)
+        A.out:onBlock(function(dt) stepBlock(dt) end)
         A.out:tap(function(samples,frames) meter(samples,frames) end)
     end
 end
@@ -398,11 +388,11 @@ end
 
 -- Render one block by hand (headless checks, the reel capture). Returns the SoundData.
 function A.block()
-    renderInto(A.fbuf)
+    stepBlock(A.n/A.hz)
+    local raw=assert(sv.render(A.n))
     local ptr=A.ptr
-    local g=1.34*24576/32768
     for i=0,A.n*2-1 do
-        local v=A.fbuf[i]*1.34
+        local v=raw[i]*1.34
         local z=abs(v)
         if z>.77 then
             local a=z-.77
