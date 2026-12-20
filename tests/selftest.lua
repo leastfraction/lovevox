@@ -4567,6 +4567,7 @@ function T.run(ctx)
   T.d5Tests()
   T.packBenchSmoke()
   T.skipjackSmoke()
+  T.r5Tests()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -7666,6 +7667,385 @@ function T.skipjackSmoke()
   pcall(envLove.quit)
   sunvox.setAudioTimeSource(nil)
   collectgarbage(); collectgarbage()
+end
+
+-- R5 core reliability pass: regression tests for LV01, LV02, LV03, LV06, LV07, LV15, LV16, LV19, LV21, LV23, C02.
+function T.r5Tests()
+  if not sunvox.isInitialized() then sunvox.init{ offline = true } end
+  sunvox.setAudioTimeSource(nil)
+  local clockMod = require("sunvox.clock")
+  local units = require("sunvox.units")
+  local music = require("sunvox.music")
+  local output = require("sunvox.output")
+  local function rejects(name, needle, fn, ...)
+    local e = errmsg(fn, ...)
+    check(name, e ~= nil and e:find(needle, 1, true) ~= nil, e or "no error")
+  end
+  local function proxy(over) local real = sunvox.raw(); return setmetatable(over, { __index = function(_, k) return real[k] end }) end
+  local function clickProject()
+    local p = assert(sunvox.new())
+    p:buildGraph({
+      modules = { { name = "Click", type = "Generator", ctls = {
+        Volume = 32768, Waveform = { 0, scaled = "real" }, Attack = 0, Release = 400, Sustain = 0 } },
+        { name = "Other", type = "Generator", ctls = { Volume = 0 } } },
+      routes = { { "Click", "Output" } },
+    })
+    return p
+  end
+  local function genProject()
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "G", type = "Generator" } }, routes = { { "G", "Output" } } })
+    return p
+  end
+  -- render `seconds` of audio in steps of `step`, updating clocks; returns left-channel samples
+  local function capture(clocks, seconds, step)
+    local sr = sunvox.getSampleRate()
+    local out, acc = {}, 0
+    for _ = 1, math.floor(seconds / step + 0.5) do
+      for _, c in ipairs(clocks) do c:update(step) end
+      sunvox.update(step)
+      acc = acc + step * sr
+      local n = math.floor(acc); acc = acc - n
+      local buf = sunvox.render(n)
+      for s = 0, n - 1 do out[#out + 1] = buf[s * 2] end
+    end
+    return out, sr
+  end
+  local function lastAudible(out, thresh)
+    thresh = thresh or 0.01
+    for i = #out, 1, -1 do if math.abs(out[i]) > thresh then return i - 1 end end
+    return -1
+  end
+  local function peak(out, a, b)
+    local pk = 0
+    for i = math.max(1, a), math.min(#out, b) do pk = math.max(pk, math.abs(out[i])) end
+    return pk
+  end
+
+  section("R5 LV01: offline commands reach the engine in stamp order")
+  do
+    local function tail(withCtl)
+      local p = clickProject()
+      local c = clockMod.new(p, { bpm = 60, lookahead = 0.1 })
+      c:start()
+      c:at(0, { module = "Click", note = "A4", vel = 1, track = 8, duration = 0.02 })
+      if withCtl then c:at(0.08, { module = "Other", ctl = "Volume", value = 1000 }) end
+      local out, sr = capture({ c }, 0.3, 0.01)
+      c:stop(); p:close()
+      return lastAudible(out) / sr * 1000, sr
+    end
+    local t0 = tail(false)
+    local t1 = tail(true)
+    check("LV01: an unrelated future controller write does not stretch a 20 ms note",
+      math.abs(t1 - t0) < 1.0 and t0 < 30, ("control %.2f ms, with write %.2f ms"):format(t0, t1))
+  end
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 60, lookahead = 0.1 })
+    c:start()
+    c:at(0.08, { module = "Other", ctl = "Volume", value = 1000 })
+    local sr = sunvox.getSampleRate()
+    local out, acc = {}, 0
+    local inserted = false
+    local t = 0
+    while t < 0.3 - 1e-9 do
+      c:update(0.01)
+      if not inserted and t >= 0.005 - 1e-9 then
+        c:at(0.02, { module = "Click", note = "A4", vel = 1, track = 8, duration = 0.025 })   -- 20-45 ms
+        inserted = true
+      end
+      sunvox.update(0.01)
+      acc = acc + 0.01 * sr
+      local n = math.floor(acc); acc = acc - n
+      local buf = sunvox.render(n)
+      for s = 0, n - 1 do out[#out + 1] = buf[s * 2] end
+      t = t + 0.01
+    end
+    local pk = peak(out, math.floor(0.020 * sr), math.floor(0.046 * sr))
+    check("LV01: a note inserted after a future write, before its audible time, sounds in its window", pk > 0.05, "peak " .. pk)
+    c:stop(); p:close()
+  end
+  do
+    -- two clocks on one slot: the second clock's future write must not stretch the first clock's note
+    local p = clickProject()
+    local c1 = clockMod.new(p, { bpm = 60, lookahead = 0.1 })
+    local c2 = clockMod.new(p, { bpm = 60, lookahead = 0.1 })
+    c1:start(); c2:start()
+    c1:at(0, { module = "Click", note = "A4", vel = 1, track = 8, duration = 0.02 })
+    c2:at(0.08, { module = "Other", ctl = "Volume", value = 1000 })
+    local out, sr = capture({ c1, c2 }, 0.3, 0.01)
+    local tl = lastAudible(out) / sr * 1000
+    check("LV01: a future write from a second clock on the same slot does not stretch the note", tl < 30, ("tail %.2f ms"):format(tl))
+    c1:stop(); c2:stop(); p:close()
+  end
+  do
+    -- equal-time note-off before track reuse keeps the newer note
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    c:at(0, { module = "Click", note = "C5", vel = 1, track = 7, duration = 0.5 })
+    c:at(1, { module = "Click", note = "E5", vel = 1, track = 7 })
+    capture({ c }, 0.8, 0.02)
+    local rec = p._tracks[7]
+    check("LV01: equal-time off before reuse leaves the newer note held", rec ~= nil and rec.note == sunvox.noteNumber("E5"),
+      rec and rec.note or "free")
+    c:stop(); p:close()
+  end
+
+  section("R5 LV02: stopping the last offline clock leaves direct notes audible")
+  do
+    local p = clickProject()
+    p:ctl("Click", "Sustain", 1, { scaled = "real" })
+    local c = clockMod.new(p, { bpm = 60, lookahead = 0.1 })
+    c:start()
+    c:at(0.08, { module = "Click", note = "A4", vel = 1, track = 8, duration = 0.02 })
+    capture({ c }, 0.01, 0.01)
+    c:stop()
+    p:note("Click", "C4", 1, 9)
+    local out, sr = capture({}, 0.3, 0.01)
+    local pk = peak(out, math.floor(0.15 * sr), math.floor(0.3 * sr))
+    check("LV02: a direct note after stopping the only clock is audible in 150-300 ms", pk > 0.05, "peak " .. pk)
+    p:close()
+    sunvox.setAudioTimeSource(nil)
+  end
+
+  section("R5 LV03: raw OFFLINE flag picks the float format")
+  do
+    sunvox.deinit()
+    check("LV03: init with raw flags OFFLINE", sunvox.init{ flags = { "OFFLINE", "NO_DEBUG_OUTPUT" } } == true)
+    local p = genProject()
+    p:note("G", "C4", 1, 5)
+    local buf = sunvox.render(4800)
+    local isFloat = ffi.istype("float[?]", buf)
+    local back = 0
+    if isFloat then for i = 4800, 9599 do if buf[i] ~= 0 then back = back + 1 end end end
+    check("LV03: render returns float samples with sound through the end of the block", isFloat and back > 1000,
+      tostring(ffi.typeof(buf)) .. " nonzero back-half " .. back)
+    p:close(); sunvox.deinit()
+    check("LV03: raw OFFLINE bitmask with AUDIO_INT16 keeps int16", sunvox.init{ flags = 2 + 4 } == true)
+    buf = sunvox.render(480)
+    check("LV03: int16 buffer", ffi.istype("int16_t[?]", buf), tostring(ffi.typeof(buf)))
+    sunvox.deinit()
+    check("LV03: USER_AUDIO_CALLBACK alias selects float too", sunvox.init{ flags = { "USER_AUDIO_CALLBACK" } } == true)
+    buf = sunvox.render(480)
+    check("LV03: float buffer for the alias", ffi.istype("float[?]", buf), tostring(ffi.typeof(buf)))
+    sunvox.deinit()
+    rejects("LV03: conflicting formats still rejected", "cannot be combined", sunvox.init,
+      { flags = { "OFFLINE", "AUDIO_INT16", "AUDIO_FLOAT32" } })
+    check("LV03: offline=true still float", sunvox.init{ offline = true } == true)
+    check("LV03: float after reinit", ffi.istype("float[?]", sunvox.render(64)))
+  end
+
+  section("R5 LV06: refused releases stay owed; partial actions are not replayed")
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local refuse, attempts = true, 0
+    local real = sunvox.raw()
+    sunvox._swapNative(proxy({ sv_send_event = function(slot, track, note, ...)
+      if note == 128 then attempts = attempts + 1; if refuse then return -1 end end
+      return real.sv_send_event(slot, track, note, ...)
+    end }))
+    c:at(0, { module = "Click", note = "C5", vel = 1, track = 4, duration = 0.05 })
+    for _ = 1, 4 do c:update(0.02); sunvox.render(882) end
+    local heldAfterRefusal = p._tracks[4] ~= nil
+    refuse = false
+    for _ = 1, 4 do c:update(0.02); sunvox.render(882) end
+    sunvox._swapNative(real)
+    check("LV06: a refused automatic note-off is retried and the note ends", heldAfterRefusal and p._tracks[4] == nil,
+      ("held after refusal %s, held later %s, attempts %d"):format(tostring(heldAfterRefusal), tostring(p._tracks[4] ~= nil), attempts))
+    c:stop(); p:close()
+  end
+  do
+    local p = clickProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    c:at(0, { module = "Click", note = "C5", vel = 1, track = 4, duration = 0.5 })
+    for _ = 1, 3 do c:update(0.02); sunvox.render(882) end
+    local real = sunvox.raw()
+    local attempts = 0
+    sunvox._swapNative(proxy({ sv_send_event = function(slot, track, note, ...)
+      if note == 128 then attempts = attempts + 1; if attempts == 1 then return -1 end end
+      return real.sv_send_event(slot, track, note, ...)
+    end }))
+    local ok = c:stop()
+    c:update(0.02)
+    sunvox._swapNative(real)
+    check("LV06: a refused stop release is retried on the next update while stopped", ok == nil and attempts >= 2 and p._tracks[4] == nil,
+      ("stop %s, attempts %d, held %s"):format(tostring(ok), attempts, tostring(p._tracks[4] ~= nil)))
+    p:close()
+  end
+  do
+    local p = genProject()
+    local c = clockMod.new(p, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local calls = 0
+    local real = sunvox.raw()
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function() error("ctl boom") end }))
+    c:at(0, { module = "G", note = "C5", vel = 1, track = 4, duration = 0.5, fn = function() calls = calls + 1 end,
+      ctl = "Volume", value = 100 })
+    local okCall = pcall(c.update, c, 0.02)
+    sunvox._swapNative(real)
+    c:update(0.02)
+    check("LV06: a throwing controller write after fn and note does not replay the callback", calls == 1, calls .. " calls, first update ok " .. tostring(okCall))
+    c:stop()
+    check("LV06: the note that started still gets released", p._tracks[4] == nil, tostring(p._tracks[4] ~= nil))
+    p:close()
+  end
+
+  section("R5 LV07: full track pool chord stealing")
+  do
+    local p = genProject()
+    p.trackFirst, p.trackLast = 8, 10
+    p:note("G", "C4", 1); p:note("G", "D4", 1); p:note("G", "E4", 1)
+    local tracks = music.playChord(p, "G", { "C5", "E5", "G5" })
+    local set = {}
+    for _, t in ipairs(tracks) do set[t] = true end
+    local n = 0; for _ in pairs(set) do n = n + 1 end
+    check("LV07: three chord notes on a full pool take three distinct tracks", n == 3, table.concat(tracks, ","))
+    p:close()
+  end
+
+  section("R5 LV15: failed pulses and instant ramps")
+  do
+    local p = genProject()
+    sunvox.render(64)
+    local before = p:getCtl("G", "Volume", 1)
+    local real = sunvox.raw()
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function() return -1 end }))
+    p:ctlPulse("G", "Volume", 20000, 0.05, 0.05)
+    local reported = false
+    for _ = 1, 20 do
+      local ok = p:update(0.02)
+      if not ok then reported = true end
+    end
+    local done = 0
+    local r, rerr = p:ctlRamp("G", "Volume", 1000, 0, nil, { onDone = function() done = done + 1 end })
+    sunvox._swapNative(real)
+    local sb = p:setBase("G", "Volume", 4096, 1)
+    sunvox.render(512)
+    local rb = p:getCtl("G", "Volume", 1)
+    check("LV15: the retry cap reports the failed pulse", reported)
+    check("LV15: setBase after a failed pulse writes the controller", sb == 4096 and math.abs(rb - 4096) <= 1,
+      ("setBase %s, readback %s, before %s"):format(tostring(sb), tostring(rb), tostring(before)))
+    check("LV15: a refused zero-duration ramp returns nil, err and does not call onDone", r == nil and rerr ~= nil and done == 0,
+      tostring(rerr) .. " done " .. done)
+    p:close()
+  end
+  do
+    local p = genProject()
+    p:ctlRamp("G", "Volume", 30000, 1.0)
+    p:update(0.1)
+    local real = sunvox.raw()
+    sunvox._swapNative(proxy({ sv_set_module_ctl_value = function() return -1 end }))
+    local r = p:ctl("G", "Volume", 100)
+    sunvox._swapNative(real)
+    check("LV15: a refused direct write leaves the running ramp", r == nil and p:isRamping("G", "Volume"))
+    p:close()
+  end
+
+  section("R5 LV16: units dB fallback and enum readback")
+  do
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "Amp", type = "Amplifier" }, { name = "G", type = "Generator" } },
+      routes = { { "G", "Amp" }, { "Amp", "Output" } } })
+    local ok, err = pcall(units.rampCtl, p, "Amp", "Volume", -math.huge, 0.2, "db", "db")
+    check("LV16: a dB ramp to silence falls back to linear without error", ok, tostring(err))
+    p:update(0.3)
+    ok, err = pcall(units.rampCtl, p, "Amp", "Volume", 0, 0.2, "db", "real")
+    check("LV16: a dB ramp from silence falls back to linear without error", ok, tostring(err))
+    p:ctl("G", "Waveform", 3)
+    sunvox.render(512)
+    local native = p:getCtl("G", "Waveform", 0)
+    local u = units.getCtl(p, "G", "Waveform", "real")
+    check("LV16: enum readback through units keeps the discrete index", native == 3 and u == 3, ("native %s, units %s"):format(native, u))
+    p:close()
+  end
+
+  section("R5 LV19: output constructor failure and stale sessions")
+  do
+    sunvox.deinit()
+    local o, err = output.new{}
+    check("LV19: failed construction leaves no engine started", o == nil and not sunvox.isInitialized(), tostring(err))
+    sunvox.init{ offline = true, freq = 48000 }
+    local function fakeSoundData(n) local mem = ffi.new("int16_t[?]", n * 2); return { mem = mem, getFFIPointer = function() return mem end } end
+    local src = { getFreeBufferCount = function() return 0 end, queue = function() return true end, play = function() end,
+      pause = function() end, stop = function() end, isPlaying = function() return false end }
+    local o1 = assert(output.new{ _source = src, _newSoundData = fakeSoundData })
+    sunvox.deinit()
+    sunvox.init{ offline = true, freq = 44100 }
+    local n, e = o1:update()
+    check("LV19: an output from an earlier session refuses to render into a new one", n == nil and tostring(e):find("earlier", 1, true) ~= nil, tostring(e))
+    sunvox.deinit()
+    sunvox.init{ offline = true }
+  end
+
+  section("R5 LV21: required symbols")
+  do
+    local real = sunvox.raw()
+    local names = {}
+    for _, f in ipairs({ "sunvox.lua" }) do
+      local src = love.filesystem.read(f)
+      for name in src:gmatch("%.sv_[%w_]+") do names[name:sub(2)] = true end
+    end
+    for _, f in ipairs(love.filesystem.getDirectoryItems("sunvox")) do
+      local src = love.filesystem.read("sunvox/" .. f) or ""
+      for name in src:gmatch("%.sv_[%w_]+") do names[name:sub(2)] = true end
+    end
+    local bad = {}
+    for name in pairs(names) do
+      local ns = setmetatable({}, { __index = function(_, k) if k == name then return nil end return real[k] end })
+      local ok, msg = sunvox._checkLibrary(ns)
+      if ok or not tostring(msg):find(name, 1, true) then bad[#bad + 1] = name end
+    end
+    local count = 0; for _ in pairs(names) do count = count + 1 end
+    check("LV21: removing any sv_* function the library calls is refused, naming it", #bad == 0 and count >= 70,
+      count .. " symbols; missed: " .. table.concat(bad, ","))
+  end
+
+  section("R5 LV23: closed projects in follow mode and clock lifetime")
+  do
+    local p = sunvox.load("assets/demo.sunvox")
+    local c = clockMod.new(p, { bpm = 120, follow = true })
+    c:start()
+    p:close()
+    local ok, err = c:update(0.02)
+    check("LV23: follow clock on a closed project returns nil, err instead of throwing", ok == nil and tostring(err):find("closed", 1, true) ~= nil,
+      tostring(err))
+  end
+  do
+    local wp, wc
+    do
+      local p = clickProject()
+      local c = clockMod.new(p, { bpm = 120 })
+      c:start()
+      c:update(0.02); sunvox.render(882)
+      p:close()
+      wp, wc = setmetatable({ p }, { __mode = "v" }), setmetatable({ c }, { __mode = "v" })
+    end
+    for _ = 1, 3 do collectgarbage(); sunvox.render(882); collectgarbage() end
+    check("LV23: a closed project and its dropped clock are collected", wp[1] == nil and wc[1] == nil,
+      ("project retained %s, clock retained %s"):format(tostring(wp[1] ~= nil), tostring(wc[1] ~= nil)))
+  end
+
+  section("R5 C02: sized buffers at the FFI boundary")
+  do
+    local arr = ffi.new("float[?]", 128)
+    rejects("C02: audioCallback rejects a raw float pointer", "sized", sunvox.audioCallback, ffi.cast("float*", arr), 64)
+    rejects("C02: audioCallback rejects a too-small array", "bytes", sunvox.audioCallback, ffi.new("float[?]", 8), 64)
+    rejects("C02: audioCallback rejects an int16 array in a float session", "sized", sunvox.audioCallback, ffi.new("int16_t[?]", 128), 64)
+    local ok = pcall(sunvox.audioCallback, arr, 64)
+    check("C02: audioCallback accepts a sized float array", ok)
+    local p = genProject()
+    rejects("C02: scope rejects a raw int16 pointer", "buf", function() return p:scope("G", 64, 0, ffi.cast("int16_t*", ffi.new("int16_t[128]"))) end)
+    local ok2 = pcall(p.scope, p, "G", 64, 0, ffi.new("int16_t[64]"))
+    check("C02: scope accepts a sized int16 array", ok2)
+    local r = sunvox.render(100)
+    check("C02: internal render slices still work", r ~= nil)
+    p:close()
+  end
+  sunvox.setAudioTimeSource(nil)
 end
 
 return T
