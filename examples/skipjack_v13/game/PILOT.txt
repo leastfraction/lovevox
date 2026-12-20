@@ -1,0 +1,135 @@
+SKIPJACK   /   PIRATE RADIO                                           1.0
+Flight manual
+
+A cat stole a flying fish from a naval research station. Now the two
+of you run a radio trawler. The Null Fleet has taken every instrument
+off the air. Get the band back, one transmitter at a time.
+
+
+FIRST FLIGHT
+
+Windows x64   Extract the entire folder and run Skipjack.exe.
+LÖVE          Open Skipjack.love in LÖVE 11.5 with LuaJIT.
+Source        Run "love game" from the source directory.
+
+Leave the dial at 98.4 FM for the first run. Press Enter to choose New
+Broadcast and Enter again to launch. To see someone else do it, press
+Tab at the title. The demo pilot uses ordinary flight controls.
+
+Fly right. Pull up a little, then release. Watch the dotted arc. When
+the brackets appear around the first pink mast, tap X. Your charge keeps
+some forward momentum and falls to the water. Dive past the first mast.
+The second one hangs underwater. Stay deep, line up from below, tap X
+again and watch the charge rise. You should now hear bass and bells.
+
+Flip every pink mast to cyan to finish a stage. A twin mast counts as
+two transmitters. The sea wraps around, so another pass is always an
+option. Stage five has a further surprise.
+
+
+CONTROLS
+
+                        Keyboard                 Gamepad
+  Launch / confirm      Enter, Space or Z        A
+  Pitch up or down      Up / Down or W / S       D-pad or left stick
+  Turn left or right    Left / Right or A / D    D-pad or left stick
+  Fire cannon           Hold Space or Z          Hold A
+  Release charge        Tap X or B               B
+  Boost                 Hold Shift               Right bumper
+  Recall / cancel       H                        Y
+  Pause                 Esc or P                 Start
+  Back in menus         Esc                      B
+
+  Tab        Watch an unsaved demo from the title
+  F4         Switch between illustrated and four-colour CGA modes
+  F7         Export an editable song from the Mixing Desk
+  F8         Start or stop a stereo WAV recording in any mode
+  F9         Open the folder containing saves and recordings
+  F11        Toggle desktop fullscreen
+  M          Mute the speakers, including menu sounds
+
+Flight is automatic once you launch. Release the vertical controls to
+level out. The trawler services you when you recall with H. Flying past
+it is safe. H can be cancelled, and enemy fire can still hit on the way
+home. Empty fuel triggers an automatic recall. An empty gun doesn't.
+
+The radar shows the whole loop. White marks your position, cyan marks
+home and restored stations, pink marks enemy stations and patrols, and
+gold marks records. The two short cyan ticks bound your view. The small
+pink arrow near the screen edge points toward a remaining target.
+
+
+TRICKS
+
+* The cannon has a little aim assistance. Your shots and normal enemy
+  fire stop at the surface. Charges only hit on the side you fired from.
+  A mast pays 750 points by charge and 500 by cannon.
+* Cross at speed with PULSE ready. The pressure wave turns nearby enemy
+  shots back on their owners, stuns patrols and destroys mines. The
+  pulse needs 1.1 seconds to recharge. Cross when the meter flashes gold
+  for six gun rounds. This also works on a white flash in CGA mode.
+* Each spinning 45 gives 250 points, one hull point, one charge and
+  eighteen rounds, up to capacity. Collect all three for an extra life.
+  Grab them before the final mast if you want the S rank. It takes
+  all three discs, no crashes and no more than one hit.
+* Red hunters can cross the water. The reef damages the hull. Take a
+  shallow angle when hunting a record just above the seabed.
+* Refits last through the current five-stage circuit. You gain one spare
+  fish between stages, up to nine. Continue restores the start of the
+  current stage. A new broadcast asks before replacing that checkpoint.
+* On the victory screen, Enter finishes the run. X starts a harder
+  encore with your score, a new frequency, fresh refit choices and at
+  most three lives. The extra opposition increases for four circuits.
+* Options has Cruise, Pirate and Ace. Changes apply to the next new
+  broadcast. Each mode has a separate local high score. Integer Scale
+  keeps pixels square at whole-number zooms on awkward screen sizes.
+
+
+THE MIXING DESK
+
+Left and right tune 88.0 through 107.9 FM in 0.1 MHz steps. Each of the
+200 fictional frequencies seeds the charts, enemy placement, refit offers
+and musical variations. Up and down select the five stage themes.
+
+  1 Bass     2 Bells     3 Lead     4 Snare     5 Chords     6 Arp
+  Z toggles the underwater filter. X toggles the damage arrangement.
+
+The six keys switch parts. The pulse, hats and carrier keep playing.
+Use F7 here to save an eight-bar .sunvox tracker project and a multitrack
+.mid file with your selected parts. They start at bar one and reflect
+the current tempo. SunVox retains the instrument graph and the filter
+setting at export. Tracker timing is quantized. MIDI uses generic program
+numbers and drum mappings. Use SunVox to hear the original synth voices.
+ F9 opens the save folder.
+
+For the exact live performance, use F8. The recorder writes 48 kHz,
+16-bit stereo WAV including effects, with a 30-minute limit per take.
+M silences monitoring. Recording continues. To record just the music,
+set Effects to zero in Options first. Stop the take before closing or
+quit normally so the WAV header can be finalized.
+
+Save folder identity    skipjack-radio
+Profile                 skipper-1.ini
+
+If the operating system declines to open the folder with F9, check
+%APPDATA% on Windows or ~/.local/share on Linux. Depending on how LÖVE
+was launched, look under LOVE or love as well. On macOS, check Library
+inside your home directory, then Application Support and LOVE.
+
+If the game reports RADIO OFFLINE, check that the native library matches
+your LÖVE build and the whole package was extracted. Music, recording and
+score export require SunVox. The flight model can continue without audio.
+
+
+CREDITS
+
+Built with LÖVE 11.5 and Jason Donnelly's lovevox.
+https://love2d.org/
+https://github.com/leastfraction/lovevox
+
+Powered by SunVox (modular synth & tracker)
+Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+
+The lovevox MIT notice and the complete accompanying SunVox licence texts
+are included. The Windows distribution also includes the LÖVE runtime
+licences. See DESIGN.md for historical references and design notes.
