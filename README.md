@@ -479,6 +479,52 @@ Queries: `getRenderTime()` (seconds rendered), `getPlaybackTime()` (estimated ti
 
 Example: `love examples/love_output` (LÖVE output).
 
+### Macros (D1)
+
+`sunvox/macros.lua`, loaded with `require("sunvox.macros")`. World dials: named macros (0..1 by default, or any `min`..`max`) that drive many targets at once: SunVox controllers, LÖVE shader uniforms, Lua callbacks, and other macros.
+
+```lua
+local macros = require("sunvox.macros")
+local m = macros.new{ clock = clock }          -- clock is optional, for tempo-synced LFOs; rng = stream is optional too
+
+m:add("tension", { smooth = 0.15 })            -- min 0, max 1, value min, smooth 0 (seconds)
+m:map("tension", { proj = proj, module = "Filter", ctl = "Freq", unit = "hz", from = 250, to = 7000, curve = "exp" })
+m:map("tension", { shader = shader, uniform = "tension" })
+m:map("tension", function(v, name) print(name, v) end)
+
+m:set("tension", 0.8)                         -- target; glides when smooth > 0 (set(name, v, 0) snaps)
+m:set("tension", 0.2, 1.5, "smooth")          -- ramp over 1.5 s
+
+local wobble = m:lfo("wobble", { target = "drift", sync = "bar", depth = 0.12 })
+local swell = m:env("swell", { target = "tension", attack = 0.4, decay = 1.6 })
+swell:trigger()
+
+function love.update(dt)
+  clock:update(dt); sunvox.update(dt)
+  m:update(dt)                                -- after sunvox.update
+end
+```
+
+Dials: `set(name, v)` sets the target and snaps when `smooth` is 0, otherwise the base glides toward it (exponential, time constant `smooth` seconds). `set(name, v, 0)` snaps now. `set(name, v, seconds, curve)` ramps from the current base. Values are clamped to `min`..`max`. `get(name)` is the effective value (base plus modulators aimed at the macro, clamped), `getBase(name)` the base before modulators, `getTarget(name)` the target, `getNames()` the names in add order.
+
+Targets: `map(name, target)` returns a handle with `remove()`, `getValue()` and `refresh()`. Mapping fields: `from` (0), `to` (1), `curve` (a `sunvox.curves` name, a function, or `"exp"` for a geometric sweep, which needs `from` > 0 and `to` > 0), and `range = { low, high }` (the part of the source's 0..1 position that drives the target; outside it the value is clamped). The source position is mapped through the curve, then to `from`..`to`.
+
+- SunVox controller: `{ proj, module, ctl, unit, via }`. `unit` defaults to `"pct"` (0..100 across the controller's range); also `real`, `display`, `hz`, `db`, `semitones` where `sunvox.units` supports them. Give `from` and `to` in that unit. The output is clamped to the controller's range before writing, so modulation never raises an out-of-range error. Writes go through `proj:setBase` by default, so a `ctlPulse` in flight keeps its swell and returns to the latest macro value; `via = "ctl"` writes with `proj:ctl` instead (and cancels ramps and pulses on that controller). A macro overrides snapshot morphs and ramps on controllers it owns.
+- Shader uniform: `{ shader, uniform }`, written with `shader:send(uniform, value)`.
+- Callback: a function `fn(value, name)`, or `{ fn = fn }`.
+- Macro chain: `{ macro = otherName }`. It drives the other macro's target from this macro's target value. A chain that would make a cycle is an error.
+
+A target is written only when its output changed since its last write.
+
+Modulators: `lfo(name, opts)` and `env(name, opts)`. `target` is a macro name, or a direct target table or function (controller, shader, callback), mapped as above.
+
+- LFO output is `offset + wave * depth`. Waves: `sine`, `triangle`, `saw`, `square`, `random` (sample-and-hold, one new value per cycle, from `opts.rng`, the `rng` of `macros.new`, or `math.random`). `rate` is in Hz (1), or `sync` gives one cycle per subdivision (`"bar"`, `"beat"`, `"line"`, `"1/4"`, `"1/8"`, `"1/16"` or beats) from the clock's beat. `bipolar` (true) gives a wave of -1..1, false gives 0..1. `phase` is in cycles. On a macro, `mode = "add"` (default) adds the output to the base; `"mul"` scales the base by 1 + output. For a direct target, the position is `(out + 1) / 2` when bipolar and `out` when unipolar. Handle: `getValue`, `setRate`, `setSync`, `setDepth`, `setEnabled`, `isEnabled`, `reset`, `remove`.
+- Envelope: `attack` (0.01 s), `decay` (0), `sustain` (1 when decay is 0, else 0), `release` (0.2 s), `curve`, `depth` (1), `mode`. AR: leave out decay and sustain. AD: leave out sustain and give decay; it falls to 0 and ends by itself. ADSR: give sustain. Output is `level * depth`, used directly as the position for a direct target. Handle: `trigger`, `release`, `getValue`, `isActive`, `getStage`, `setEnabled`, `reset`, `remove`.
+
+`update(dt)` returns `true`, or `nil, err` if a SunVox write (for example a closed project) or `shader:send` failed. `getValues()` returns `{ [name] = target }` for scenes and saves; `setValues(t [, seconds [, curve]])` restores them like `set`. An unknown name in `t` is an error and nothing changes; macros missing from `t` keep their values.
+
+Example: `love examples/macro_bench` (Macro bench).
+
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
@@ -486,6 +532,10 @@ Example: `love examples/love_output` (LÖVE output).
 ### LÖVE output (D0)
 
 `examples/love_output` plays a slow generative loop (bass, pad chords and a melody in D dorian) with an offline SunVox engine, `sunvox/clock.lua` and `sunvox/output.lua`. The HUD shows queue depth, latency, render and playback time, underruns, peak level and a scope. Keys: Space pause/resume, L limiter, Up/Down gain, Esc quit. From the repo root: `love examples/love_output`.
+
+### Macro bench (D1)
+
+`examples/macro_bench` plays a slow chord loop on a pad through Filter Pro, Distortion and Reverb. Two world dials, `tension` and `drift`, drive the filter cutoff (Hz, exponential), distortion, reverb wet and resonance, and a LÖVE shader on screen (tint and warp). A tempo-synced LFO wobbles `drift` once per bar, and Space triggers an envelope that swells `tension`. Keys: Left/Right change the selected dial, Tab selects it, Up/Down change drift, drag a slider, Space swell, 1/2 calm and storm scenes over 1.5 s (`setValues`), L toggles the LFO, Esc quit. Add `--offline` without an audio device. From the repo root: `love examples/macro_bench`.
 
 ### Skipjack (example game)
 

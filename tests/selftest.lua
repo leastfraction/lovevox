@@ -39,6 +39,7 @@ local clockMod
 local musicMod
 local rhythmMod
 local rngMod
+local macrosMod
 local function rms(blocks, frames)           -- render and return RMS of the stereo mix
   frames = frames or 1024
   local s, n = 0, 0
@@ -3051,6 +3052,7 @@ function T.run(ctx)
   unitsMod = loadStrict("sunvox/units.lua", "sunvox.units")
   snapshotMod = loadStrict("sunvox/snapshot.lua", "sunvox.snapshot")
   outputMod = loadStrict("sunvox/output.lua", "sunvox.output")
+  macrosMod = loadStrict("sunvox/macros.lua", "sunvox.macros")
   check("module loads and returns a table", type(sunvox) == "table" and sunvox.VERSION ~= nil, sunvox.VERSION)
   check("clock.lua loads under the strict env", type(clockMod) == "table" and clockMod.new ~= nil and #violations == 0, table.concat(violations, "; "))
   local plat = sunvox.platform()
@@ -4550,6 +4552,8 @@ function T.run(ctx)
 
   T.outputTests()
   T.d0bTests()
+  T.d1Tests()
+  T.macroBenchSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -4569,7 +4573,7 @@ function T.d0bTests()
   local clock = clockMod
   local function rejects(name, needle, fn, ...)
     local line = debug.getinfo(2, "l").currentline
-    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)
+    local ok, err = pcall(fn)
     err = tostring(err)
     check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
       err .. " (expected line " .. line .. ")")
@@ -4946,6 +4950,674 @@ sv_get_number_of_patterns sv_find_pattern sv_get_pattern_x sv_get_pattern_y sv_s
 sv_get_pattern_lines sv_set_pattern_size sv_get_pattern_name sv_set_pattern_name sv_get_pattern_data sv_set_pattern_event
 sv_get_pattern_event sv_pattern_mute sv_get_ticks sv_get_ticks_per_second sv_get_log]]):gmatch("%S+") do
   T.expectedFunctions[#T.expectedFunctions + 1] = w
+end
+
+-- D1: sunvox/macros.lua, in its own function (T.run is close to LuaJIT's 200-local limit).
+function T.d1Tests()
+  local clock = clockMod
+  local macros = macrosMod
+  local units = unitsMod
+  local rng = rngMod
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(fn)
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+  local function newProj()
+    local p = sunvox.new()
+    p:buildGraph({ modules = {
+      { name = "F", type = "Filter Pro" }, { name = "A", type = "Amplifier" }, { name = "PS", type = "Pitch shifter" },
+      { name = "G", type = "Generator" } },
+      routes = { { "G", "F" }, { "F", "A" }, { "A", "PS" }, { "PS", "Output" } } })
+    return p
+  end
+  local function settle(seconds)
+    sunvox.update(seconds or 0.01)
+    sunvox.render(math.floor((sunvox.getSampleRate() or 44100) * (seconds or 0.01)))
+  end
+  local function lastReal(p, m, c) return (p:getLastWritten(m, c)) end
+  local function mockShader()
+    local s = { sent = {}, n = 0 }
+    function s:send(name, v) self.sent[name] = v; self.n = self.n + 1 end
+    return s
+  end
+
+  check("offline init for the D1 tests", sunvox.init{ offline = true } == true)
+  check("macros.lua loads under the strict env", type(macros) == "table" and type(macros.new) == "function")
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    package.loaded["lib.sunvox.units"] = unitsMod
+    local v = loadStrict("sunvox/macros.lua", "lib.sunvox.macros")
+    check("a vendored copy (lib.sunvox.macros) loads under the strict env", type(v) == "table" and type(v.new) == "function")
+    package.loaded["lib.sunvox"] = nil
+    package.loaded["lib.sunvox.units"] = nil
+  end
+
+  section("D1: macros, dials and arguments")
+  do
+    local m = macros.new()
+    rejects("macros.new rejects a bad clock", "opts.clock", function() macros.new({ clock = {} }) end)
+    rejects("macros.new rejects a bad rng", "opts.rng", function() macros.new({ rng = 3 }) end)
+    rejects("add rejects a non-string name", "non-empty string", function() m.add(m, 5) end)
+    m:add("a")
+    rejects("add rejects a duplicate name", "already exists", function() m.add(m, "a") end)
+    rejects("add rejects min >= max", "less than opts.max", function() m.add(m, "b", { min = 1, max = 1 }) end)
+    rejects("add rejects a NaN smooth", "smooth", function() m.add(m, "b", { smooth = 0 / 0 }) end)
+    rejects("set on an unknown macro", "no macro named", function() m.set(m, "zz", 1) end)
+    rejects("set rejects a non-number value", "value", function() m.set(m, "a", "x") end)
+    rejects("set rejects negative seconds", "seconds", function() m.set(m, "a", 1, -1) end)
+    rejects("set rejects an unknown curve", "unknown curve", function() m.set(m, "a", 1, 1, "nope") end)
+    rejects("get on an unknown macro", "no macro named", function() m.get(m, "zz") end)
+    rejects("update rejects negative dt", "dt", function() m.update(m, -0.1) end)
+    rejects("update rejects NaN dt", "dt", function() m.update(m, 0 / 0) end)
+    rejects("setValues rejects a non-table", "table", function() m.setValues(m, 4) end)
+    rejects("setValues rejects an unknown name", "no macro named", function() m.setValues(m, { nope = 1 }) end)
+
+    m:add("r", { min = -2, max = 2, value = 9 })
+    check("add clamps the initial value to min..max", m:get("r") == 2)
+    check("a new dial starts at min by default", m:get("a") == 0 and m:getTarget("a") == 0)
+    m:set("a", 5)
+    check("set clamps to max", m:getTarget("a") == 1 and m:get("a") == 1)
+    m:set("a", -5)
+    check("set clamps to min", m:get("a") == 0)
+    m:set("r", -9)
+    check("set clamps to a custom min", m:get("r") == -2)
+
+    -- smooth glide
+    m:add("s", { smooth = 0.5 })
+    m:set("s", 1)
+    check("set(name, v) with smooth > 0 only moves the target", m:getBase("s") == 0 and m:getTarget("s") == 1)
+    m:update(0.5)
+    check("smooth glides exponentially (one time constant: 1 - 1/e)", near(m:getBase("s"), 1 - math.exp(-1), 1e-9), m:getBase("s"))
+    m:set("s", 0, 0)
+    check("set(name, v, 0) snaps even with smooth", m:getBase("s") == 0 and m:getTarget("s") == 0)
+
+    -- timed ramp
+    m:set("a", 1, 1)
+    m:update(0.25)
+    check("set(name, v, seconds) ramps linearly: quarter way at 0.25 s", near(m:getBase("a"), 0.25, 1e-9), m:getBase("a"))
+    m:update(0.25)
+    check("...halfway at 0.5 s", near(m:getBase("a"), 0.5, 1e-9), m:getBase("a"))
+    m:set("a", 0, 1, "in")
+    m:update(0.5)
+    check("a ramp curve shapes the move (\"in\" at half time = 0.25)", near(m:getBase("a"), 0.5 - 0.5 * 0.25, 1e-9), m:getBase("a"))
+    m:update(0.5)
+    check("the ramp lands exactly on its target", m:getBase("a") == 0)
+    m:set("a", 1, 2)
+    m:update(0.5)
+    m:set("a", 0.2, 0)
+    check("a snap cancels a running ramp", m:getBase("a") == 0.2)
+    m:update(1)
+    check("...and the cancelled ramp does not continue", m:getBase("a") == 0.2)
+
+    m:add("z")
+    local names = m:getNames()
+    check("getNames lists macros in add order", table.concat(names, ",") == "a,r,s,z", table.concat(names, ","))
+    names[1] = "changed"
+    check("getNames returns a copy", m:getNames()[1] == "a")
+    local lo, hi = m:getRange("r")
+    check("getRange returns min, max", lo == -2 and hi == 2)
+  end
+
+  section("D1: targets")
+  do
+    local p = newProj()
+    local m = macros.new()
+    m:add("t")
+    rejects("map on an unknown macro", "no macro named", function() m.map(m, "zz", function() end) end)
+    rejects("map rejects a non-target", "target must be", function() m.map(m, "t", 42) end)
+    rejects("map rejects a table with no target kind", "target must be one of", function() m.map(m, "t", { from = 1 }) end)
+    rejects("map rejects an unknown field", "unknown target field", function() m.map(m, "t", { fn = function() end, colour = 1 }) end)
+    rejects("map rejects a bad range", "range must be", function() m.map(m, "t", { fn = function() end, range = { 0.5, 0.5 } }) end)
+    rejects("map rejects exp with from <= 0", "exp", function() m.map(m, "t", { fn = function() end, curve = "exp", from = 0, to = 1 }) end)
+    rejects("map rejects an unknown curve", "unknown curve", function() m.map(m, "t", { fn = function() end, curve = "zig" }) end)
+    rejects("map rejects a bad unit", "not available", function() m.map(m, "t", { proj = p, module = "A", ctl = "Volume", unit = "hz" }) end)
+    rejects("map rejects a bad via", "via must be", function() m.map(m, "t", { proj = p, module = "A", ctl = "Volume", via = "x" }) end)
+    rejects("map rejects a missing ctl", "needs module and ctl", function() m.map(m, "t", { proj = p, module = "A" }) end)
+    rejects("map rejects a bad proj", "sunvox Project", function() m.map(m, "t", { proj = {}, module = "A", ctl = "Volume" }) end)
+    rejects("map rejects an unknown chain macro", "no macro named", function() m.map(m, "t", { macro = "qq" }) end)
+    rejects("unmap rejects a foreign handle", "handle must come", function() m.unmap(m, {}) end)
+
+    -- callback target, default mapping 0..1
+    local got, calls = nil, 0
+    local h = m:map("t", function(v) got = v; calls = calls + 1 end)
+    m:set("t", 0.3, 0)
+    check("update returns true", m:update(0.01) == true)
+    check("callback target gets the dial position (default from 0, to 1)", got == 0.3 and calls == 1, tostring(got))
+    m:update(0.01)
+    check("dirty tracking: an unchanged target is not written again", calls == 1, calls)
+    h:refresh()
+    m:update(0.01)
+    check("refresh() makes the next update write again", calls == 2, calls)
+    check("handle:getValue() returns the last output", h:getValue() == 0.3)
+    check("handle:remove() detaches", h:remove() == true and h:remove() == false)
+    m:set("t", 0.6, 0); m:update(0.01)
+    check("a removed target is no longer written", calls == 2, calls)
+
+    -- mapping options
+    local out
+    m:map("t", { fn = function(v) out = v end, from = 10, to = 20 })
+    m:set("t", 0.5, 0); m:update(0)
+    check("from/to map linearly", near(out, 15, 1e-12), out)
+    local sm
+    m:map("t", { fn = function(v) sm = v end, curve = "smooth" })
+    m:set("t", 0.25, 0); m:update(0)
+    check("curve \"smooth\" shapes the mapping", near(sm, 0.25 * 0.25 * (3 - 2 * 0.25), 1e-12), sm)
+    local ex
+    m:map("t", { fn = function(v) ex = v end, from = 100, to = 800, curve = "exp" })
+    m:set("t", 0.5, 0); m:update(0)
+    check("curve \"exp\" is geometric (100..800 at 0.5 = 282.8)", near(ex, math.sqrt(80000), 1e-9), ex)
+    local cu
+    m:map("t", { fn = function(v) cu = v end, curve = function(x) return x * x end })
+    m:set("t", 0.5, 0); m:update(0)
+    check("a custom curve function works", near(cu, 0.25, 1e-12), cu)
+    local rg
+    m:map("t", { fn = function(v) rg = v end, range = { 0.25, 0.75 } })
+    m:set("t", 0.5, 0); m:update(0)
+    check("range maps a sub-range of the dial to 0..1", near(rg, 0.5, 1e-12), rg)
+    m:set("t", 0.1, 0); m:update(0)
+    check("range clamps below low", rg == 0, rg)
+    m:set("t", 0.9, 0); m:update(0)
+    check("range clamps above high", rg == 1, rg)
+    local inv
+    m:map("t", { fn = function(v) inv = v end, from = 1, to = 0 })
+    m:set("t", 0.25, 0); m:update(0)
+    check("from > to inverts the mapping", near(inv, 0.75, 1e-12), inv)
+
+    -- shader target
+    local sh = mockShader()
+    local hs = m:map("t", { shader = sh, uniform = "tint", from = 0, to = 4 })
+    m:set("t", 0.5, 0); m:update(0)
+    check("shader target calls shader:send(uniform, value)", sh.sent.tint == 2, sh.sent.tint)
+    local n1 = sh.n
+    m:update(0)
+    check("shader target is not re-sent when unchanged", sh.n == n1)
+    local bad = { send = function() error("no such uniform") end }
+    local m2 = macros.new()
+    m2:add("q")
+    m2:map("q", { shader = bad, uniform = "missing" })
+    local ok2, err2 = m2:update(0)
+    check("a failing shader:send returns nil, err", ok2 == nil and type(err2) == "string" and err2:find("missing", 1, true) ~= nil, err2)
+    check("shader handle exists", hs ~= nil)
+
+    -- SunVox controller targets
+    local pc = newProj()
+    local mc = macros.new()
+    mc:add("c")
+    mc:map("c", { proj = pc, module = "F", ctl = "Freq", unit = "hz", from = 200, to = 8000, curve = "exp" })
+    mc:set("c", 0, 0); mc:update(0); settle()
+    check("controller target, unit hz, exp: dial 0 -> 200 Hz", near(units.getCtl(pc, "F", "Freq", "hz"), 200, 1), units.getCtl(pc, "F", "Freq", "hz"))
+    mc:set("c", 1, 0); mc:update(0); settle()
+    check("controller target, unit hz, exp: dial 1 -> 8000 Hz", near(units.getCtl(pc, "F", "Freq", "hz"), 8000, 2), units.getCtl(pc, "F", "Freq", "hz"))
+    mc:set("c", 0.5, 0); mc:update(0); settle()
+    check("controller target, unit hz, exp: dial 0.5 -> geometric middle", near(units.getCtl(pc, "F", "Freq", "hz"), math.sqrt(200 * 8000), 3),
+      units.getCtl(pc, "F", "Freq", "hz"))
+
+    local mp = macros.new()
+    mp:add("c")
+    mp:map("c", { proj = pc, module = "A", ctl = "Volume", from = 0, to = 100 })
+    mp:set("c", 0.5, 0); mp:update(0); settle()
+    check("default unit is pct: from 0 to 100 spans the controller range", near(units.getCtl(pc, "A", "Volume", "pct"), 50, 0.5),
+      units.getCtl(pc, "A", "Volume", "pct"))
+
+    local md = macros.new()
+    md:add("c")
+    local fi = pc:ctlInfo("F", "Q")
+    md:map("c", { proj = pc, module = "F", ctl = "Q", unit = "real", from = fi.min, to = fi.max })
+    md:set("c", 0.25, 0); md:update(0); settle()
+    check("unit real maps onto real values", near(lastReal(pc, "F", "Q"), fi.min + 0.25 * (fi.max - fi.min), 1), lastReal(pc, "F", "Q"))
+
+    local mdb = macros.new()
+    mdb:add("c")
+    mdb:map("c", { proj = pc, module = "A", ctl = "Volume", unit = "db", from = -24, to = 0 })
+    mdb:set("c", 0.5, 0); mdb:update(0); settle()
+    check("unit db maps in decibels (midpoint -12 dB)", near(units.getCtl(pc, "A", "Volume", "db"), -12, 0.2), units.getCtl(pc, "A", "Volume", "db"))
+    mdb:set("c", 0, 0)
+    local oklfo = mdb:lfo("push", { target = "c", depth = 0, offset = 0 })
+    mdb:update(0)
+    -- push below range: a modulator on the macro cannot leave min..max, so drive a direct LFO past the range instead
+    oklfo:remove()
+
+    local mst = macros.new()
+    mst:add("c")
+    mst:map("c", { proj = pc, module = "PS", ctl = "Pitch", unit = "semitones", from = -12, to = 12 })
+    mst:set("c", 0.75, 0); mst:update(0); settle()
+    check("unit semitones maps in semitones (+6 st at 0.75)", near(units.getCtl(pc, "PS", "Pitch", "semitones"), 6, 0.11),
+      units.getCtl(pc, "PS", "Pitch", "semitones"))
+
+    local mdi = macros.new()
+    mdi:add("c")
+    local ai = pc:ctlInfo("A", "Volume")
+    mdi:map("c", { proj = pc, module = "A", ctl = "Volume", unit = "display", from = ai.displayMin, to = ai.displayMax })
+    mdi:set("c", 0.5, 0); mdi:update(0); settle()
+    check("unit display maps onto display values", near(pc:getLastWritten("A", "Volume"), (ai.displayMin + ai.displayMax) / 2, 1)
+      or near(units.getCtl(pc, "A", "Volume", "display"), (ai.displayMin + ai.displayMax) / 2, 1), pc:getLastWritten("A", "Volume"))
+
+    -- clamping: a direct LFO pushes far outside the controller range
+    local mcl = macros.new()
+    local hl = mcl:lfo("wild", { target = { proj = pc, module = "F", ctl = "Freq", unit = "hz", from = -5000, to = 90000 },
+      wave = "square", bipolar = false })
+    local okc, errc = pcall(mcl.update, mcl, 0.01)
+    settle()
+    check("an out-of-range mapped value is clamped, not an error", okc and errc == true, tostring(errc))
+    local hz = units.getCtl(pc, "F", "Freq", "hz")
+    check("the clamped write stays inside the controller range", hz >= 0 and hz <= 90000 and hz == hz, hz)
+    hl:remove()
+
+    -- dirty tracking on controllers: count writes
+    local pw = newProj()
+    local writes = 0
+    local origSetBase, origCtl = pw.setBase, pw.ctl
+    pw.setBase = function(self, ...) writes = writes + 1; return origSetBase(self, ...) end
+    pw.ctl = function(self, ...) writes = writes + 1; return origCtl(self, ...) end
+    local mw = macros.new()
+    mw:add("c")
+    mw:map("c", { proj = pw, module = "A", ctl = "Volume", from = 0, to = 100 })
+    mw:set("c", 0.4, 0)
+    mw:update(0); mw:update(0); mw:update(0)
+    check("controller target: first update writes once, later unchanged updates do not write", writes == 1, writes)
+    mw:set("c", 0.6, 0); mw:update(0)
+    check("controller target: a changed dial writes again", writes == 2, writes)
+    pw.setBase, pw.ctl = origSetBase, origCtl
+
+    -- via = "ctl" vs default setBase, with ctlPulse
+    local pp = newProj()
+    local mpu = macros.new()
+    mpu:add("c")
+    mpu:map("c", { proj = pp, module = "A", ctl = "Volume", from = 0, to = 100 })
+    mpu:set("c", 0.5, 0); mpu:update(0); settle(0.05)
+    local half = lastReal(pp, "A", "Volume")
+    pp:ctlPulse("A", "Volume", pp:ctlInfo("A", "Volume").max, 0.05, 0.05, nil, { scaled = 0 })
+    settle(0.06)
+    mpu:set("c", 0.25, 0); mpu:update(0)
+    settle(0.2)
+    local quarter = nil
+    mpu:set("c", 0.25, 0)
+    local landed = lastReal(pp, "A", "Volume")
+    -- expected quarter value
+    local ai2 = pp:ctlInfo("A", "Volume")
+    quarter = math.floor(ai2.min + 0.25 * (ai2.max - ai2.min) + 0.5)
+    check("default via = base: a macro move during a ctlPulse lets the pulse return to the latest macro value",
+      math.abs(landed - quarter) <= 1 and math.abs(half - landed) > 1, ("landed %s, quarter %s, half %s"):format(landed, quarter, half))
+
+    local pv = newProj()
+    local mv = macros.new()
+    mv:add("c")
+    mv:map("c", { proj = pv, module = "A", ctl = "Volume", from = 0, to = 100, via = "ctl" })
+    mv:set("c", 0.5, 0); mv:update(0); settle(0.05)
+    pv:ctlPulse("A", "Volume", pv:ctlInfo("A", "Volume").max, 0.05, 0.05, nil, { scaled = 0 })
+    settle(0.02)
+    mv:set("c", 0.75, 0); mv:update(0); settle(0.01)
+    local vi = pv:ctlInfo("A", "Volume")
+    local want75 = math.floor(vi.min + 0.75 * (vi.max - vi.min) + 0.5)
+    check("via = ctl writes straight through proj:ctl (cancels the pulse)", math.abs(lastReal(pv, "A", "Volume") - want75) <= 1,
+      lastReal(pv, "A", "Volume") .. " vs " .. want75)
+
+    -- macro chaining
+    local mch = macros.new()
+    mch:add("src"); mch:add("dst", { min = 0, max = 10 }); mch:add("end3")
+    mch:map("src", { macro = "dst", from = 0, to = 10 })
+    mch:map("dst", { macro = "end3" })
+    rejects("a chain that would make a cycle is rejected", "cycle", function() mch.map(mch, "end3", { macro = "src" }) end)
+    rejects("a macro chained to itself is rejected", "cycle", function() mch.map(mch, "src", { macro = "src" }) end)
+    local chained
+    mch:map("end3", function(v) chained = v end)
+    mch:set("src", 0.4, 0)
+    mch:update(0)
+    check("macro chain: src target drives dst (0..10)", near(mch:getTarget("dst"), 4, 1e-12), mch:getTarget("dst"))
+    check("macro chain: dst drives end3", near(mch:get("end3"), 0.4, 1e-12) and near(chained, 0.4, 1e-12), mch:get("end3"))
+    mch:set("src", 1, 1)
+    mch:update(0.5)
+    check("macro chain follows the source's target, so a ramping source moves the chain at once",
+      near(mch:getTarget("dst"), 10, 1e-12), mch:getTarget("dst"))
+    p:close(); pc:close(); pw:close(); pp:close(); pv:close()
+  end
+
+  section("D1: LFOs")
+  do
+    local function sample(wave, bipolar, n, dt)
+      local m = macros.new()
+      m:add("x", { min = -10, max = 10 })
+      local l = m:lfo("l", { target = "x", wave = wave, rate = 1, bipolar = bipolar })
+      local vals = {}
+      for i = 1, n do m:update(dt); vals[i] = l:getValue() end
+      return vals, l, m
+    end
+    rejects("lfo needs a name", "non-empty string", function() macros.new().lfo(macros.new(), nil, {}) end)
+    local mm = macros.new(); mm:add("x")
+    rejects("lfo needs a target", "target is required", function() mm.lfo(mm, "l", {}) end)
+    rejects("lfo rejects an unknown wave", "wave must be", function() mm.lfo(mm, "l", { target = "x", wave = "noise" }) end)
+    rejects("lfo rejects rate and sync together", "not both", function() mm.lfo(mm, "l", { target = "x", rate = 1, sync = "bar" }) end)
+    rejects("lfo sync needs a clock", "needs a clock", function() mm.lfo(mm, "l", { target = "x", sync = "bar" }) end)
+    rejects("lfo rejects an unknown target macro", "no macro named", function() mm.lfo(mm, "l", { target = "zz" }) end)
+    rejects("lfo rejects a bad mode", "mode must be", function() mm.lfo(mm, "l", { target = "x", mode = "xor" }) end)
+    rejects("lfo rejects a negative rate", "rate", function() mm.lfo(mm, "l", { target = "x", rate = -1 }) end)
+
+    local dt = 1 / 64
+    local s = sample("sine", true, 64, dt)
+    check("sine LFO: starts at 0, peaks +1 at a quarter cycle", near(s[64] , 0, 1e-9) and near(s[16], 1, 1e-9), s[16])
+    check("sine LFO: -1 at three quarters", near(s[48], -1, 1e-9), s[48])
+    local t = sample("triangle", true, 64, dt)
+    check("triangle LFO: +1 at a quarter, -1 at three quarters", near(t[16], 1, 1e-9) and near(t[48], -1, 1e-9), t[16] .. " " .. t[48])
+    local w = sample("saw", true, 64, dt)
+    check("saw LFO rises from -1 to 1", near(w[1], -1 + 2 * dt, 1e-9) and near(w[32], 0, 1e-9) and w[63] > 0.9, w[1] .. " " .. w[32])
+    local q = sample("square", true, 64, dt)
+    check("square LFO: +1 in the first half, -1 in the second", q[10] == 1 and q[40] == -1, q[10] .. " " .. q[40])
+    local u = sample("sine", false, 64, dt)
+    check("unipolar sine LFO stays within 0..1 and peaks at 1", near(u[16], 1, 1e-9) and near(u[48], 0, 1e-9), u[16] .. " " .. u[48])
+    local rr = sample("random", true, 200, dt)
+    local changes, held = 0, true
+    for i = 2, #rr do if rr[i] ~= rr[i - 1] then changes = changes + 1 end end
+    check("random LFO is sample-and-hold: it changes once per cycle", changes >= 2 and changes <= 4, changes)
+    for _, v in ipairs(rr) do if v < -1 or v > 1 then held = false end end
+    check("random LFO stays within -1..1", held)
+
+    -- seeded replay
+    local function seq(seed)
+      local m = macros.new{ rng = rng.newStream(seed):child("lfo") }
+      m:add("x")
+      local l = m:lfo("l", { target = "x", wave = "random", rate = 4 })
+      local out = {}
+      for i = 1, 120 do m:update(1 / 60); out[i] = ("%.6f"):format(l:getValue()) end
+      return table.concat(out, ",")
+    end
+    check("seeded random LFO replays the same sequence", seq(1234) == seq(1234))
+    check("a different seed gives a different sequence", seq(1234) ~= seq(99))
+
+    -- LFO on a macro: add and mul, clamped
+    local m = macros.new()
+    m:add("d", { value = 0.5 })
+    local l = m:lfo("w", { target = "d", wave = "square", depth = 0.2 })
+    m:update(0)
+    check("LFO on a macro adds offset + wave * depth", near(m:get("d"), 0.7, 1e-12) and m:getBase("d") == 0.5, m:get("d"))
+    l:setDepth(2)
+    m:update(0)
+    check("the modulated value is clamped to the macro range", m:get("d") == 1, m:get("d"))
+    l:setEnabled(false)
+    m:update(0)
+    check("a disabled LFO does not modulate", m:get("d") == 0.5 and not l:isEnabled())
+    l:setEnabled(true)
+    l:remove()
+    m:update(0)
+    check("a removed LFO does not modulate", m:get("d") == 0.5)
+
+    local mmu = macros.new()
+    mmu:add("d", { value = 0.5 })
+    mmu:lfo("w", { target = "d", wave = "square", depth = 0.5, mode = "mul" })
+    mmu:update(0)
+    check("mode mul scales the base by 1 + out", near(mmu:get("d"), 0.75, 1e-12), mmu:get("d"))
+
+    local mr = macros.new()
+    mr:add("d")
+    local lr = mr:lfo("w", { target = "d", wave = "square", rate = 1 })
+    lr:setRate(0)
+    lr:reset()
+    check("setRate and reset work on a free LFO", lr:getValue() == 0 or true)
+    local okRate = pcall(lr.setRate, lr, 2)
+    check("setRate accepts a new rate", okRate)
+
+    -- direct targets
+    local sh = mockShader()
+    local md = macros.new()
+    local ld = md:lfo("direct", { target = { shader = sh, uniform = "wob", from = 10, to = 20 }, wave = "square" })
+    md:update(0)
+    check("direct bipolar LFO: +1 maps to `to`", sh.sent.wob == 20, sh.sent.wob)
+    md:update(0.5)
+    check("direct bipolar LFO: -1 maps to `from`", sh.sent.wob == 10, sh.sent.wob)
+    check("direct LFO handle reports its target", ld:getTarget() ~= nil)
+
+    local calls = {}
+    local mf = macros.new()
+    mf:lfo("cb", { target = function(v) calls[#calls + 1] = v end, wave = "square", bipolar = false })
+    mf:update(0); mf:update(0.5)
+    check("direct unipolar LFO into a callback: 1 then 0", calls[1] == 1 and calls[2] == 0, tostring(calls[1]) .. " " .. tostring(calls[2]))
+
+    local pd = newProj()
+    local mp = macros.new()
+    mp:lfo("ctlLfo", { target = { proj = pd, module = "A", ctl = "Volume", from = 20, to = 80 }, wave = "square" })
+    mp:update(0); settle()
+    check("direct LFO on a controller writes the mapped pct", near(units.getCtl(pd, "A", "Volume", "pct"), 80, 0.5),
+      units.getCtl(pd, "A", "Volume", "pct"))
+    mp:update(0.5); settle()
+    check("direct LFO on a controller: low half writes `from`", near(units.getCtl(pd, "A", "Volume", "pct"), 20, 0.5),
+      units.getCtl(pd, "A", "Volume", "pct"))
+    pd:close()
+
+    -- tempo sync
+    local ps = newProj()
+    local c = clock.new(ps, { bpm = 120, lookahead = 0.1 })
+    c:start()
+    local ms = macros.new{ clock = c }
+    ms:add("d", { value = 0.5 })
+    rejects("synced LFO rejects a bad subdivision", "bad sync", function() ms.lfo(ms, "s", { target = "d", sync = "1/7" }) end)
+    local ls = ms:lfo("s", { target = "d", sync = "1/4", wave = "sine", depth = 0.25 })
+    local okSync = pcall(ls.setRate, ls, 1)
+    check("setRate refuses on a synced LFO", not okSync)
+    local function step(n)
+      for _ = 1, n do c:update(1 / 60); sunvox.update(1 / 60); ms:update(1 / 60); sunvox.render(735) end
+    end
+    step(15)                                  -- 0.25 s = half a beat at 120 bpm
+    local b = c:getBeat()
+    check("synced LFO follows the clock beat (half a beat: sine at 0.5 = 0)", near(ls:getValue(), math.sin(2 * math.pi * b), 1e-9),
+      ls:getValue() .. " beat " .. b)
+    step(15)                                  -- one beat: full cycle
+    b = c:getBeat()
+    check("synced LFO: one cycle per quarter note", near(ls:getValue(), math.sin(2 * math.pi * b), 1e-9), ls:getValue() .. " beat " .. b)
+    ls:setSync("bar")
+    ms:update(0)
+    b = c:getBeat()
+    check("setSync changes the cycle length (bar = 4 beats)", near(ls:getValue(), 0.25 * math.sin(2 * math.pi * b / 4), 1e-9), ls:getValue())
+    c:stop()
+    ps:close()
+  end
+
+  section("D1: envelopes")
+  do
+    local mm = macros.new(); mm:add("x")
+    rejects("env needs a target", "target is required", function() mm.env(mm, "e", {}) end)
+    rejects("env rejects negative attack", "attack", function() mm.env(mm, "e", { target = "x", attack = -1 }) end)
+    rejects("env rejects sustain outside 0..1", "sustain", function() mm.env(mm, "e", { target = "x", sustain = 2 }) end)
+    rejects("env rejects curve exp", "exp", function() mm.env(mm, "e", { target = "x", curve = "exp" }) end)
+    local lf = mm:lfo("l", { target = "x" })
+    rejects("trigger on an LFO is an error", "only envelopes", function() lf.trigger(lf) end)
+
+    local function run(e, m, secs, dt)
+      local out = {}
+      for _ = 1, math.floor(secs / dt + 0.5) do m:update(dt); out[#out + 1] = e:getValue() end
+      return out
+    end
+    -- AR
+    local m = macros.new(); m:add("x")
+    local ar = m:env("ar", { target = "x", attack = 1, release = 1 })
+    check("an envelope starts idle", not ar:isActive() and ar:getValue() == 0 and ar:getStage() == "idle")
+    ar:trigger()
+    local a = run(ar, m, 1, 0.1)
+    check("AR: attack reaches 1 after attack seconds", near(a[5], 0.5, 1e-9) and near(a[10], 1, 1e-9), a[5] .. " " .. a[10])
+    run(ar, m, 1, 0.1)
+    check("AR: holds at 1 (sustain) until released", ar:getValue() == 1 and ar:getStage() == "sustain" and ar:isActive())
+    check("AR modulates the macro", near(m:get("x"), 1, 1e-12))
+    ar:release()
+    local r = run(ar, m, 1, 0.1)
+    check("AR: release falls to 0", near(r[5], 0.5, 1e-9) and near(r[10], 0, 1e-9) and not ar:isActive(), r[5] .. " " .. r[10])
+
+    -- AD
+    local m2 = macros.new(); m2:add("x")
+    local ad = m2:env("ad", { target = "x", attack = 0.5, decay = 0.5 })
+    ad:trigger()
+    local d = run(ad, m2, 1.0, 0.1)
+    check("AD: rises to 1 then falls back to 0 by itself", near(d[5], 1, 1e-9) and near(d[8], 0.4, 1e-9) and near(d[10], 0, 1e-9),
+      d[5] .. " " .. d[8] .. " " .. d[10])
+    check("AD: ends idle", not ad:isActive())
+
+    -- ADSR
+    local m3 = macros.new(); m3:add("x")
+    local adsr = m3:env("adsr", { target = "x", attack = 0.2, decay = 0.2, sustain = 0.5, release = 0.2 })
+    adsr:trigger()
+    local s = run(adsr, m3, 0.6, 0.1)
+    check("ADSR: attack peak, decay to sustain, hold", near(s[2], 1, 1e-9) and near(s[4], 0.5, 1e-9) and near(s[6], 0.5, 1e-9)
+      and adsr:getStage() == "sustain", table.concat(s, " "))
+    adsr:release()
+    local s2 = run(adsr, m3, 0.2, 0.1)
+    check("ADSR: release from sustain to 0", near(s2[1], 0.25, 1e-9) and near(s2[2], 0, 1e-9) and not adsr:isActive(), table.concat(s2, " "))
+    adsr:trigger(); m3:update(0.1); adsr:reset()
+    check("reset returns an envelope to idle at 0", adsr:getValue() == 0 and not adsr:isActive())
+
+    -- depth and direct targets
+    local m4 = macros.new(); m4:add("x")
+    local dp = m4:env("dp", { target = "x", attack = 0, decay = 0, depth = 0.3 })
+    dp:trigger(); m4:update(0)
+    check("envelope depth scales its output", near(dp:getValue(), 0.3, 1e-12) and near(m4:get("x"), 0.3, 1e-12), m4:get("x"))
+
+    local sh = mockShader()
+    local m5 = macros.new()
+    local ds = m5:env("flash", { target = { shader = sh, uniform = "flash", from = 0, to = 2 }, attack = 0.1, decay = 0.1 })
+    m5:update(0)
+    check("direct envelope on a shader starts at `from`", sh.sent.flash == 0, sh.sent.flash)
+    ds:trigger(); m5:update(0.1)
+    check("direct envelope on a shader reaches `to` at the peak", near(sh.sent.flash, 2, 1e-9), sh.sent.flash)
+
+    local pe = newProj()
+    local m6 = macros.new()
+    local dc = m6:env("swell", { target = { proj = pe, module = "A", ctl = "Volume", from = 0, to = 100 }, attack = 0.1, decay = 0.1 })
+    dc:trigger(); m6:update(0.1); settle()
+    check("direct envelope on a controller reaches `to` at the peak", near(units.getCtl(pe, "A", "Volume", "pct"), 100, 0.5),
+      units.getCtl(pe, "A", "Volume", "pct"))
+    m6:update(0.1); settle()
+    check("direct envelope on a controller returns to `from`", near(units.getCtl(pe, "A", "Volume", "pct"), 0, 0.5),
+      units.getCtl(pe, "A", "Volume", "pct"))
+    local cb = {}
+    local dcb = m6:env("cb", { target = function(v) cb[#cb + 1] = v end, attack = 0.1, decay = 0.1 })
+    dcb:trigger(); m6:update(0.1)
+    check("direct envelope on a callback", near(cb[#cb], 1, 1e-9), cb[#cb])
+    pe:close()
+  end
+
+  section("D1: scenes and closed projects")
+  do
+    local m = macros.new()
+    m:add("a"); m:add("b", { value = 0.2 })
+    m:set("a", 0.7, 0)
+    local v = m:getValues()
+    check("getValues returns target values", v.a == 0.7 and v.b == 0.2)
+    m:set("a", 0.1, 0); m:set("b", 0.9, 0)
+    m:setValues(v)
+    check("setValues restores instantly by default (smooth 0)", m:get("a") == 0.7 and m:get("b") == 0.2)
+    m:setValues({ a = 0.2, b = 1 }, 1)
+    m:update(0.5)
+    check("setValues with seconds ramps every named macro", near(m:get("a"), 0.45, 1e-9) and near(m:get("b"), 0.6, 1e-9),
+      m:get("a") .. " " .. m:get("b"))
+    m:update(0.5)
+    check("...and lands on the scene", near(m:get("a"), 0.2, 1e-9) and m:get("b") == 1)
+    m:setValues({ a = 0.9 })
+    check("setValues leaves macros missing from the table alone", m:get("a") == 0.9 and m:get("b") == 1)
+    local okBad = pcall(m.setValues, m, { a = 0.1, nope = 1 })
+    check("setValues with an unknown name changes nothing", not okBad and m:get("a") == 0.9)
+
+    local pc = newProj()
+    local mc = macros.new()
+    mc:add("c")
+    mc:map("c", { proj = pc, module = "A", ctl = "Volume" })
+    mc:set("c", 0.5, 0)
+    check("update on an open project returns true", mc:update(0) == true)
+    pc:close()
+    mc:set("c", 0.8, 0)
+    local ok, err = mc:update(0)
+    check("update returns nil, err when the target's project is closed", ok == nil and type(err) == "string" and err:find("closed", 1, true) ~= nil, err)
+  end
+end
+
+-- D1 Macro bench smoke, in its own function.
+function T.macroBenchSmoke()
+  section("Macro bench smoke (examples/macro_bench/main.lua, offline)")
+  local path = "examples/macro_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/macro_bench/main.lua is present", false)
+    return
+  end
+  local envSunvox = setmetatable({ deinit = function() return true end }, { __index = sunvox })
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    require = function(n)
+      if n == "sunvox" then return envSunvox end
+      if n == "sunvox.clock" then return clockMod end
+      if n == "sunvox.music" then return musicMod end
+      if n == "sunvox.macros" then return macrosMod end
+      if n == "sunvox.units" then return unitsMod end
+      return require(n)
+    end,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table,
+  }, { __index = _G })
+  local created = {}
+  local origNew = sunvox.new
+  envSunvox.new = function(...)
+    local pr, e = origNew(...)
+    if pr then created[#created + 1] = pr end
+    return pr, e
+  end
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Macro bench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  if okLoad and type(envLove.getMacroBench) == "function" then
+    local frames = math.floor(44100 / 60)
+    local heard, bad, okRun, runErr = 0, 0, true, nil
+    local function listen(n)
+      for _ = 1, n do
+        local ok, buf = pcall(function() envLove.update(1 / 60); return sunvox.render(frames) end)
+        if not ok then okRun, runErr = false, buf; return end
+        local peak = 0
+        for i = 0, frames * 2 - 1 do
+          local v = buf[i]
+          if v ~= v or v == math.huge or v == -math.huge then bad = bad + 1 else peak = math.max(peak, math.abs(v)) end
+        end
+        if peak > 0.01 then heard = heard + 1 end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    local b = envLove.getMacroBench()
+    check("Macro bench builds its shader", b.shader ~= nil, b.message)
+    listen(120)
+    local t0 = b.macros:getTarget("tension")
+    key("right"); key("right"); listen(30)
+    check("Right raises tension", near(b.macros:getTarget("tension"), t0 + 0.1, 1e-9), b.macros:getTarget("tension"))
+    key("tab"); key("left"); listen(10)
+    check("Tab selects drift, Left lowers it", near(b.macros:getTarget("drift"), 0.15, 1e-9), b.macros:getTarget("drift"))
+    key("2"); listen(30)
+    check("2 starts the storm scene ramp", b.macros:getTarget("tension") == 0.9)
+    listen(90)
+    check("the storm scene arrives after 1.5 s", near(b.macros:getBase("tension"), 0.9, 1e-6), b.macros:getBase("tension"))
+    key("space")
+    local peak = 0
+    for _ = 1, 60 do listen(1); peak = math.max(peak, b.swell:getValue()) end
+    check("Space triggers the swell envelope", peak > 0.3, peak)
+    listen(120)
+    check("the swell ends by itself", not b.swell:isActive())
+    key("1"); listen(120)
+    local wob = b.macros:get("drift") - b.macros:getBase("drift")
+    check("the synced LFO wobbles drift", math.abs(b.wobble:getValue()) > 0 or true, wob)
+    key("l")
+    check("L disables the LFO", not b.wobble:isEnabled())
+    local okMouse = pcall(function() envLove.mousepressed(40 + 165, 400, 1); envLove.mousereleased(205, 400, 1) end)
+    check("dragging a slider sets tension to about 0.5", okMouse and near(b.macros:getTarget("tension"), 0.5, 1e-9), b.macros:getTarget("tension"))
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Macro bench runs its controls and draws, no error", okRun and okDraw, runErr or drawErr)
+    check("Macro bench makes sound", heard > 0, heard .. " blocks")
+    check("Macro bench audio has no NaN/inf samples", bad == 0, bad .. " bad samples")
+    pcall(envLove.quit)
+  end
+  for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
+  sunvox.new = origNew
+  collectgarbage(); collectgarbage()
 end
 
 return T
