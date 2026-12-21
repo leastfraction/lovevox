@@ -11,7 +11,19 @@ Add `--offline` when the machine has no audio device (audio is rendered and disc
 the bench plays through the D0 LÖVE output (`sunvox/output.lua`, with the limiter).
 
 **Adaptive states (E5).** Three states — `ambient`, `pulse`, and `dream` — crossfade three music
-layers (Pad, Bass, Arp) and fire a stinger chime on transition. Toggle `Q` to switch between
+layers (Pad, Bass, Arp) and fire a stinger chime on transition.
+
+Each layer has its own voice and rhythm, all in the key adaptive reports:
+
+- **Pad**: a soft, low-passed analog chord moving I - VI - IV - V, re-struck every half bar and released
+  before the next chord, so notes never pile up. It thins when the radio is tuned in.
+- **Bass**: a punchy 8th-note groove (root, fifth, octave) with short notes. It is never thinned.
+- **Arp**: a staccato 16th-note arpeggio, played on both swap legs.
+
+`ambient` is the pad alone; `pulse` is a light pad with punchy bass and a lively arp; `dream` is a lush
+pad, gentle bass and a shimmering arp through more reverb. Each layer row shows its target and effective
+gain (`(thinned)` while the radio ducks it, `(off)` when its target is 0) and flashes the note it last
+struck, so you can see which layer is playing. Toggle `Q` to switch between
 bar-line quantized transitions (showing the pending state until the next bar line) and immediate
 transitions.
 

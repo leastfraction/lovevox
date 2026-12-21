@@ -2,6 +2,15 @@
 -- radio key following with opt-in layer thinning, equal-power A/B sub-graph swaps, and drift/mutation.
 -- From the repo root:  love examples/adaptive_bench
 -- Add --offline when the machine has no audio device (audio is rendered and discarded).
+--
+-- Three music layers, each with its own voice and rhythm, all in the key adaptive reports:
+--   Pad   soft, low-passed analog chord (I - VI - IV - V), re-struck every half bar with a clean note-off
+--         before the next chord; thins when the radio is tuned in (thinWithRadio)
+--   Bass  punchy 8th-note groove (root, fifth, octave) with short notes; never thinned
+--   Arp   staccato 16th-note arpeggio on two swappable legs: warm analog pluck or metallic FM bell
+-- States: 1 Ambient (pad only), 2 Pulse (bass + arp groove, light pad), 3 Dream (lush pad, gentle bass,
+-- shimmering arp through more echo and reverb).
+-- Each layer row shows its target and effective gain and flashes the note(s) it actually strikes.
 
 local function requireLib(name)
   local ok, m = pcall(require, name)
@@ -41,6 +50,14 @@ local STATIONS = {
   { id = "f",  freq = 104.3, key = "F"  },
 }
 
+-- Live trigger feedback per layer: notes struck (with the beat they land on) and a decaying flash.
+local hits = {
+  pad  = { flash = 0, text = "-", beat = -1, pending = nil },
+  bass = { flash = 0, text = "-", beat = -1, pending = nil },
+  arp  = { flash = 0, text = "-", beat = -1, pending = nil },
+}
+local chordName = "-"
+
 local function addLog(text)
   table.insert(log, 1, ("%5.2f  %s"):format(time, text))
   log[9] = nil
@@ -76,46 +93,97 @@ end
 
 local function buildProject()
   local modules = {
-    -- Pad layer (opted-in to thinWithRadio)
-    { name = "Pad",    type = "Generator", ctls = { Volume = 65, Waveform = 1, Attack = 200, Release = 260, Sustain = 1 } },
-    { name = "PadAmp", type = "Amplifier", ctls = { Volume = 0 } },
-    -- Bass layer (NOT opted-in to thinWithRadio)
-    { name = "Bass",    type = "Generator", ctls = { Volume = 78, Waveform = 2, Attack = 10, Release = 90, Sustain = 0 } },
+    -- Pad layer (opted-in to thinWithRadio): warm analog chord, slow-ish attack, low-passed, light reverb
+    { name = "Pad", type = "Analog generator", ctls = {
+        Volume = 60, Waveform = 0, Attack = 70, Release = 110, Sustain = 1, ["Exponential envelope"] = 1,
+        Filter = 1, ["F.freq"] = 1700, ["F.resonance"] = 40, Polyphony = 6 } },
+    { name = "PadVerb", type = "Reverb",    ctls = { Dry = 256, Wet = 70, Feedback = 170, Damp = 120 } },
+    { name = "PadAmp",  type = "Amplifier", ctls = { Volume = 0 } },
+    -- Bass layer (NOT opted-in to thinWithRadio): saw through a resonant low-pass with a filter envelope
+    { name = "Bass", type = "Analog generator", ctls = {
+        Volume = 95, Waveform = 1, Attack = 0, Release = 40, Sustain = 0, ["Exponential envelope"] = 1,
+        Filter = 1, ["F.freq"] = 420, ["F.resonance"] = 520, ["F.attack"] = 0, ["F.release"] = 45,
+        ["F.envelope"] = 1, Polyphony = 2 } },
     { name = "BassAmp", type = "Amplifier", ctls = { Volume = 0 } },
-    -- Arp / Lead A/B Swap legs (Warm Analog vs Metallic FM) -> Shared Filter + Echo -> ArpAmp
-    { name = "WarmSyn", type = "Analog generator", ctls = { Volume = 80, Waveform = 2, Attack = 8, Release = 120, Sustain = 0 } },
+    -- Arp / Lead A/B Swap legs (Warm Analog pluck vs Metallic FM bell) -> Filter + Echo + Reverb -> ArpAmp
+    { name = "WarmSyn", type = "Analog generator", ctls = {
+        Volume = 80, Waveform = 1, Attack = 0, Release = 55, Sustain = 0, ["Exponential envelope"] = 1,
+        Filter = 1, ["F.freq"] = 2600, ["F.resonance"] = 180, ["F.release"] = 40, ["F.envelope"] = 1, Polyphony = 3 } },
     { name = "WarmLeg", type = "Amplifier",        ctls = { Volume = 256 } },
-    { name = "FMSyn",   type = "FM",               ctls = { ["C.Volume"] = 85, ["M.Volume"] = 95, ["C.Sustain"] = 0, ["C.Release"] = 110 } },
+    { name = "FMSyn",   type = "FM", ctls = {
+        ["C.Volume"] = 90, ["M.Volume"] = 150, ["C.Freq ratio"] = 1, ["M.Freq ratio"] = 3,
+        ["C.Attack"] = 0, ["C.Decay"] = 150, ["C.Sustain"] = 0, ["C.Release"] = 120,
+        ["M.Attack"] = 0, ["M.Decay"] = 70, ["M.Sustain"] = 0, ["M.Release"] = 60, Polyphony = 3 } },
     { name = "FMLeg",   type = "Amplifier",        ctls = { Volume = 0 } },
-    { name = "LeadFlt", type = "Filter",           ctls = { Freq = 4200, Resonance = 280 } },
-    { name = "LeadEcho",type = "Echo",             ctls = { Dry = 256, Wet = 64, Feedback = 90 } },
+    { name = "LeadFlt", type = "Filter",           ctls = { Freq = 5200, Resonance = 200 } },
+    { name = "LeadEcho",type = "Echo",             ctls = { Dry = 256, Wet = 56, Feedback = 96, Delay = 83 } },
+    { name = "LeadVerb",type = "Reverb",           ctls = { Dry = 256, Wet = 30, Feedback = 180, Damp = 90 } },
     { name = "ArpAmp",  type = "Amplifier",        ctls = { Volume = 0 } },
     -- Stinger chime
-    { name = "Stinger", type = "FM",               ctls = { ["C.Volume"] = 95, ["C.Sustain"] = 0, ["C.Release"] = 140 } },
-    -- Carried radio static + station tones
+    { name = "Stinger", type = "FM", ctls = { ["C.Volume"] = 95, ["M.Volume"] = 70, ["C.Sustain"] = 0,
+        ["C.Decay"] = 200, ["C.Release"] = 140, ["M.Sustain"] = 0, ["M.Decay"] = 120 } },
+    -- Carried radio static + station voices (band-limited square, a short broadcast jingle, not a drone)
     { name = "Static",    type = "Generator",  ctls = { Volume = 35, Waveform = 4, Attack = 0, Release = 0, Sustain = 1 } },
     { name = "StaticFlt", type = "Filter Pro", ctls = { Type = 0, Freq = 3200 } },
     { name = "StaticAmp", type = "Amplifier",  ctls = { Volume = 0 } },
+    { name = "RadioBand", type = "Filter Pro", ctls = { Type = 2, Freq = 1500 } },
   }
   local routes = {
-    { "Pad", "PadAmp" }, { "PadAmp", "Output" },
+    { "Pad", "PadVerb" }, { "PadVerb", "PadAmp" }, { "PadAmp", "Output" },
     { "Bass", "BassAmp" }, { "BassAmp", "Output" },
     { "WarmSyn", "WarmLeg" }, { "WarmLeg", "LeadFlt" },
     { "FMSyn", "FMLeg" }, { "FMLeg", "LeadFlt" },
-    { "LeadFlt", "LeadEcho" }, { "LeadEcho", "ArpAmp" }, { "ArpAmp", "Output" },
+    { "LeadFlt", "LeadEcho" }, { "LeadEcho", "LeadVerb" }, { "LeadVerb", "ArpAmp" }, { "ArpAmp", "Output" },
     { "Stinger", "Output" },
     { "Static", "StaticFlt" }, { "StaticFlt", "StaticAmp" }, { "StaticAmp", "Output" },
+    { "RadioBand", "Output" },
   }
   for _, s in ipairs(STATIONS) do
     local src, amp = "St " .. s.id, "StAmp " .. s.id
-    modules[#modules + 1] = { name = src, type = "Generator", ctls = { Volume = 40, Waveform = 0, Attack = 40, Release = 40, Sustain = 1 } }
+    modules[#modules + 1] = { name = src, type = "Generator", ctls = { Volume = 55, Waveform = 2, Attack = 4, Release = 30, Sustain = 0 } }
     modules[#modules + 1] = { name = amp, type = "Amplifier", ctls = { Volume = 0 } }
     routes[#routes + 1] = { src, amp }
-    routes[#routes + 1] = { amp, "Output" }
+    routes[#routes + 1] = { amp, "RadioBand" }
   end
   proj = assert(sunvox.new())
   proj:buildGraph({ scaled = "real", modules = modules, routes = routes })
 end
+
+-- Record a strike for the visual flash. Scheduled from everyAhead, which runs up to one lookahead
+-- before the beat, so the flash itself waits until the clock reaches that beat (see updateHits).
+local function strike(layer, beat, notes)
+  local names = {}
+  for i, n in ipairs(notes) do names[i] = sunvox.noteName(n) end
+  hits[layer].pending = { beat = beat, text = table.concat(names, " ") }
+end
+
+local function updateHits(dt)
+  local now = clock and clock:getBeat() or 0
+  for _, h in pairs(hits) do
+    if h.pending and now >= h.pending.beat - 1e-6 then
+      h.text, h.beat, h.flash = h.pending.text, h.pending.beat, 1
+      if h.pending.chord then chordName = h.pending.chord end
+      h.pending = nil
+    end
+    h.flash = math.max(0, h.flash - dt * 3.2)
+  end
+end
+
+local PROGRESSION = {   -- I - VI - IV - V, one chord per half bar
+  { name = "I",  degrees = { 1, 3, 5 } },
+  { name = "VI", degrees = { 6, 8, 10 } },
+  { name = "IV", degrees = { 4, 6, 8 } },
+  { name = "V",  degrees = { 5, 7, 9 } },
+}
+local BASS_STEPS = {   -- 8th notes: degree, accent
+  { 1, true }, { 1, false }, { 5, false }, { 1, false }, { 8, true }, { 5, false }, { 1, false }, { 7, false },
+}
+local ARP_STEPS = { 1, 3, 5, 8, 10, 8, 5, 3,  2, 5, 7, 9, 7, 5, 3, 2 }
+local STATION_JINGLE = {   -- 8th notes, degrees in the station's own key; 0 = rest
+  d  = { 1, 3, 5, 3, 6, 5, 3, 0 },
+  am = { 5, 0, 3, 5, 0, 8, 7, 5 },
+  f  = { 1, 1, 0, 5, 4, 0, 3, 0 },
+}
 
 local function buildSubsystems()
   macros = macrosMod.new()
@@ -143,7 +211,7 @@ local function buildSubsystems()
     onUpdate = function(st)
       for _, s in ipairs(STATIONS) do
         local v = (st.station == s.id and st.on) and st.signal_clarity or 0
-        proj:setBase("StAmp " .. s.id, "Volume", math.floor(v * 180 + 0.5), { scaled = 0 })
+        proj:setBase("StAmp " .. s.id, "Volume", math.floor(v * 200 + 0.5), { scaled = 0 })
       end
     end,
   })
@@ -159,9 +227,9 @@ local function buildSubsystems()
   am:addLayer("bass", { module = "BassAmp", ctl = "Volume", min = 0, max = 240 }) -- opt-in: NOT thinned!
   am:addLayer("arp",  { module = "ArpAmp",  ctl = "Volume", min = 0, max = 230, thinWithRadio = 0.25 })
 
-  am:addState("ambient", { layers = { pad = 0.95, bass = 0.45, arp = 0.25 }, stinger = "state_stinger" })
-  am:addState("pulse",   { layers = { pad = 0.45, bass = 1.00, arp = 0.90 }, stinger = "state_stinger" })
-  am:addState("dream",   { layers = { pad = 1.00, bass = 0.20, arp = 0.75 }, stinger = "state_stinger" })
+  am:addState("ambient", { layers = { pad = 0.95, bass = 0.00, arp = 0.00 }, stinger = "state_stinger" })
+  am:addState("pulse",   { layers = { pad = 0.30, bass = 0.95, arp = 0.90 }, stinger = "state_stinger" })
+  am:addState("dream",   { layers = { pad = 0.85, bass = 0.45, arp = 0.85 }, stinger = "state_stinger" })
 
   am:setKey("D")
   am:followRadio(radio, { keyThreshold = 0.35 })
@@ -178,49 +246,80 @@ local function buildSubsystems()
     onComplete = function(_, active) addLog("Swap settled on " .. active) end,
   })
   mut:addParam("cutoff", {
-    module = "LeadFlt", ctl = "Freq", base = 4200, min = 900, max = 9500, span = 3400, rate = 0.45, tag = "tone",
+    module = "LeadFlt", ctl = "Freq", base = 5200, min = 1200, max = 9500, span = 3200, rate = 0.45, tag = "tone",
   })
   mut:addParam("reso", {
-    module = "LeadFlt", ctl = "Resonance", base = 280, min = 60, max = 1100, span = 420, rate = 0.3, tag = "tone",
+    module = "LeadFlt", ctl = "Resonance", base = 200, min = 60, max = 1000, span = 400, rate = 0.3, tag = "tone",
   })
   mut:addParam("echoWet", {
-    module = "LeadEcho", ctl = "Wet", base = 64, min = 10, max = 200, span = 90, rate = 0.25, tag = "space",
+    module = "LeadEcho", ctl = "Wet", base = 56, min = 10, max = 200, span = 80, rate = 0.25, tag = "space",
   })
   mut:addDriftTarget(function(d, w)
     visualDrift = d
     visualWalk = w
   end)
 
-  -- Generative musical bed driven by the active key from adaptive!
-  local ARP_DEGREES = { 1, 3, 5, 6, 5, 3, 2, 5 }
-  clock:everyAhead("bar", function(_, _, beat)
+  -- Pad: one chord per half bar, released before the next chord starts so voices never pile up.
+  local half = 0
+  clock:everyAhead(2, function(_, _, beat)   -- every half bar (2 beats)
     local sc = am:getScale(3)
-    if sc then
-      clock:at(beat, { module = "Pad", note = sc:getNote(1), vel = 0.65, durationBeats = 3.9 })
-      clock:at(beat, { module = "Pad", note = sc:getNote(5), vel = 0.50, durationBeats = 3.9 })
+    if not sc then return end
+    local chord = PROGRESSION[(half % #PROGRESSION) + 1]
+    half = half + 1
+    local notes = {}
+    for _, d in ipairs(chord.degrees) do
+      local n = sc:getNote(d)
+      notes[#notes + 1] = n
+      clock:at(beat, { module = "Pad", note = n, vel = 0.6, durationBeats = 1.8 })
     end
+    strike("pad", beat, notes)
+    hits.pad.pending.chord = chord.name
   end)
-  clock:everyAhead("beat", function(step, _, beat)
-    local sc = am:getScale(2)
-    if sc then
-      local deg = (step % 4 == 1) and 1 or ((step % 4 == 3) and 5 or 3)
-      clock:at(beat, { module = "Bass", note = sc:getNote(deg), vel = 0.8, durationBeats = 0.75 })
-    end
-  end)
+
+  -- Bass: bouncy 8-step 8th-note groove, short notes.
+  local bstep = 0
   clock:everyAhead("1/8", function(_, _, beat)
+    local sc = am:getScale(2)
+    local s = BASS_STEPS[(bstep % #BASS_STEPS) + 1]
+    bstep = bstep + 1
+    if not sc then return end
+    local n = sc:getNote(s[1])
+    clock:at(beat, { module = "Bass", note = n, vel = s[2] and 0.95 or 0.72, durationBeats = 0.38 })
+    strike("bass", beat, { n })
+  end)
+
+  -- Arp: staccato 16th notes on both swap legs; the leg amplifiers crossfade between them.
+  clock:everyAhead("1/16", function(_, _, beat)
     local sc = am:getScale(4)
-    if sc then
-      arpStep = (arpStep % #ARP_DEGREES) + 1
-      local n = sc:getNote(ARP_DEGREES[arpStep])
-      -- Play both legs; equal-power swap amplifiers crossfade seamlessly between them.
-      clock:at(beat, { module = "WarmSyn", note = n, vel = 0.72, durationBeats = 0.4 })
-      clock:at(beat, { module = "FMSyn",   note = n, vel = 0.72, durationBeats = 0.4 })
+    local d = ARP_STEPS[(arpStep % #ARP_STEPS) + 1]
+    arpStep = arpStep + 1
+    if not sc then return end
+    local n = sc:getNote(d)
+    local accent = (arpStep % 4 == 1) and 0.8 or 0.62
+    clock:at(beat, { module = "WarmSyn", note = n, vel = accent, durationBeats = 0.18 })
+    clock:at(beat, { module = "FMSyn",   note = n, vel = accent, durationBeats = 0.18 })
+    strike("arp", beat, { n })
+  end)
+
+  -- Radio stations: each plays its own short jingle in its own key (square wave, band-limited).
+  local rstep = 0
+  local stationScales = {}
+  for _, s in ipairs(STATIONS) do
+    local k = adaptiveMod.parseKey(s.key)
+    stationScales[s.id] = requireLib("sunvox.music").newScale(k.root .. "4", k.scale)
+  end
+  clock:everyAhead("1/8", function(_, _, beat)
+    local i = (rstep % 8) + 1
+    rstep = rstep + 1
+    for _, s in ipairs(STATIONS) do
+      local d = STATION_JINGLE[s.id][i]
+      if d and d > 0 then
+        clock:at(beat, { module = "St " .. s.id, note = stationScales[s.id]:getNote(d), vel = 0.7, durationBeats = 0.4 })
+      end
     end
   end)
   clock:start()
 
-  local NOTES = { d = "D4", am = "A3", f = "F4" }
-  for _, s in ipairs(STATIONS) do proj:note("St " .. s.id, NOTES[s.id], 0.75) end
   proj:note("Static", "C4", 0.75)
 end
 
@@ -243,6 +342,20 @@ function love.load(args)
   }
 end
 
+-- Dream state: more echo and reverb on the arp. Smoothed so the change is gradual; drift/mutation still
+-- owns LeadEcho Wet, so dream adds on top through the reverb and a wet floor.
+local dreamWet, lastDreamWet = 0, nil
+local function updateDream(dt)
+  local target = (am:getState() == "dream") and 1 or 0
+  dreamWet = dreamWet + (target - dreamWet) * math.min(1, dt * 2.5)
+  local wet = math.floor(30 + dreamWet * 110 + 0.5)
+  if wet ~= lastDreamWet then
+    lastDreamWet = wet
+    proj:setBase("LeadVerb", "Wet", wet, { scaled = 0 })
+    proj:setBase("PadVerb", "Wet", math.floor(70 + dreamWet * 60 + 0.5), { scaled = 0 })
+  end
+end
+
 function love.update(dt)
   if not proj then return end
   dt = math.min(dt, 0.05)
@@ -252,12 +365,14 @@ function love.update(dt)
   am:update(dt)
   mut:update(dt)
   macros:update(dt)
+  updateDream(dt)
   if out then
     out:update()
   else
     stepAudio(dt)
     sunvox.render(math.max(1, math.floor(48000 * dt + 0.5)))
   end
+  updateHits(dt)
   if ov then ov:update(dt) end
   if smokeFrames then
     smokeFrames = smokeFrames - 1
@@ -313,6 +428,13 @@ local function drawBar(x, y, w, h, frac, col)
   love.graphics.rectangle("fill", x, y, w * math.max(0, math.min(1, frac)), h, 3, 3)
 end
 
+local LAYER_COLOUR = {
+  pad = { 0.45, 0.85, 0.6, 1 }, bass = { 0.95, 0.7, 0.35, 1 }, arp = { 0.6, 0.75, 1.0, 1 },
+}
+local LAYER_DESC = {
+  pad = "chord", bass = "groove", arp = "melody",
+}
+
 function love.draw()
   local bgR = 0.07 + 0.08 * visualDrift + 0.03 * visualWalk
   local bgG = 0.08 + 0.04 * (1 - visualDrift)
@@ -321,7 +443,7 @@ function love.draw()
 
   -- Drift-reactive background rings (audio + visuals drifting in lockstep)
   love.graphics.push()
-  local cx, cy = 300, 350
+  local cx, cy = 300, 400
   for i = 1, 5 do
     local rad = 60 + i * 42 + visualWalk * 26 * i * 0.3
     local rot = time * (0.2 + visualDrift * 0.8) * (i % 2 == 0 and 1 or -1)
@@ -336,40 +458,61 @@ function love.draw()
   end
   if not proj then return end
 
-  local x, y = 24, 24
+  local x, y = 24, 20
   love.graphics.setColor(0.92, 0.94, 0.98, 1)
   love.graphics.print("lovevox  Adaptive & Mutate bench (E5 + E6)", x, y)
-  y = y + 26
+  y = y + 24
 
   local ad = am:getTelemetry()
   local sw = mut:getSwap("lead")
   local rs = radio:getState()
 
   love.graphics.setColor(0.6, 0.82, 1, 1)
-  love.graphics.print(("ADAPTIVE  state: %s%s   quantize: %s   key: %s"):format(
+  love.graphics.print(("ADAPTIVE  state: %s%s   quantize: %s   key: %s   chord: %s"):format(
     tostring(ad.state or "-"),
     ad.pendingState and (" -> " .. ad.pendingState .. " (pending)") or "",
-    quantizeMode, tostring(ad.key or "-")), x, y)
-  y = y + 22
+    quantizeMode, tostring(ad.key or "-"), chordName), x, y)
+  y = y + 20
+  love.graphics.setColor(0.55, 0.6, 0.68, 1)
+  love.graphics.print("  layer        target  effective                  gain      last note struck", x, y)
+  y = y + 18
   for _, l in ipairs(ad.layers) do
-    local tag = l.thinWithRadio > 0 and ("  (thin " .. ("%.0f%%"):format(l.thinWithRadio * 100) .. ")") or ""
-    love.graphics.setColor(0.86, 0.88, 0.92, 1)
-    love.graphics.print(("%-6s  eff %.2f  base %.2f%s"):format(l.id, l.effectiveGain, l.gain, tag), x, y)
-    drawBar(x + 280, y + 3, 240, 10, l.effectiveGain, { 0.4, 0.85, 0.55, 1 })
+    local h = hits[l.id]
+    local col = LAYER_COLOUR[l.id] or { 0.8, 0.8, 0.8, 1 }
+    local thinned = l.thinWithRadio > 0 and l.effectiveGain < l.gain - 0.01
+    local silent = l.targetGain < 0.01
+    love.graphics.setColor(silent and 0.5 or 0.9, silent and 0.53 or 0.92, silent and 0.58 or 0.95, 1)
+    love.graphics.print(("%-5s %-6s %4.2f    %4.2f %-9s"):format(l.id, LAYER_DESC[l.id] or "", l.targetGain, l.effectiveGain,
+      thinned and "(thinned)" or (silent and "(off)" or "")), x, y)
+    drawBar(x + 215, y + 3, 100, 10, l.effectiveGain, col)
+    -- target marker
+    love.graphics.setColor(1, 1, 1, 0.85)
+    local mx = x + 215 + 100 * math.max(0, math.min(1, l.targetGain))
+    love.graphics.rectangle("fill", mx - 1, y + 1, 2, 14)
+    -- trigger flash + last note name
+    local fx = x + 330
+    local f = h and h.flash or 0
+    local audible = l.effectiveGain > 0.02
+    local glow = audible and f or f * 0.25
+    love.graphics.setColor(col[1], col[2], col[3], 0.18 + 0.82 * glow)
+    love.graphics.circle("fill", fx + 7, y + 8, 6)
+    love.graphics.setColor(0.9, 0.92, 0.95, audible and (0.55 + 0.45 * f) or 0.4)
+    love.graphics.print((h and h.text or "-") .. (audible and "" or "  (layer off)"), fx + 20, y)
     y = y + 20
   end
 
-  y = y + 14
+  y = y + 12
   love.graphics.setColor(0.6, 0.82, 1, 1)
   love.graphics.print(("RADIO     %s   %.1f MHz   station: %s   clarity: %.2f   key: %s"):format(
     rs.on and "ON" or "OFF", rs.freq, tostring(rs.station or "-"), rs.signal_clarity, tostring(rs.key or "-")), x, y)
   y = y + 20
   drawBar(x, y, 520, 10, rs.signal_clarity, { 0.45, 0.72, 0.98, 1 })
-  y = y + 26
+  y = y + 24
 
   love.graphics.setColor(0.6, 0.82, 1, 1)
-  love.graphics.print(("SWAP      lead: %s   curve: %s%s"):format(
-    sw.active, sw.curve, sw.fading and ("  fading " .. ("%.0f%%"):format(sw.progress * 100)) or ""), x, y)
+  love.graphics.print(("SWAP      lead: %s (%s)   curve: %s%s"):format(
+    sw.active, sw.active == "fm" and "metallic FM bell" or "warm analog pluck", sw.curve,
+    sw.fading and ("  fading " .. ("%.0f%%"):format(sw.progress * 100)) or ""), x, y)
   y = y + 22
   love.graphics.setColor(0.86, 0.88, 0.92, 1)
   love.graphics.print(("warm    %.2f"):format(sw.gains.warm), x, y)
@@ -378,7 +521,7 @@ function love.draw()
   love.graphics.setColor(0.86, 0.88, 0.92, 1)
   love.graphics.print(("fm      %.2f"):format(sw.gains.fm), x, y)
   drawBar(x + 110, y + 3, 410, 10, sw.gains.fm, { 0.55, 0.75, 1.0, 1 })
-  y = y + 28
+  y = y + 26
 
   local mu = mut:getTelemetry()
   love.graphics.setColor(0.6, 0.82, 1, 1)
@@ -386,18 +529,18 @@ function love.draw()
     mu.drift, mu.driftWalk, mu.mutations), x, y)
   y = y + 20
   drawBar(x, y, 520, 10, mu.drift, { 0.92, 0.52, 0.32, 1 })
-  y = y + 24
+  y = y + 22
 
   local cut = mut:getParam("cutoff")
   local res = mut:getParam("reso")
   local ech = mut:getParam("echoWet")
   love.graphics.setColor(0.8, 0.84, 0.9, 1)
   love.graphics.print(("  cutoff: %4.0f Hz   reso: %4.0f   echoWet: %3.0f"):format(cut.value, res.value, ech.value), x, y)
-  y = y + 30
+  y = y + 26
 
   love.graphics.setColor(0.55, 0.62, 0.7, 1)
   love.graphics.print("1/2/3 State   Q Bar/Imm   Left/Right/7/8/9 Radio   P Power   S Swap   Up/Down Drift   M Mutate   R Reset   F3 HUD", x, y)
-  y = y + 28
+  y = y + 24
 
   love.graphics.setColor(0.75, 0.78, 0.84, 1)
   for _, line in ipairs(log) do
