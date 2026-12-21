@@ -60,7 +60,7 @@ Lua-built synth graph): from this folder, `love examples/generative_poc`.
 
 **Core only** (just the FFI binding and `Project` API): copy `sunvox.lua`, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
-**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
 `require("sunvox")` finds `libs/` next to it (also when vendored in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`, and helpers load as `require("lib.sunvox.clock")` etc.). In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required; keep `love.audio` enabled if you use `sunvox/output.lua`).
 
@@ -663,7 +663,7 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 ### Debug overlay (D5)
 
 `sunvox/overlay.lua` is a small, toggleable HUD for development. `require("sunvox.overlay")`, then
-`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
+`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
 Every subsystem is optional, and only the ones you pass appear. Call `ov:update(dt)` once per frame, pass keys to `ov:keypressed(key)` (it returns `true` when it handled the toggle key, `f3` by default), and call `ov:draw()` last, on top of your game. Also `ov:toggle()`, `ov:setVisible(b)`, `ov:isVisible()`, `ov:setCompact(b)`. An optional `compactKey` toggles the compact layout, which drops the cue log and voice list.
 
 What it shows:
@@ -676,6 +676,7 @@ What it shows:
 - **cues**: active cues, voices per element, and the last few log entries (fire, skip with reason, steal, emit).
 - **pack**: name, version, reload count, watch state, and the last reload error or warning.
 - **signals** (v1.4 E1): per tap, dB level bar, envelope, onset pulse and count, and band levels.
+- **space** (v1.4 E2 + E3): mode, location or listener position, reverb, reception and key, active / virtual / budget counts, and one line per emitter (state, position, audibility, pan, muffle).
 
 `ov:getSnapshot()` returns the same information as plain data, so it can be checked without a window. The overlay only reads; it never changes audio, and `draw()` saves and restores the colour, font, blend mode and line width.
 
@@ -739,6 +740,49 @@ If rendering stops (for example `output:pause()`), SunVox's `proj:scope` buffer 
 
 `examples/signal_bench` plays a kick, bass and arpeggio pattern on the clock through the D0 LÖVE output. It shows the master oscilloscope (a PCM tap fed by the output tap), peak, RMS and envelope meters with peak hold, low/mid/high bands, a 16-bin log spectrum, an onset ring and counter, and module taps on the kick, bass and arpeggio (`proj:scope`; the arpeggio tap has `fft = false`). Space pauses, 1, 2 and 3 hit the kick, bass and a chime, F3 toggles the debug overlay with its signals section, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/signal_bench`.
 
+### Space model, zones and emitters (v1.4 E2 + E3)
+
+`sunvox/space.lua` places sounds in a game world and works out how each is heard. `require("sunvox.space")`, then
+`space.new(proj, opts)` or `space.new(opts)` when emitters only use callbacks. `opts.mode` is `"graph"` (default) or `"plane"`;
+`opts.budget` is the number of emitters that may sound at once (8; `false` or `math.huge` for unlimited), `opts.smoothing` the
+time constant for gain, pan and muffle changes (0.08 s), `opts.threshold` the audibility below which an emitter is not ranked (1e-4).
+
+- **Graph spaces.** `sp:addNode(id, spec)`, `sp:setNode(id, patch)`, `sp:removeNode(id)`, `sp:getNode(id)`, `sp:listNodes()`. A node has
+  `reverb` (0), `damping` (0), `reception` (1), `key` and optional `tags` / `data`. `sp:addEdge(from, to, spec)`, `sp:removeEdge(from, to [, bidirectional])`,
+  `sp:getEdge`, `sp:listEdges`. An edge has `bleed` (0.35), `muffle` (0.6; 0 open, 1 heavily muffled; or `cutoffHz`), `fade` (crossfade seconds),
+  `pan` (-1..1, the side of the exit) and `bidirectional` (true; the reverse edge gets the inverted pan). An emitter in the listener's node is heard fully;
+  elsewhere it is heard along the strongest path of at most `maxHops` exits (default 1), with bleeds multiplied and muffles compounded.
+- **Moving and dream rewiring.** `sp:setLocation(node)` jumps; `sp:moveTo(node [, { fade = seconds }])` crossfades (opts.fade, else the edge's fade, else
+  `defaultFade` 0.6 s), blending acoustics and what each emitter hears between the two nodes. `sp:rewire(from, to [, spec])` adds or patches an exit live
+  (`spec.replace = oldTo` moves an exit); `addEdge`, `removeEdge` and `setNode` also work live, and emitters adapt smoothly on the next updates.
+- **Plane spaces.** `sp:setListener(x, y [, { facing = radians }])`, `sp:getListener()`. Emitters have `x, y`. Distance rolloff between `refDist` (80) and
+  `maxDist` (600): `"linear"` (default), `"inverse"` or `"exp"`; stereo pan is the sideways offset over `panWidth` (400), turned by `facing`;
+  muffle grows with distance up to `muffleMax` (0.5). Each emitter may override these.
+- **Zones (plane).** `sp:addZone(id, spec)`, `sp:setZone`, `sp:removeZone`, `sp:getZone`, `sp:listZones`, `sp:getZoneWeights()`. A rectangle `{ x, y, w, h }`,
+  circle `{ x, y, radius }` or polygon `{ points = { { x, y }, ... } }`, with `feather` (soft edge outside, 0), `priority` (0) and acoustics.
+  Zones blend from `opts.acoustics` in ascending priority, each pulling by its weight.
+- **Acoustics.** `sp:getAcoustics()` returns `{ reverb, damping, reception, key, location, transitioning, blend, from, to }` for the listener.
+- **Aseprite slices.** `sp:loadAsepriteSlices(jsonOrTable [, opts])` reads `meta.slices` from an Aseprite JSON export (text is decoded with `pack.decodeJson`).
+  `opts.prefix` ("snd:"; "" for all) picks slices; `slice.data` holds `key=value` pairs. `type=zone`, `opts.asZones` or prefix `zone:` makes a zone from the
+  bounds; otherwise an emitter goes at the slice pivot or centre (plane) or at `node=` (graph). Returns the ids and entries; `opts.onSlice(entry)` can bind targets.
+- **Seeded scatter.** `sp:scatter(target, count, spec [, rng])` places emitters with `sunvox/rng.lua` (a stream, a seed, `spec.seed`, else 1), so the same seed
+  replays the same placement. Plane: a rectangle, circle, polygon or zone id, with optional `minSpacing` (bounded attempts, `spec.attempts` 30).
+  Graph: a node id or list of node ids. `spec.onCreate(id, entry)` is called for each; returns the ids.
+- **Emitters.** `sp:addEmitter(id, spec)`, `sp:setEmitter(id, patch)`, `sp:removeEmitter(id)`, `sp:getEmitter(id)`, `sp:listEmitters()`, `sp:hasEmitter(id)`,
+  `sp:setEmitterPosition(id, x, y)`, `sp:setEmitterNode(id, node)`. spec: `node` or `x, y`, `gain` (0..1, 1), `priority` (0), `enabled` (true), `tags`, `data`.
+- **Audio targets.** `targets = { gain =, pan =, muffle = }` (or the same tables as `spec.gain` / `spec.pan` / `spec.muffle`) drive SunVox controllers through
+  `proj:setBase`: `gain = { module, ctl = "Volume", min, max, unit }` (amplitude; with `unit = "db"` in dB), `pan = { module, ctl = "Panning" or "Balance", min, max }`
+  (maps -1..1 across the range, centre in the middle), `muffle = { module, ctl = "Freq", open, closed, unit }` (0 open to 1 muffled; logarithmic in Hz).
+  Virtual or disabled emitters go to the gain minimum. Callbacks: `onUpdate(state, id)` every update, `onActivate(id, state)` and `onVirtualize(id, state)` on changes.
+- **Budget.** `sp:update(dt)` ranks audible enabled emitters by priority, then audibility, then id, keeps the top `budget` active and makes the rest virtual
+  (their output fades to silence). `sp:setBudget(n)` changes it live. `sp:getTelemetry()` returns plain data for the overlay and HUDs.
+
+### Space bench (v1.4 E2 + E3)
+
+`examples/space_bench` starts in graph mode with three rooms (Lobby, Generator Room, Rooftop), each with its own acoustics and a looping sound through Amplifier and
+Filter Pro; 1, 2, 3 or Left/Right walk between rooms, R dream-rewires Lobby to Rooftop and seals the Generator Room. Tab switches to plane mode, a 2D map with zones and a
+generator from Aseprite-style slices and seeded drips and birds, walked with WASD or the arrows. B cycles the voice budget (4, 1, 2), F3 toggles the debug overlay with its
+space section, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/space_bench`.
 ### Skipjack (example game)
 
 Skipjack / Pirate Radio is a small arcade game built on lovevox. Its source lives in `examples/Skipjack src/` (from the repo root, `love "examples/Skipjack src/game"`). The packaged `.love`, the source zip and the gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0).
