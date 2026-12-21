@@ -1,0 +1,46 @@
+UPBEAT    /    STUDIO                       Four sets and a Fire Escape Edit
+
+All four pairs of files came from the F7 command. Each .sunvox contains
+the synth and effect modules, a clock and nine independently editable
+pattern groups. The corresponding .mid is type 1 at 480 PPQ. All loops
+are eight bars in 4/4.
+
+01   First Light       138 BPM   D Dorian        0909    A B B A B
+02   After Hours       124 BPM   F minor         0910    B B B B B
+03   Garden FM         112 BPM   G Mixolydian    0911    A A A A A
+04   Roof Antenna      132 BPM   C Lydian        0912    B A B A B
+
+A means the left record on a deck and B means the right. In order, those
+five pairs change the bass, chords, arp, lead and halo. The first loop
+is the final edit from the rooftop performance. The others use different
+seeds and sequencer patterns. The live player continuously varies the
+filter, timing and room. The tracker saves a snapshot of that instrument
+graph with an eight-line-per-beat transcription.
+
+For MIDI, split by track name and assign instruments. Drums use channel
+10, bass 3, chords 4, arp 6, lead 7, sky 8 and tapes 9. Programs are
+suggestions. MIDI does not contain SunVox instrument patches.
+
+IN THE SEPARATE STUDIO ZIP
+
+01-The-Climb-Live.flac follows a full playthrough from street to rooftop
+and into Mixtower. Listen for the drop from floor 27 to 16, followed by
+the return of the full band. 02 to 04 are separate 24-bar live takes with
+a breakdown and return. These four tracks are 48 kHz 16-bit recordings
+with a short fade at the end. They include live automation.
+
+First-Light.RPP opens a 138 BPM arrangement. Extract everything together
+so the relative Stems paths resolve. Bars 1 to 8 play the whole loop.
+At bar 9 the 32-bar Fire Escape Edit begins. The edit is also printed
+as 05-Fire-Escape-Edit.flac so you can audition it outside REAPER. The
+bounce was generated from the same item map, independently of REAPER.
+
+The nine stereo stems are solo passes of the First Light tracker project
+at 48 kHz, 24-bit. No individual normalization. Each file is 667826 frames,
+an eight-bar loop to the nearest sample, with a 3 ms fade on the cut.
+They include the synth sends. Import all nine at the same time origin.
+The RPP uses no plug-ins. Its structure, media links and timing were checked
+outside REAPER. Native REAPER playback has not been tested.
+
+Powered by SunVox (modular synth & tracker)
+Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru

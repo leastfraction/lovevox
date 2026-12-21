@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased (v1.3 pre-release on `main`)
+## 1.3.0
+
+- `sunvox.VERSION` is now `1.3.0`.
+- v1.3 design layer: D0 LÖVE output (`sunvox/output.lua`), D0b small binding gaps, D1 macros, D2 cues and elements, D3 buses and ducking, D4 data packs, D5 debug overlay, and the P2 proof of concept (`examples/pack_bench/`, `examples/skipjack_v13/`).
+- R5 core reliability pass and R6 design-layer, examples, CI & docs reliability pass (details below).
+- Demo games: Upbeat (`examples/upbeat/`), Phasewing (`examples/phasewing/`) and Bellhop (`examples/bellhop/`) join Skipjack under `examples/`. They use the repository's `libs/` instead of vendoring the native libraries. Bellhop is the v1.3.0 demo game.
+
+## v1.3 development history
 
 ### R6 — Design-layer, examples, CI & docs reliability pass
 - **Packs (`sunvox/pack.lua`):**

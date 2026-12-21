@@ -63,7 +63,7 @@ local MODNAME = ...                      -- the name we were required as, e.g. "
 local unpack = table.unpack or unpack
 
 local lib = {
-  VERSION     = "1.2.0",
+  VERSION     = "1.3.0",
   LIB_VERSION = "2.1.4d",                -- the SunVox Library build this file and libs/ were made for
   MAX_SLOTS   = 16,                      -- the engine accepts slots 0..15
   MAX_TRACKS  = 32,                      -- sv_send_event tracks 0..31 sound; higher ones are silently dead

@@ -1,0 +1,32 @@
+PHASEWING    /    LIVE FLIGHTS
+
+These are six playable eight-bar arrangements captured with the game's
+F7 exporter. Each .sunvox opens with its modular instruments and patterns.
+The .mid alongside it is a type-1 file at 480 ticks per quarter note.
+
+01   CITRINE SEA          D Dorian          108 BPM
+02   VIOLET ENGINE        F Lydian          116 BPM
+03   SILT CATHEDRAL       E Phrygian        112 BPM
+04   CIRCUIT BLOOM        G Mixolydian      126 BPM
+05   THE BELL EATER       C harmonic minor  128 BPM at capture
+06   DUET FOR TWO MOTHS   D / mixed tuning  108 BPM
+
+The first five are the opening eight bars from the demonstration pilot on
+seed 0722, Arcade. The fifth capture falls just inside the open-sky passage.
+F7 takes the tempo and effects state at the instant of export. The sixth
+uses bars 2 through 9 of a Soundcheck performance. A two-bar loop answers
+the lead from below while its tuning and the room change.
+
+In the separate Studio ZIP, the FLACs follow each whole performance,
+including shots and the stage-clear fanfare. They are stereo
+48 kHz recordings taken directly from the renderer with short end fades.
+No FLAC files are needed by the game.
+
+For REAPER or other MIDI hosts, split by track and load an instrument on
+each part. Theremin uses channel 1, drums use channel 10, Luna uses 11.
+Both melody channels transmit bend range RPN 0 (+/-2 semitones), pan and
+expression. The SunVox patterns use a sixteenth-note transcription of
+the gestures. The MIDI versions carry finer pitch detail.
+
+Powered by SunVox (modular synth & tracker)
+Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
