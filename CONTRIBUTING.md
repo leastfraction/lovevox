@@ -36,6 +36,8 @@ sunvox/units.lua         F5 units: pct, Hz, dB, semitones (require("sunvox.units
 sunvox/snapshot.lua      F6 snapshots: capture / restore / blend (require("sunvox.snapshot"))
 sunvox/rng.lua           F4 seeded streams and walks (require("sunvox.rng"))
 examples/metronome_garden/ P1 Metronome garden (v1.2 proof of concept)
+sunvox/signals.lua       v1.4 E1 scope and signals: taps, levels, FFT bands, onsets (require("sunvox.signals"))
+examples/signal_bench/   v1.4 E1 Signal bench
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```

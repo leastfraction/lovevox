@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- v1.4 E1 Scope and signals: new `sunvox/signals.lua` (`require("sunvox.signals")`). Named taps on SunVox modules (`proj:scope`) or on pushed PCM (Lua arrays, `float*`/`int16_t*` buffers, LÖVE `SoundData`, e.g. from `sunvox.render` or the D0 output tap). Each update gives the waveform, peak, RMS, dB, an attack/release envelope and peak hold; with the FFT (pure-Lua radix-2, Hann window) also named bands (`low`/`mid`/`high` or custom) and optional log-spaced spectrum bins; onset detection by spectral or energy flux with cooldown, a decaying pulse and `onOnset` listeners. `getTelemetry()` feeds a new optional read-only `signals` section of the debug overlay (`overlay.new{ signals = sig }`). Example: `examples/signal_bench/`.
 - Licence: the five demo games (Skipjack, Skipjack v1.3, Upbeat, Phasewing, Bellhop) are now CC BY-NC-SA 4.0, each with its own `LICENSE`; the lovevox library and the small API examples stay MIT. Each game's `build.py` includes its `LICENSE` in the packages it builds.
 
 ## 1.3.0

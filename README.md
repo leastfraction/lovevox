@@ -60,7 +60,7 @@ Lua-built synth graph): from this folder, `love examples/generative_poc`.
 
 **Core only** (just the FFI binding and `Project` API): copy `sunvox.lua`, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
-**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
 `require("sunvox")` finds `libs/` next to it (also when vendored in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`, and helpers load as `require("lib.sunvox.clock")` etc.). In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required; keep `love.audio` enabled if you use `sunvox/output.lua`).
 
@@ -663,7 +663,7 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 ### Debug overlay (D5)
 
 `sunvox/overlay.lua` is a small, toggleable HUD for development. `require("sunvox.overlay")`, then
-`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
+`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
 Every subsystem is optional, and only the ones you pass appear. Call `ov:update(dt)` once per frame, pass keys to `ov:keypressed(key)` (it returns `true` when it handled the toggle key, `f3` by default), and call `ov:draw()` last, on top of your game. Also `ov:toggle()`, `ov:setVisible(b)`, `ov:isVisible()`, `ov:setCompact(b)`. An optional `compactKey` toggles the compact layout, which drops the cue log and voice list.
 
 What it shows:
@@ -675,6 +675,7 @@ What it shows:
 - **macros**: live value against target, and the LFO/envelope count.
 - **cues**: active cues, voices per element, and the last few log entries (fire, skip with reason, steal, emit).
 - **pack**: name, version, reload count, watch state, and the last reload error or warning.
+- **signals** (v1.4 E1): per tap, dB level bar, envelope, onset pulse and count, and band levels.
 
 `ov:getSnapshot()` returns the same information as plain data, so it can be checked without a window. The overlay only reads; it never changes audio, and `draw()` saves and restores the colour, font, blend mode and line width.
 
@@ -685,6 +686,22 @@ What it shows:
 - macros: `macros:getModCount()` returns `total, lfos, envs` (removed modulators not counted)
 - cues: `cues:getElementNames()`, `cues:getCueNames()` (sorted); opt-in event log `cues.new{ log = n }` or `cues:enableLog(n)` (`false` turns it off) and `cues:getLog()`, a ring buffer of the last `n` entries `{ seq, time, kind, cue, element, reason, bus, event, nested }`, oldest first, with `kind` `"fire"`, `"skip"`, `"steal"` or `"emit"`
 - pack: `p:getReloadCount()`, `p:getLastError()` (issues of the last failed reload, or nil)
+
+### Scope and signals (v1.4 E1)
+
+`sunvox/signals.lua` turns audio into numbers a game can draw or react to. `require("sunvox.signals")`, then
+`signals.new(proj, opts)` for module taps, or `signals.new(opts)` when you only push PCM. `opts.sampleRate` maps FFT bins to Hz (the running engine's rate, else 48000); `opts.taps = { name = spec }` adds taps at once.
+
+- **Taps.** `sig:add(name, spec)`, `sig:remove(name)`, `sig:has(name)`, `sig:list()`. A module tap has `module` (name or 0-based id) and reads it with `proj:scope` on every update. A PCM tap has `source = "pcm"` and is fed with `sig:push(name, samples, frames, channels)`: a Lua array of floats (-1..1), a `float*` or `int16_t*` buffer, or a LÖVE `SoundData`. That connects straight to `sunvox.render` or to the D0 output tap: `output.new{ tap = function(samples, frames) sig:push("master", samples, frames, 2) end }`. `channel` is `0`, `1` or `"stereo"` (default; the average of left and right).
+- **Options.** `samples` (window, 512; a power of 2 from 32 to 4096, or any integer from 1 with `fft = false`), `fft` (true), `attack` (0.01 s), `release` (0.15 s), `floorDb` (-60), `peakHold` (0.35 s), `bands` (named `{ loHz, hiHz }` ranges, default `low` 20-250, `mid` 250-2000, `high` 2000-12000), `spectrumBins` (0 = off, e.g. 16 or 32 log-spaced bins from 20 Hz to 16 kHz), and `onset = { threshold = 1.6, minFlux = 0.02, cooldown = 0.12, decay = 0.18, history = 16 }`.
+- **Update.** `sig:update(dt)` analyses every tap. Buffers are made when a tap is added, so update makes no garbage.
+- **Reads.** `sig:getLevel(name)` returns `{ peak, rms, db, env, peakHold }`; `sig:getWaveform(name)` returns `wave, count` (the tap's own 1-based table of -1..1 samples); `sig:getBands(name)` returns smoothed 0..1 band levels, and `sig:getBandsRaw(name)` the linear magnitudes (nil when `fft = false`); `sig:getBandNames(name)`; `sig:getSpectrum(name)` returns `bins, count`; `sig:getOnset(name)` returns `{ triggered, pulse, flux, threshold, count }`.
+- **Onsets.** Positive spectral flux (or the RMS rise when `fft = false`), scaled by a slow average of the level, fires when it is above `threshold` times the mean of the recent flux history and above `minFlux`, at most once per `cooldown`. `pulse` drops from 1 with time constant `decay`. `sig:onOnset(name, fn)` returns an unsubscribe function; `fn(name, flux)` may unsubscribe itself or other listeners.
+- **Other.** `sig:reset(name)` (or all taps) clears smoothing, peak hold and onset history. `sig:getTelemetry()` returns plain data for the debug overlay.
+
+Levels: peak and RMS are linear (1 = full scale); `db` is `20*log10(rms)`, never below `floorDb`. Band and spectrum values map dB from `floorDb` to 0 dB onto 0..1.
+
+If rendering stops (for example `output:pause()`), SunVox's `proj:scope` buffer keeps its last rendered samples until rendering resumes, so skip `sig:update(dt)` or call `sig:reset()` while the output is paused. To pause music without freezing the meters, pause the clock or beat instead and keep rendering.
 
 ### Metronome garden (P1, v1.2 proof of concept)
 
@@ -717,6 +734,10 @@ What it shows:
 ### Skipjack v1.3 (P2 real-use port)
 
 `examples/skipjack_v13` is Skipjack with its audio (`game/radio.lua`) ported to the v1.3 modules, keeping the game fully playable and its public audio API unchanged. It uses the repository's own `sunvox.lua` and `sunvox/`, not a vendored copy, and leaves `examples/Skipjack src/` untouched. The port uses D0 `sunvox.output` (limiter, and a tap for the WAV tape and meters), `clock:everyAhead` for the 16th-note score, a D1 macro for the dive filter (`Depth.Freq`), D2 cues for the sound effects, D3 buses for fx and music with underwater and menu ducking, and D4 `game/audio_pack.lua` for both project graphs, the buses, the macro, the elements and the cues. F3 toggles the D5 debug overlay. From the repo root: `love examples/skipjack_v13` (the game's own checks: `love examples/skipjack_v13 --check` and `--live-check`).
+
+### Signal bench (v1.4 E1)
+
+`examples/signal_bench` plays a kick, bass and arpeggio pattern on the clock through the D0 LÖVE output. It shows the master oscilloscope (a PCM tap fed by the output tap), peak, RMS and envelope meters with peak hold, low/mid/high bands, a 16-bin log spectrum, an onset ring and counter, and module taps on the kick, bass and arpeggio (`proj:scope`; the arpeggio tap has `fft = false`). Space pauses, 1, 2 and 3 hit the kick, bass and a chime, F3 toggles the debug overlay with its signals section, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/signal_bench`.
 
 ### Skipjack (example game)
 

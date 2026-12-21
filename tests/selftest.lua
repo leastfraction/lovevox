@@ -4567,6 +4567,487 @@ function T.run(ctx)
   T.d5Tests()
   T.packBenchSmoke()
   T.skipjackSmoke()
+-- v1.4 E1: sunvox/signals.lua and the overlay signals section, in their own function.
+function T.e1Tests()
+  local signalsMod = require("sunvox.signals")
+  local overlayMod = require("sunvox.overlay")
+  local outputMod = require("sunvox.output")
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)   -- not a tail call, so the caller's frame stays
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+  local SR = 48000
+  local function sine(freq, amp, frames, ch)
+    local t = {}
+    for i = 0, frames - 1 do
+      local v = amp * math.sin(2 * math.pi * freq * i / SR)
+      t[#t + 1] = v
+      if ch == 2 then t[#t + 1] = v end
+    end
+    return t
+  end
+  local function feed(sig, name, freq, amp, frames, dt)
+    sig:push(name, sine(freq, amp, frames or 800, 1), frames or 800, 1)
+    sig:update(dt or 1 / 60)
+  end
+
+  section("E1: signals loading and registration")
+  check("signals.lua loads", type(signalsMod) == "table" and type(signalsMod.new) == "function")
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    print("VIOL before", #violations, table.concat(violations, "; "):sub(1,200))
+    local vBefore = #violations
+    local v = loadStrict("sunvox/signals.lua", "lib.sunvox.signals")
+    check("vendored signals attaches to the parent module, no globals", type(v) == "table" and type(v.new) == "function"
+      and #violations == vBefore, table.concat(violations, "; "))
+    package.loaded["lib.sunvox"] = nil
+  end
+  sunvox.deinit()
+  check("signals.new() without an engine uses 48000 Hz", signalsMod.new():getSampleRate() == 48000)
+  check("signals.new{ sampleRate } sets the rate", signalsMod.new{ sampleRate = 44100 }:getSampleRate() == 44100)
+  sunvox.init{ offline = true, freq = 48000 }
+  check("signals.new uses the running engine's rate", signalsMod.new():getSampleRate() == sunvox.getSampleRate())
+
+  local sig = signalsMod.new{ sampleRate = SR, taps = { b = { source = "pcm" }, a = { source = "pcm", fft = false } } }
+  check("opts.taps registers taps", sig:has("a") and sig:has("b") and not sig:has("c"))
+  local l = sig:list()
+  check("list has both constructor taps", #l == 2, table.concat(l, ","))
+  sig:add("c", { source = "pcm" })
+  l = sig:list()
+  check("add appends", #l == 3 and l[3] == "c", table.concat(l, ","))
+  sig:remove("b")
+  l = sig:list()
+  check("remove drops the tap", not sig:has("b") and #l == 2 and l[2] == "c", table.concat(l, ","))
+  sig:add("b", { source = "pcm" })
+  check("a removed name can be added again", sig:has("b"))
+
+  section("E1: argument validation at the caller's line")
+  rejects("signals.new with a number errors", "first argument", function() local x = signalsMod.new(5); return x end)
+  rejects("signals.new with unknown opts key errors", "unknown key", function() local x = signalsMod.new({ rate = 1 }); return x end)
+  rejects("signals.new sampleRate 0 errors", "sampleRate", function() local x = signalsMod.new({ sampleRate = 0 }); return x end)
+  rejects("signals.new sampleRate NaN errors", "sampleRate", function() local x = signalsMod.new({ sampleRate = 0 / 0 }); return x end)
+  rejects("signals.new taps not a table errors", "taps", function() local x = signalsMod.new({ taps = 3 }); return x end)
+  rejects("add duplicate name errors", "already exists", function() local x = sig:add("a", { source = "pcm" }); return x end)
+  rejects("add empty name errors", "tap name", function() local x = sig:add("", { source = "pcm" }); return x end)
+  rejects("add numeric name errors", "tap name", function() local x = sig:add(3, { source = "pcm" }); return x end)
+  rejects("add non-table spec errors", "spec must be", function() local x = sig:add("x", 4); return x end)
+  rejects("add unknown spec key errors", "unknown key", function() local x = sig:add("x", { source = "pcm", smaples = 1 }); return x end)
+  rejects("add without module or pcm errors", "module", function() local x = sig:add("x", {}); return x end)
+  rejects("add bad source errors", "source", function() local x = sig:add("x", { source = "mic" }); return x end)
+  rejects("pcm tap with module errors", "cannot also name", function() local x = sig:add("x", { source = "pcm", module = "A" }); return x end)
+  rejects("module tap without a project errors", "needs a project", function() local x = sig:add("x", { module = "Output" }); return x end)
+  rejects("add bad channel errors", "channel", function() local x = sig:add("x", { source = "pcm", channel = 2 }); return x end)
+  rejects("add channel 'left' errors", "channel", function() local x = sig:add("x", { source = "pcm", channel = "left" }); return x end)
+  rejects("add non-power-of-2 samples with fft errors", "power of 2", function() local x = sig:add("x", { source = "pcm", samples = 500 }); return x end)
+  rejects("add samples 16 with fft errors", "samples", function() local x = sig:add("x", { source = "pcm", samples = 16 }); return x end)
+  rejects("add samples 8192 with fft errors", "samples", function() local x = sig:add("x", { source = "pcm", samples = 8192 }); return x end)
+  rejects("add samples 0 with fft off errors", "samples", function() local x = sig:add("x", { source = "pcm", fft = false, samples = 0 }); return x end)
+  rejects("add fractional samples errors", "samples", function() local x = sig:add("x", { source = "pcm", samples = 512.5 }); return x end)
+  rejects("add fft = 'yes' errors", "fft", function() local x = sig:add("x", { source = "pcm", fft = "yes" }); return x end)
+  rejects("add negative attack errors", "attack", function() local x = sig:add("x", { source = "pcm", attack = -1 }); return x end)
+  rejects("add infinite release errors", "release", function() local x = sig:add("x", { source = "pcm", release = math.huge }); return x end)
+  rejects("add floorDb 0 errors", "floorDb", function() local x = sig:add("x", { source = "pcm", floorDb = 0 }); return x end)
+  rejects("add negative peakHold errors", "peakHold", function() local x = sig:add("x", { source = "pcm", peakHold = -0.1 }); return x end)
+  rejects("add bands with fft off errors", "bands need", function() local x = sig:add("x", { source = "pcm", fft = false, bands = { a = { 1, 2 } } }); return x end)
+  rejects("add bad band range errors", "hiHz > loHz", function() local x = sig:add("x", { source = "pcm", bands = { a = { 200, 100 } } }); return x end)
+  rejects("add band that is not a table errors", "band a", function() local x = sig:add("x", { source = "pcm", bands = { a = 5 } }); return x end)
+  rejects("add empty bands errors", "at least one", function() local x = sig:add("x", { source = "pcm", bands = {} }); return x end)
+  rejects("add negative spectrumBins errors", "spectrumBins", function() local x = sig:add("x", { source = "pcm", spectrumBins = -1 }); return x end)
+  rejects("add onset unknown key errors", "unknown key", function() local x = sig:add("x", { source = "pcm", onset = { treshold = 1 } }); return x end)
+  rejects("add onset history 0 errors", "history", function() local x = sig:add("x", { source = "pcm", onset = { history = 0 } }); return x end)
+  rejects("add negative onset cooldown errors", "cooldown", function() local x = sig:add("x", { source = "pcm", onset = { cooldown = -1 } }); return x end)
+  check("failed adds leave no tap behind", not sig:has("x"))
+  sig:add("odd", { source = "pcm", fft = false, samples = 500 })
+  check("fft = false accepts a non-power-of-2 window", select(2, sig:getWaveform("odd")) == 500)
+  sig:remove("odd")
+  rejects("remove unknown tap errors", "no tap named", function() local x = sig:remove("zz"); return x end)
+  rejects("has with a bad name errors", "tap name", function() local x = sig:has(nil); return x end)
+  rejects("update NaN dt errors", "dt", function() local x = sig:update(0 / 0); return x end)
+  rejects("update negative dt errors", "dt", function() local x = sig:update(-0.1); return x end)
+  rejects("update infinite dt errors", "dt", function() local x = sig:update(math.huge); return x end)
+  rejects("update string dt errors", "dt", function() local x = sig:update("x"); return x end)
+  rejects("getLevel unknown tap errors", "no tap named", function() local x = sig:getLevel("zz"); return x end)
+  rejects("getWaveform unknown tap errors", "no tap named", function() local x = sig:getWaveform("zz"); return x end)
+  rejects("getOnset unknown tap errors", "no tap named", function() local x = sig:getOnset("zz"); return x end)
+  rejects("reset unknown tap errors", "no tap named", function() local x = sig:reset("zz"); return x end)
+  rejects("onOnset unknown tap errors", "no tap named", function() local x = sig:onOnset("zz", function() end); return x end)
+  rejects("onOnset non-function errors", "listener", function() local x = sig:onOnset("a", 3); return x end)
+  rejects("push unknown tap errors", "no tap named", function() local x = sig:push("zz", {}, 0); return x end)
+  rejects("push with a number errors", "samples must be", function() local x = sig:push("a", 5, 1); return x end)
+  rejects("push with a double buffer errors", "float or int16_t", function() local x = sig:push("a", ffi.new("double[4]"), 2); return x end)
+  rejects("push FFI buffer without frames errors", "frames", function() local x = sig:push("a", ffi.new("float[4]")); return x end)
+  rejects("push negative frames errors", "frames", function() local x = sig:push("a", { 0, 0 }, -1); return x end)
+  rejects("push channels 3 errors", "channels", function() local x = sig:push("a", { 0, 0 }, 1, 3); return x end)
+  rejects("push Lua array with a non-number errors", "not a number", function() local x = sig:push("a", { 0, "x" }, 2); return x end)
+
+  section("E1: levels from pushed PCM")
+  local lv = signalsMod.new{ sampleRate = SR }
+  for _, n in ipairs({ "lua", "f32", "i16", "sd", "right", "left" }) do
+    lv:add(n, { source = "pcm", channel = (n == "right" and 1) or (n == "left" and 0) or nil })
+  end
+  local N = 512
+  local amp = 0.5
+  local luaS = sine(750, amp, N, 2)
+  lv:push("lua", luaS, N, 2)
+  local fb = ffi.new("float[?]", N * 2)
+  local ib = ffi.new("int16_t[?]", N * 2)
+  for i = 1, N * 2 do fb[i - 1] = luaS[i]; ib[i - 1] = math.floor(luaS[i] * 32767 + 0.5) end
+  lv:push("f32", fb, N, 2)
+  lv:push("i16", ib, N, 2)
+  local fakeSd = { getFFIPointer = function() return ib end, getSampleCount = function() return N end,
+    getChannelCount = function() return 2 end, getBitDepth = function() return 16 end }
+  lv:push("sd", fakeSd)
+  if love.sound and love.sound.newSoundData then
+    local sd = love.sound.newSoundData(N, SR, 16, 2)
+    for i = 0, N - 1 do sd:setSample(i, 1, luaS[i * 2 + 1]); sd:setSample(i, 2, luaS[i * 2 + 2]) end
+    lv:add("realsd", { source = "pcm" })
+    lv:push("realsd", sd)
+  end
+  local st = {}
+  for i = 0, N - 1 do st[#st + 1] = 0; st[#st + 1] = luaS[i * 2 + 1] end
+  lv:push("right", st, N, 2)
+  lv:push("left", st, N, 2)
+  lv:update(1 / 60)
+  for _, name in ipairs({ "lua", "f32", "i16", "sd", "right", "realsd" }) do
+    if lv:has(name) then
+      local L = lv:getLevel(name)
+      check(name .. ": peak is the sine amplitude", near(L.peak, amp, 0.002), L.peak)
+      check(name .. ": rms is A / sqrt(2)", near(L.rms, amp / math.sqrt(2), 0.002), L.rms)
+      check(name .. ": db is 20*log10(rms)", near(L.db, 20 * math.log10(L.rms), 1e-9), L.db)
+    end
+  end
+  check("SoundData path covered (" .. ((love.sound and love.sound.newSoundData) and "real LÖVE SoundData" or "SoundData stand-in; love.sound is off in the test conf") .. ")", true)
+  check("channel 0 reads the left channel (silent here)", lv:getLevel("left").peak == 0)
+  lv:add("quiet", { source = "pcm" }); lv:update(1 / 60)
+  check("silence floor: a silent tap reads floorDb", lv:getLevel("quiet").db == -60 and lv:getLevel("quiet").rms == 0)
+  local L = lv:getLevel("lua")
+  check("peakHold starts at the peak", near(L.peakHold, amp, 0.002), L.peakHold)
+  local w, wc = lv:getWaveform("lua")
+  local wmax = 0
+  for i = 1, wc do wmax = math.max(wmax, math.abs(w[i])) end
+  check("waveform has `samples` entries within -1..1", wc == N and near(wmax, amp, 0.002), wc .. " " .. wmax)
+  check("getLevel returns a fresh table", lv:getLevel("lua") ~= lv:getLevel("lua"))
+
+  local ev = signalsMod.new{ sampleRate = SR }
+  ev:add("e", { source = "pcm", attack = 0.05, release = 0.2 })
+  feed(ev, "e", 500, 0.8, 800, 1 / 60)
+  local e1 = ev:getLevel("e")
+  local want = e1.rms * (1 - math.exp(-(1 / 60) / 0.05))
+  check("envelope rises with the attack time constant", near(e1.env, want, 1e-6), e1.env .. " vs " .. want)
+  for _ = 1, 60 do feed(ev, "e", 500, 0.8, 800, 1 / 60) end
+  local e2 = ev:getLevel("e")
+  check("envelope settles at the rms", near(e2.env, e2.rms, 1e-3), e2.env .. " vs " .. e2.rms)
+  local zeros = {}
+  for i = 1, 800 do zeros[i] = 0 end
+  local function silence(n) for _ = 1, n do ev:push("e", zeros, 800, 1); ev:update(1 / 60) end end
+  silence(1)
+  local e3 = ev:getLevel("e")
+  check("envelope falls with the release time constant", near(e3.env, e2.env * math.exp(-(1 / 60) / 0.2), 1e-6), e3.env)
+  check("peak drops to 0 in silence", e3.peak == 0)
+  check("peak hold stays up during the hold time", near(e3.peakHold, e2.peak, 1e-6), e3.peakHold)
+  silence(30)
+  local e4 = ev:getLevel("e")
+  check("peak hold falls after the hold time", e4.peakHold < e3.peakHold * 0.9, e4.peakHold)
+  check("silence reads floorDb", e4.db == -60, e4.db)
+  ev:reset("e")
+  check("reset clears the envelope and peak hold", ev:getLevel("e").env == 0 and ev:getLevel("e").peakHold == 0)
+
+  section("E1: FFT bands and spectrum")
+  local ff = signalsMod.new{ sampleRate = SR }
+  ff:add("m", { source = "pcm", spectrumBins = 16, attack = 0, release = 0,
+    bands = { low = { 20, 250 }, mid = { 250, 2000 }, high = { 2000, 12000 }, bass = { 60, 160 }, presence = { 3000, 6000 } } })
+  ff:add("nof", { source = "pcm", fft = false })
+  local function toneBands(freq)
+    for _ = 1, 20 do feed(ff, "m", freq, 0.6, 800) end
+    local b = ff:getBands("m")
+    local best, bv = nil, -1
+    for _, n in ipairs({ "low", "mid", "high" }) do if b[n] > bv then best, bv = n, b[n] end end
+    return best, b
+  end
+  local d, b = toneBands(120)
+  check("120 Hz: low dominates", d == "low" and b.bass > 0.7, d .. " bass " .. b.bass)
+  d, b = toneBands(1000)
+  check("1000 Hz: mid dominates", d == "mid" and b.low < 0.2 and b.high < 0.2, d)
+  check("1000 Hz: custom bass band stays low", b.bass < 0.2, b.bass)
+  d, b = toneBands(5000)
+  check("5000 Hz: high dominates", d == "high" and b.presence > 0.7, d .. " presence " .. b.presence)
+  local raw = ff:getBandsRaw("m")
+  check("raw band magnitude is near the sine amplitude (Hann sidelobes included)", raw.high > 0.6 and raw.high < 0.85, raw.high)
+  local names = ff:getBandNames("m")
+  check("band names are sorted by loHz", table.concat(names, ",") == "low,bass,mid,high,presence", table.concat(names, ","))
+  local sp, sc = ff:getSpectrum("m")
+  local function peakBin()
+    local pk, pi = -1, nil
+    for i = 1, sc do if sp[i] > pk then pk, pi = sp[i], i end end
+    return pi, pk
+  end
+  -- log bin edges sit between FFT bins, so allow one bin of slack
+  local function binOf(f) return math.floor(math.log(f / 20) / math.log(800) * 16) + 1 end
+  check("spectrum has 16 bins", sc == 16, sc)
+  local pi, pk = peakBin()
+  check("5000 Hz lands in the expected log bin", pi == binOf(5000), tostring(pi) .. " vs " .. binOf(5000))
+  check("spectrum values are within 0..1", pk <= 1 and pk > 0.7, pk)
+  toneBands(120)
+  pi = peakBin()
+  check("120 Hz lands in the expected log bin", math.abs(pi - binOf(120)) <= 1, tostring(pi) .. " vs " .. binOf(120))
+  check("getBands and getSpectrum are nil when fft = false", ff:getBands("nof") == nil and ff:getSpectrum("nof") == nil)
+  local dflt = signalsMod.new{ sampleRate = SR }
+  dflt:add("d", { source = "pcm" })
+  check("default tap has no spectrum", dflt:getSpectrum("d") == nil)
+  check("default bands are low, mid, high", table.concat(dflt:getBandNames("d"), ",") == "low,mid,high")
+
+  section("E1: onset detection")
+  for _, mode in ipairs({ true, false }) do
+    local tag = mode and "spectral flux" or "energy flux (fft = false)"
+    local od = signalsMod.new{ sampleRate = SR }
+    od:add("o", { source = "pcm", fft = mode })
+    local calls, calls2 = 0, 0
+    local un1
+    local armed = false
+    un1 = od:onOnset("o", function() calls = calls + 1; if armed then un1() end end)
+    local un2 = od:onOnset("o", function() calls2 = calls2 + 1 end)
+    local quiet = sine(200, 0.02, 800, 1)
+    local loud = sine(200, 0.8, 800, 1)
+    local function play(buf, n) for _ = 1, n do od:push("o", buf, 800, 1); od:update(1 / 60) end end
+    play(quiet, 30)
+    armed = true
+    local before = od:getOnset("o").count
+    local calls0, calls20 = calls, calls2
+    play(loud, 1)
+    local o1 = od:getOnset("o")
+    check(tag .. ": a burst after quiet triggers once", o1.triggered and o1.count == before + 1 and o1.pulse == 1,
+      tostring(o1.triggered) .. " " .. o1.count)
+    check(tag .. ": both listeners ran", calls == calls0 + 1 and calls2 == calls20 + 1, calls .. " " .. calls2)
+    play(quiet, 1)
+    play(loud, 1)
+    check(tag .. ": cooldown blocks a retrigger 33 ms later", od:getOnset("o").count == before + 1, od:getOnset("o").count)
+    local p1 = od:getOnset("o").pulse
+    play(loud, 6)
+    local p2 = od:getOnset("o").pulse
+    check(tag .. ": pulse decays", p2 < p1 and p2 > 0, p1 .. " -> " .. p2)
+    play(loud, 60)
+    check(tag .. ": pulse decays below 0.01 after a second", od:getOnset("o").pulse < 0.01, od:getOnset("o").pulse)
+    check(tag .. ": a steady tone adds no onsets", od:getOnset("o").count == before + 1, od:getOnset("o").count)
+    check(tag .. ": a listener that unsubscribed itself is not called again", calls == calls0 + 1, calls)
+    check(tag .. ": unsubscribe returns false the second time", un2() == true and un2() == false)
+    play(quiet, 30)
+    play(loud, 1)
+    check(tag .. ": a later burst triggers again", od:getOnset("o").count == before + 2, od:getOnset("o").count)
+    check(tag .. ": unsubscribed listeners are not called", calls2 == calls20 + 1 and calls == calls0 + 1, calls2 .. " " .. calls)
+    od:reset("o")
+    check(tag .. ": reset clears the onset count and pulse", od:getOnset("o").count == 0 and od:getOnset("o").pulse == 0)
+  end
+  do
+    local od = signalsMod.new{ sampleRate = SR }
+    od:add("o", { source = "pcm" })
+    local order = {}
+    local unB
+    od:onOnset("o", function() order[#order + 1] = "a"; unB() end)
+    unB = od:onOnset("o", function() order[#order + 1] = "b" end)
+    od:onOnset("o", function() order[#order + 1] = "c" end)
+    for _ = 1, 30 do od:push("o", sine(200, 0.02, 800, 1), 800, 1); od:update(1 / 60) end
+    od:push("o", sine(200, 0.8, 800, 1), 800, 1); od:update(1 / 60)
+    check("a listener removed by an earlier listener during dispatch is skipped", table.concat(order, ",") == "a,c", table.concat(order, ","))
+    local bad = signalsMod.new{ sampleRate = SR }
+    bad:add("o", { source = "pcm" })
+    local un
+    un = bad:onOnset("o", function() un(); error("listener failed") end)
+    for _ = 1, 30 do bad:push("o", sine(200, 0.02, 800, 1), 800, 1); bad:update(1 / 60) end
+    bad:push("o", sine(200, 0.8, 800, 1), 800, 1)
+    local e = errmsg(bad.update, bad, 1 / 60)
+    check("a listener error propagates", e ~= nil and e:find("listener failed", 1, true) ~= nil, e)
+    check("...and update still works afterwards", pcall(bad.update, bad, 1 / 60))
+  end
+
+  section("E1: no garbage per update")
+  do
+    local g = signalsMod.new{ sampleRate = SR }
+    g:add("p", { source = "pcm", spectrumBins = 16 })
+    g:add("q", { source = "pcm", fft = false })
+    local blk = sine(440, 0.5, 800, 2)
+    for _ = 1, 50 do g:push("p", blk, 800, 2); g:push("q", blk, 800, 2); g:update(1 / 60) end
+    collectgarbage(); collectgarbage()
+    local m0 = collectgarbage("count")
+    for _ = 1, 600 do g:push("p", blk, 800, 2); g:push("q", blk, 800, 2); g:update(1 / 60) end
+    local growth = collectgarbage("count") - m0
+    check("600 updates of two taps allocate almost nothing", growth < 20, ("%.1f KB"):format(growth))
+  end
+
+  section("E1: module taps, D0 output tap and overlay")
+  do
+    local proj = sunvox.new()
+    proj:buildGraph({ scaled = "real", modules = {
+      { name = "Gen", type = "Generator", ctls = { Volume = 90, Waveform = 0 } },
+    }, routes = { { "Gen", "Output" } } })
+    local ms = signalsMod.new(proj, { sampleRate = SR })
+    check("signals.new(proj) keeps the project", ms:getProject() == proj)
+    ms:add("gen", { module = "Gen", spectrumBins = 8 })
+    ms:add("out", { module = "Output", channel = 0 })
+    ms:add("master", { source = "pcm", spectrumBins = 16 })
+    rejects("module tap on an unknown module errors at the caller", "not found", function() local x = ms:add("nope", { module = "Nope" }); return x end)
+    local pe = errmsg(function() ms:push("gen", { 0 }, 1) end)
+    check("push to a module tap errors", pe ~= nil and pe:find("module tap", 1, true) ~= nil, pe)
+    ms:update(1 / 60)
+    check("silent module tap reads silence", ms:getLevel("gen").rms == 0)
+    proj:note("Gen", "A4", 1)
+    for _ = 1, 20 do sunvox.render(800); ms:update(1 / 60) end
+    local lg = ms:getLevel("gen")
+    check("module tap on a sounding Generator has a level", lg.rms > 0.05 and lg.peak > lg.rms, lg.rms)
+    check("Output module tap has a level", ms:getLevel("out").rms > 0.05, ms:getLevel("out").rms)
+    local bg = ms:getBandsRaw("gen")
+    check("Generator at A4 (440 Hz) lands in mid", bg.mid > bg.low and bg.mid > bg.high, bg.low .. " " .. bg.mid .. " " .. bg.high)
+    local _, wn = ms:getWaveform("gen")
+    check("module tap waveform has `samples` entries", wn == 512, wn)
+
+    local function fakeSoundData(n)
+      local mem = ffi.new("int16_t[?]", math.max(n, 1) * 2)
+      return { mem = mem, frames = n, getFFIPointer = function() return mem end }
+    end
+    local src = { queued = {}, capacity = 7 }
+    function src:getFreeBufferCount() return self.capacity - #self.queued end
+    function src:queue(sd) self.queued[#self.queued + 1] = sd; return true end
+    function src:play() end
+    function src:pause() end
+    function src:stop() self.queued = {} end
+    function src:isPlaying() return true end
+    local tapped = 0
+    local o = outputMod.new{ block = 480, buffers = 7, _source = src, _newSoundData = fakeSoundData,
+      tap = function(samples, frames) tapped = tapped + ms:push("master", samples, frames, 2) end }
+    check("output with a signals tap starts", o ~= nil)
+    if o then
+      for _ = 1, 10 do
+        src.queued = {}
+        o:update()
+        ms:update(1 / 60)
+      end
+      o:close()
+    end
+    check("output tap pushed frames into the master tap", tapped > 0, tapped)
+    local lm = ms:getLevel("master")
+    check("master PCM tap hears the Generator", lm.rms > 0.05, lm.rms)
+    check("master level agrees with the Output module tap", math.abs(lm.db - ms:getLevel("out").db) < 6,
+      lm.db .. " vs " .. ms:getLevel("out").db)
+
+    local ov = overlayMod.new{ proj = proj, signals = ms, visible = true }
+    local snap = ov:getSnapshot()
+    check("overlay snapshot has a signals section", snap.signals and #snap.signals.taps == 3, snap.signals and #snap.signals.taps)
+    local tn = {}
+    for _, t in ipairs(snap.signals and snap.signals.taps or {}) do tn[#tn + 1] = t.name end
+    check("overlay signals taps are in add order", table.concat(tn, ",") == "gen,out,master", table.concat(tn, ","))
+    check("overlay signals tap carries bands", snap.signals and snap.signals.taps[1].bands and #snap.signals.taps[1].bands == 3)
+    local okDraw, drawErr = pcall(ov.draw, ov)
+    check("overlay draws the signals section without error", okDraw, drawErr)
+    rejects("overlay.new rejects a non-signals object", "signals", function() local x = overlayMod.new({ signals = {} }); return x end)
+    local tel = ms:getTelemetry()
+    check("telemetry is plain data", tel.sampleRate == SR and tel.taps[3].source == "pcm" and tel.taps[1].source == "module")
+    ms:reset()
+    check("reset() without a name resets every tap", ms:getOnset("gen").count == 0 and ms:getLevel("gen").env == 0)
+    proj:close()
+  end
+end
+
+-- E1 Signal bench smoke, in its own function.
+function T.signalBenchSmoke()
+  section("Signal bench smoke (examples/signal_bench/main.lua)")
+  local path = "examples/signal_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/signal_bench/main.lua is present", false)
+    return
+  end
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io,
+  }, { __index = _G })
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, {})
+  check("Signal bench love.load succeeds", okChunk and okLoad, chunkErr or loadErr)
+  local b = type(envLove.getSignalBench) == "function" and envLove.getSignalBench() or nil
+  check("Signal bench exposes its state", b ~= nil and b.signals ~= nil, b and b.status)
+  if okLoad and b and b.signals then
+    local okRun, runErr = true, nil
+    local function drain()
+      -- the test device may not consume queued buffers; stop() frees them so the output keeps rendering
+      if b.output and not b.output:isClosed() then
+        local s = b.output:getSource()
+        if s:getFreeBufferCount() == 0 then s:stop() end
+      end
+    end
+    local function listen(n)
+      for _ = 1, n do
+        drain()
+        local ok, e = pcall(envLove.update, 1 / 60)
+        if not ok then okRun, runErr = false, e; return end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    check("Signal bench has four taps", #b.signals:list() == 4, table.concat(b.signals:list(), ","))
+    listen(150)
+    local m = b.signals:getLevel("master")
+    check("Signal bench master tap hears the music", m.rms > 0.01, m.rms)
+    local heard = 0
+    for _, n in ipairs({ "kick", "bass", "arp" }) do
+      if b.signals:getOnset(n).count > 0 or b.signals:getLevel(n).peakHold > 0.01 then heard = heard + 1 end
+    end
+    check("Signal bench module taps see their modules", heard == 3, heard)
+    check("Signal bench counts master onsets", b.signals:getOnset("master").count > 0, b.signals:getOnset("master").count)
+    local bands = b.signals:getBands("master")
+    check("Signal bench master bands respond", bands and (bands.low > 0.05 or bands.mid > 0.05), bands and bands.low)
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Signal bench draws, no error", okDraw, drawErr)
+    for _, k in ipairs({ "1", "2", "3" }) do key(k) end
+    listen(10)
+    key("space")
+    check("Space pauses the beat", envLove.getSignalBench().paused == true and not b.clock:isRunning())
+    check("Space leaves the output running", not b.output or not b.output:isPaused())
+    listen(60)
+    local silent = true
+    for _, n in ipairs(b.signals:list()) do if b.signals:getLevel(n).rms > 0 then silent = false end end
+    check("with the beat paused, all four taps fall to silence (no frozen scope)", silent and b.proj:activeTracks() == 0)
+    local peaks = {}
+    for _, k in ipairs({ "1", "2", "3" }) do
+      key(k)
+      local mx = 0
+      for _ = 1, 20 do listen(1); mx = math.max(mx, b.signals:getLevel("master").peak) end
+      peaks[k] = mx
+      listen(90)
+    end
+    check("keys 1-3 still play while the beat is paused", peaks["1"] > 0.005 and peaks["2"] > 0.005 and peaks["3"] > 0.005,
+      ("%.3f %.3f %.3f"):format(peaks["1"], peaks["2"], peaks["3"]))
+    silent = true
+    for _, n in ipairs(b.signals:list()) do if b.signals:getLevel(n).rms > 0 then silent = false end end
+    check("manual hits ring out and leave no stuck notes", silent and b.proj:activeTracks() == 0, b.proj:activeTracks())
+    key("space")
+    listen(60)
+    check("Space resumes the beat", envLove.getSignalBench().paused == false and b.clock:isRunning())
+    check("the music returns after resume", b.signals:getLevel("master").rms > 0.005, b.signals:getLevel("master").rms)
+    check("overlay starts hidden", b.overlay and not b.overlay:isVisible())
+    key("f3")
+    check("F3 shows the overlay", b.overlay:isVisible())
+    local snap = b.overlay:getSnapshot()
+    check("overlay snapshot has the signals section", snap.signals and #snap.signals.taps == 4)
+    okDraw, drawErr = pcall(envLove.draw)
+    check("Signal bench runs its controls and draws with the overlay, no error", okRun and okDraw, runErr or drawErr)
+  end
+  if b and b.clock then pcall(b.clock.stop, b.clock) end
+  pcall(envLove.quit)
+  sunvox.setAudioTimeSource(nil)
+  collectgarbage(); collectgarbage()
+end
+
+  T.e1Tests()
+  T.signalBenchSmoke()
   T.r5Tests()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
