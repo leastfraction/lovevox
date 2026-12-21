@@ -1,6 +1,6 @@
 --- Debug overlay for lovevox (D5): a lightweight, toggleable HUD showing live telemetry from the clock,
 --- LÖVE output (D0), buses (D3), macros (D1), cues (D2), a data pack (D4), signals (v1.4 E1), a space
---- (v1.4 E2 + E3), the voice manager and roaming (v1.4 E4) and the project.
+--- (v1.4 E2 + E3), the voice manager and roaming (v1.4 E4), adaptive music and mutation (v1.4 E5 + E6) and the project.
 --- require("sunvox.overlay") from the repo root.
 --
 -- Every subsystem is optional: only the ones passed to overlay.new appear. The overlay only reads public
@@ -21,7 +21,7 @@ end
 local function show(v) if type(v) == "string" then return ("%q"):format(v) end return tostring(v) end
 
 local KEYS = { proj = true, clock = true, output = true, buses = true, macros = true, cues = true, pack = true,
-  signals = true, space = true, voices = true, roaming = true, toggleKey = true, compactKey = true, visible = true, x = true, y = true, width = true, compact = true,
+  signals = true, space = true, voices = true, roaming = true, adaptive = true, mutate = true, toggleKey = true, compactKey = true, visible = true, x = true, y = true, width = true, compact = true,
   title = true, scale = true }
 
 local function checkBool(v, what)
@@ -35,7 +35,7 @@ end
 local function hasFn(o, f) return type(o) == "table" and type(o[f]) == "function" end
 
 --- overlay.new(opts) -> overlay.
---- Subsystems (all optional): proj, clock, output, buses, macros, cues, pack, signals, space, voices, roaming.
+--- Subsystems (all optional): proj, clock, output, buses, macros, cues, pack, signals, space, voices, roaming, adaptive, mutate.
 --- Look: toggleKey ("f3"), compactKey (nil; a key that toggles compact mode), visible (false), x (12), y (12),
 --- width (360), compact (false), title ("lovevox"), scale (1).
 function overlay.new(opts)
@@ -53,7 +53,7 @@ function overlay.new(opts)
   end
   local checks = { proj = "activeTracks", clock = "getBeat", output = "getQueueDepth", buses = "getState",
     macros = "getNames", cues = "getActive", pack = "getReloadCount", signals = "getTelemetry", space = "getTelemetry", voices = "getTelemetry",
-    roaming = "getTelemetry" }
+    roaming = "getTelemetry", adaptive = "getTelemetry", mutate = "getTelemetry" }
   for k, f in pairs(checks) do
     if opts[k] ~= nil and not hasFn(opts[k], f) then
       error(fn .. ": " .. k .. " does not look like a lovevox " .. k .. " object (no " .. f .. ")", 2)
@@ -70,7 +70,7 @@ function overlay.new(opts)
   return setmetatable({
     proj = opts.proj, clock = opts.clock, output = opts.output, buses = opts.buses, macros = opts.macros,
     cues = opts.cues, pack = opts.pack, signals = opts.signals,
-    space = opts.space, voices = opts.voices, roaming = opts.roaming,
+    space = opts.space, voices = opts.voices, roaming = opts.roaming, adaptive = opts.adaptive, mutate = opts.mutate,
     toggleKey = opts.toggleKey == nil and "f3" or opts.toggleKey,
     compactKey = opts.compactKey or false,
     visible = opts.visible == true, compact = opts.compact == true,
@@ -211,6 +211,14 @@ function Overlay:getSnapshot()
   if self.roaming then
     local t = call(self.roaming, "getTelemetry")
     s.roaming = type(t) == "table" and t or {}
+  end
+  if self.adaptive then
+    local t = call(self.adaptive, "getTelemetry")
+    s.adaptive = type(t) == "table" and t or {}
+  end
+  if self.mutate then
+    local t = call(self.mutate, "getTelemetry")
+    s.mutate = type(t) == "table" and t or {}
   end
   return s
 end
@@ -429,6 +437,37 @@ function Overlay:draw()
         r.on and "on " or "off", f("%.1f", r.freq), tostring(r.station or "-"), f("%.2f", r.signal_clarity),
         f("%.2f", r.static), tostring(r.key or "-")), r.on and nil or COL.dim,
         { bar = { frac = clamp01(r.signal_clarity or 0), colour = COL.level } })
+    end
+  end
+
+  local ad = s.adaptive
+  if ad then
+    local stLabel = tostring(ad.state or "-")
+    if ad.pendingState then stLabel = stLabel .. " -> " .. tostring(ad.pendingState) end
+    head(("adaptive   state %s   key %s"):format(stLabel, tostring(ad.key or "-")))
+    if (ad.radioClarity or 0) > 0 or ad.radioStation then
+      add(("  radio %-10s clarity %s"):format(tostring(ad.radioStation or "-"):sub(1, 10), f("%.2f", ad.radioClarity)),
+        nil, { bar = { frac = clamp01(ad.radioClarity or 0), colour = COL.macro } })
+    end
+    for _, l in ipairs(ad.layers or {}) do
+      local thinTag = (l.thinWithRadio or 0) > 0 and ("  thin " .. f("%.1f", l.thinWithRadio)) or ""
+      add(("  %-10s eff %s (base %s)%s"):format(tostring(l.id):sub(1, 10), f("%.2f", l.effectiveGain),
+        f("%.2f", l.gain), thinTag), nil,
+        { bar = { frac = clamp01(l.effectiveGain or 0), colour = COL.level, marker = clamp01(l.targetGain or 0) } })
+    end
+  end
+
+  local mu = s.mutate
+  if mu then
+    head(("mutate   drift %s   params %s   bursts %s"):format(f("%.2f", mu.drift),
+      tostring(mu.paramCount or 0), tostring(mu.mutations or 0)))
+    add(("  drift %s   walk %s"):format(f("%.2f", mu.drift), f("%+.2f", mu.driftWalk)), nil,
+      { bar = { frac = clamp01(mu.drift or 0), colour = COL.duck } })
+    for _, sw in ipairs(mu.swaps or {}) do
+      local ag = sw.gains and sw.gains[sw.active] or 0
+      add(("  swap %-8s %-10s %s%s"):format(tostring(sw.id):sub(1, 8), tostring(sw.active or "-"):sub(1, 10),
+        tostring(sw.curve or "equal_power"), sw.fading and (" (" .. f("%.0f%%", (sw.progress or 0) * 100) .. ")") or ""),
+        nil, { bar = { frac = clamp01(ag), colour = COL.macro } })
     end
   end
 

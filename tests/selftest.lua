@@ -10259,6 +10259,417 @@ function T.r5Tests()
       if not ok then check("C03: skipjack_v13 conf test", false, tostring(err)) end
     end
   end
+
+  -- =======================================================================================================
+  -- v1.4 E5 (sunvox/adaptive.lua) + E6 (sunvox/mutate.lua) + overlay telemetry
+  -- =======================================================================================================
+  section("E5: adaptive.lua loading, key parsing, validation and caller-line errors")
+  local adaptiveMod = require("sunvox.adaptive")
+  local mutateMod = require("sunvox.mutate")
+  local spaceMod = require("sunvox.space")
+  local roamingMod = require("sunvox.roaming")
+  local overlayMod = require("sunvox.overlay")
+  check("adaptive.lua loads", type(adaptiveMod) == "table" and type(adaptiveMod.new) == "function")
+  check("mutate.lua loads", type(mutateMod) == "table" and type(mutateMod.new) == "function")
+
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    package.loaded["lib.sunvox.music"] = musicMod
+    package.loaded["lib.sunvox.rng"] = rngMod
+    package.loaded["lib.sunvox.units"] = require("sunvox.units")
+    local vBefore = #violations
+    local adV = loadStrict("sunvox/adaptive.lua", "lib.sunvox.adaptive")
+    local muV = loadStrict("sunvox/mutate.lua", "lib.sunvox.mutate")
+    check("adaptive.lua vendored load under strict globals", type(adV) == "table" and #violations == vBefore)
+    check("mutate.lua vendored load under strict globals", type(muV) == "table" and #violations == vBefore)
+    package.loaded["lib.sunvox"] = nil
+    package.loaded["lib.sunvox.music"] = nil
+    package.loaded["lib.sunvox.rng"] = nil
+    package.loaded["lib.sunvox.units"] = nil
+  end
+
+  do
+    local kd = adaptiveMod.parseKey("D")
+    check("parseKey 'D' -> D major pc 2", kd.root == "D" and kd.rootPc == 2 and kd.scale == "major" and kd.rootNote == "D4")
+    local kam = adaptiveMod.parseKey("Am")
+    check("parseKey 'Am' -> A minor pc 9", kam.root == "A" and kam.rootPc == 9 and kam.scale == "minor")
+    local kfsm = adaptiveMod.parseKey("F#m")
+    check("parseKey 'F#m' -> F# minor pc 6", kfsm.root == "F#" and kfsm.rootPc == 6 and kfsm.scale == "minor")
+    local kbb = adaptiveMod.parseKey("Bb")
+    check("parseKey 'Bb' -> Bb major pc 10", kbb.root == "Bb" and kbb.rootPc == 10 and kbb.scale == "major")
+    local kdor = adaptiveMod.parseKey("C# dorian")
+    check("parseKey 'C# dorian' -> C# dorian pc 1", kdor.root == "C#" and kdor.rootPc == 1 and kdor.scale == "dorian")
+    local ktbl = adaptiveMod.parseKey({ root = "Eb3", scale = "lydian" })
+    check("parseKey table -> Eb lydian Eb3 pc 3", ktbl.root == "Eb" and ktbl.rootNote == "Eb3" and ktbl.rootPc == 3 and ktbl.scale == "lydian")
+    rejects("parseKey empty string errors", "empty", function() local x = adaptiveMod.parseKey(""); return x end)
+    rejects("parseKey bogus root errors", "invalid key", function() local x = adaptiveMod.parseKey("H#"); return x end)
+    rejects("parseKey unknown scale errors", "unknown scale", function() local x = adaptiveMod.parseKey("D blarg"); return x end)
+    rejects("parseKey number errors", "string or table", function() local x = adaptiveMod.parseKey(42); return x end)
+  end
+
+  do
+    rejects("adaptive.new invalid proj errors", "sunvox Project", function() local x = adaptiveMod.new(123); return x end)
+    rejects("adaptive.new unknown opts key errors", "unknown opts key", function() local x = adaptiveMod.new(nil, { bogus = 1 }); return x end)
+    rejects("adaptive.new NaN defaultFade errors", "defaultFade", function() local x = adaptiveMod.new(nil, { defaultFade = 0 / 0 }); return x end)
+    rejects("adaptive.new negative defaultFade errors", "defaultFade", function() local x = adaptiveMod.new(nil, { defaultFade = -0.1 }); return x end)
+    rejects("adaptive.new bad defaultQuantize errors", "defaultQuantize", function() local x = adaptiveMod.new(nil, { defaultQuantize = "week" }); return x end)
+    local am = adaptiveMod.new(nil)
+    rejects("addLayer empty id errors", "non-empty string", function() local x = am:addLayer("", {}); return x end)
+    rejects("addLayer gain > 1 errors", "gain", function() local x = am:addLayer("pad", { gain = 2 }); return x end)
+    rejects("addLayer thinWithRadio < 0 errors", "thinWithRadio", function() local x = am:addLayer("pad", { thinWithRadio = -0.5 }); return x end)
+    rejects("addLayer macro without macros errors", "requires macros", function() local x = am:addLayer("pad", { macro = "m" }); return x end)
+    rejects("addLayer module without proj errors", "proj is nil", function() local x = am:addLayer("pad", { module = "A" }); return x end)
+    rejects("setState unknown state errors", "unknown state", function() local x = am:setState("nope"); return x end)
+    rejects("update negative dt errors", "dt", function() local x = am:update(-0.1); return x end)
+  end
+
+  section("E5: adaptive layers, states, immediate & quantized switching, pending replacement, stingers")
+  do
+    local p = sunvox.new()
+    p:buildGraph({
+      modules = {
+        { name = "G1", type = "Generator" },
+        { name = "AmpPad", type = "Amplifier", ctls = { Volume = 0 } },
+        { name = "AmpBass", type = "Amplifier", ctls = { Volume = 0 } },
+      },
+      routes = {
+        { "G1", "AmpPad" }, { "AmpPad", "Output" },
+        { "G1", "AmpBass" }, { "AmpBass", "Output" },
+      },
+    })
+    local clk = clockMod.new(p, { bpm = 120, beatsPerBar = 4 })
+    local mac = macrosMod.new()
+    mac:add("pad_g", { min = 0, max = 1, default = 0 })
+    mac:add("mood", { min = 0, max = 1, default = 0 })
+    local q = cuesMod.new{ proj = p, clock = clk }
+    local stingerCueCount = 0
+    q:defineCue("sting", { { fn = function() stingerCueCount = stingerCueCount + 1 end } })
+
+    local entered, left, fnStingers = {}, {}, {}
+    local padVals, bassVals = {}, {}
+
+    local am = adaptiveMod.new(p, {
+      clock = clk, macros = mac, cues = q, defaultFade = 0.5,
+    })
+    am:addLayer("pad", {
+      module = "AmpPad", ctl = "Volume", min = 0, max = 256,
+      macro = "pad_g", gain = 0, thinWithRadio = 0.6,
+      onUpdate = function(g) padVals[#padVals + 1] = g end,
+    })
+    am:addLayer("bass", {
+      module = "AmpBass", ctl = "Volume", min = 0, max = 256,
+      gain = 0, -- thinWithRadio defaults to 0 (opt-in!)
+      onUpdate = function(g) bassVals[#bassVals + 1] = g end,
+    })
+    am:addState("ambient", {
+      layers = { pad = 1.0, bass = 0.5 },
+      macros = { mood = 0.2 },
+      stinger = "sting",
+      onEnter = function(from) entered[#entered + 1] = { from = from, to = "ambient" } end,
+      onLeave = function(to) left[#left + 1] = { from = "ambient", to = to } end,
+    })
+    am:addState("pulse", {
+      layers = { pad = 0.4, bass = 1.0 },
+      macros = { mood = 0.9 },
+      stinger = function(from, to) fnStingers[#fnStingers + 1] = { from = from, to = to } end,
+      onEnter = function(from) entered[#entered + 1] = { from = from, to = "pulse" } end,
+    })
+    am:addState("dream", {
+      layers = { pad = 0.8, bass = 0.0 },
+      onEnter = function(from) entered[#entered + 1] = { from = from, to = "dream" } end,
+    })
+
+    -- Immediate switch
+    am:setState("ambient", { quantize = "immediate", fade = 0.4 })
+    check("immediate switch activates ambient immediately", am:getState() == "ambient" and am:getPendingState() == nil)
+    check("string stinger fired cue", stingerCueCount == 1)
+    check("onEnter fired for ambient", #entered == 1 and entered[1].to == "ambient" and entered[1].from == nil)
+
+    -- Advance fade halfway (0.2s of 0.4s)
+    am:update(0.2)
+    check("pad halfway fade", math.abs(am:getLayer("pad").gain - 0.5) < 1e-4)
+    check("bass halfway fade", math.abs(am:getLayer("bass").gain - 0.25) < 1e-4)
+    am:update(0.25)
+    check("pad completed fade to 1.0", math.abs(am:getLayer("pad").gain - 1.0) < 1e-4)
+    check("bass completed fade to 0.5", math.abs(am:getLayer("bass").gain - 0.5) < 1e-4)
+    check("pad macro updated to 1.0", math.abs(mac:get("pad_g") - 1.0) < 1e-4)
+    local ampPadReal = p:getLastWritten("AmpPad", "Volume")
+    check("AmpPad written to SunVox at ~256", ampPadReal == 256, tostring(ampPadReal))
+
+    -- Quantized bar-line switch + pending replacement
+    clk:start()
+    clk:update(0.25) -- beat 0.5 (120 bpm = 2 beats/sec)
+    am:setState("pulse", { quantize = "bar", fade = 0 })
+    check("bar switch sets pendingState='pulse' and keeps current='ambient'",
+      am:getState() == "ambient" and am:getPendingState() == "pulse")
+
+    -- Replace pending switch before bar line with 'dream'
+    am:setState("dream", { quantize = "bar", fade = 0 })
+    check("replacing pending switch updates pendingState to 'dream'",
+      am:getState() == "ambient" and am:getPendingState() == "dream")
+
+    -- Advance past bar 1 (beat 4.0 = 2.0s total; currently at 0.25s)
+    for _ = 1, 20 do
+      clk:update(0.1)
+      am:update(0.1)
+    end
+    check("bar boundary switched to 'dream' (not stale 'pulse')",
+      am:getState() == "dream" and am:getPendingState() == nil)
+    check("stale pulse stinger never fired", #fnStingers == 0)
+    check("onLeave fired for ambient -> dream", #left == 1 and left[1].to == "dream")
+    check("dream layer gains applied", math.abs(am:getLayer("pad").gain - 0.8) < 1e-4 and math.abs(am:getLayer("bass").gain - 0.0) < 1e-4)
+
+    -- Beat-quantized switch to pulse with fn stinger
+    clk:update(0.1)
+    am:setState("pulse", { quantize = "beat", fade = 0 })
+    check("beat switch pending 'pulse'", am:getPendingState() == "pulse")
+    for _ = 1, 8 do
+      clk:update(0.1)
+      am:update(0.1)
+    end
+    check("beat switch activated 'pulse'", am:getState() == "pulse" and am:getPendingState() == nil)
+    check("function stinger fired on pulse", #fnStingers == 1 and fnStingers[1].from == "dream" and fnStingers[1].to == "pulse")
+
+    -- Remove layer & state
+    check("removeLayer returns true then false", am:removeLayer("bass") == true and am:removeLayer("bass") == false)
+    check("removeState returns true then false", am:removeState("dream") == true and am:removeState("dream") == false)
+
+    clk:stop()
+    p:close()
+  end
+
+  section("E5: key tracking, deduping, followRadio (opt-in thinning) and followSpace")
+  do
+    local p = sunvox.new()
+    p:buildGraph({
+      modules = {
+        { name = "G", type = "Generator" },
+        { name = "AmpRadio", type = "Amplifier", ctls = { Volume = 256 } },
+      },
+      routes = { { "G", "AmpRadio" }, { "AmpRadio", "Output" } },
+    })
+    local sp = spaceMod.new(p, { mode = "graph", smoothing = 0 })
+    sp:addNode("lobby", { reception = 1.0, key = "C" })
+    sp:addNode("vault", { reception = 0.0, key = "Eb minor" })
+    sp:addEdge("lobby", "vault", { bleed = 0.2, fade = 0 })
+    sp:setLocation("lobby")
+    local rm = roamingMod.new(sp)
+    local radio = rm:addRadio("handheld", {
+      stations = {
+        { id = "jazz", freq = 88.5, key = "D" },
+        { id = "noir", freq = 96.0, key = "Am" },
+      },
+      freq = 88.5, on = true, smoothing = 0, keyThreshold = 0.3,
+    })
+
+    local keyEvents = {}
+    local layerKeyEvents = {}
+    local am = adaptiveMod.new(p, {
+      onKeyChange = function(k) keyEvents[#keyEvents + 1] = k.raw end,
+    })
+    am:addLayer("pad", {
+      gain = 1.0, thinWithRadio = 0.6,
+      onKeyChange = function(k) layerKeyEvents[#layerKeyEvents + 1] = k.root .. ":" .. k.scale end,
+    })
+    am:addLayer("bass", { gain = 1.0 }) -- thinWithRadio = 0 (not opted in!)
+
+    -- Deduping check
+    am:setKey("G")
+    am:setKey("G major")
+    check("setKey dedupes identical root+scale", #keyEvents == 1 and #layerKeyEvents == 1)
+    local sc = am:getScale(3)
+    check("getScale returns sunvox.music Scale", sc ~= nil and sc:getNote(1) == sunvox.noteNumber("G3"))
+
+    -- Follow radio + space
+    am:followRadio(radio, { keyThreshold = 0.35 })
+    am:followSpace(sp)
+
+    sp:update(0.016); rm:update(0.016); am:update(0.016)
+    check("followRadio switches key to tuned station 'D'", am:getKey().root == "D" and am:getKey().scale == "major")
+    check("opted-in pad layer thinned by 0.6 at full clarity", math.abs(am:getLayer("pad").effectiveGain - 0.4) < 1e-4,
+      tostring(am:getLayer("pad").effectiveGain))
+    check("non-opted-in bass layer untouched by radio clarity", math.abs(am:getLayer("bass").effectiveGain - 1.0) < 1e-4,
+      tostring(am:getLayer("bass").effectiveGain))
+
+    -- Retune to 96.0 -> Am
+    radio:tune("noir")
+    sp:update(0.016); rm:update(0.016); am:update(0.016)
+    check("retuning radio shifts key to 'Am'", am:getKey().root == "A" and am:getKey().scale == "minor")
+
+    -- Move to vault (reception 0) -> clarity drops to 0, pad restores, space key 'Eb minor' takes over
+    sp:setLocation("vault")
+    sp:update(0.016); rm:update(0.016); am:update(0.016)
+    check("lost radio reception restores pad effectiveGain to 1.0", math.abs(am:getLayer("pad").effectiveGain - 1.0) < 1e-4)
+    check("followSpace takes over key when radio loses lock", am:getKey().root == "Eb" and am:getKey().scale == "minor")
+
+    -- Detach radio
+    am:followRadio(nil)
+    check("followRadio(nil) detaches cleanly", am:getTelemetry().radioClarity == 0)
+    p:close()
+  end
+
+  section("E6: mutate.lua validation, swaps (equal_power & linear + mid-fade retarget)")
+  do
+    rejects("mutate.new invalid proj errors", "sunvox Project", function() local x = mutateMod.new(42); return x end)
+    rejects("mutate.new unknown opts key errors", "unknown opts key", function() local x = mutateMod.new(nil, { nope = 1 }); return x end)
+    rejects("mutate.new drift > 1 errors", "drift", function() local x = mutateMod.new(nil, { drift = 1.5 }); return x end)
+    rejects("mutate.new bad curve errors", "defaultCurve", function() local x = mutateMod.new(nil, { defaultCurve = "cubic" }); return x end)
+
+    local p = sunvox.new()
+    p:buildGraph({
+      modules = {
+        { name = "G", type = "Generator" },
+        { name = "LegA", type = "Amplifier", ctls = { Volume = 256 } },
+        { name = "LegB", type = "Amplifier", ctls = { Volume = 0 } },
+        { name = "Flt", type = "Filter", ctls = { Freq = 4000 } },
+      },
+      routes = {
+        { "G", "LegA" }, { "LegA", "Flt" },
+        { "G", "LegB" }, { "LegB", "Flt" },
+        { "Flt", "Output" },
+      },
+    })
+
+    local completed = {}
+    local mut = mutateMod.new(p, { seed = 1337 })
+    mut:addSwap("synth", {
+      variants = {
+        warm = { module = "LegA", ctl = "Volume", min = 0, max = 256 },
+        fm   = { module = "LegB", ctl = "Volume", min = 0, max = 256 },
+      },
+      initial = "warm",
+      fade = 1.0,
+      onComplete = function(id, active) completed[#completed + 1] = { id = id, active = active } end,
+    })
+    check("swap starts with initial variant=1, other=0",
+      mut:getSwap("synth").gains.warm == 1 and mut:getSwap("synth").gains.fm == 0)
+    check("default swap curve is equal_power", mut:getSwap("synth").curve == "equal_power")
+
+    -- Equal-power midpoint check: a^2 + b^2 == 1
+    mut:swapTo("synth", "fm")
+    mut:update(0.5)
+    local mid = mut:getSwap("synth")
+    local power = mid.gains.warm * mid.gains.warm + mid.gains.fm * mid.gains.fm
+    check("equal_power midpoint maintains unit power (a^2 + b^2 ≈ 1)", math.abs(power - 1.0) < 1e-4,
+      ("warm=%.4f fm=%.4f p=%.4f"):format(mid.gains.warm, mid.gains.fm, power))
+    check("equal_power midpoint gains ≈ 0.7071", math.abs(mid.gains.warm - math.sqrt(0.5)) < 1e-4)
+
+    -- Mid-fade retarget back to warm: no discontinuous jump!
+    local warmBefore = mid.gains.warm
+    mut:swapTo("synth", "warm", { fade = 0.5 })
+    mut:update(0.0)
+    local warmAfterStart = mut:getSwap("synth").gains.warm
+    check("mid-fade retarget starts smoothly from current gain", math.abs(warmAfterStart - warmBefore) < 1e-5)
+    mut:update(0.5)
+    local done = mut:getSwap("synth")
+    check("retargeted swap completes to warm=1, fm=0", done.gains.warm == 1 and done.gains.fm == 0 and not done.fading)
+    check("onComplete fired once with warm", #completed == 1 and completed[1].active == "warm")
+    check("SunVox LegA written to 256, LegB to 0",
+      p:getLastWritten("LegA", "Volume") == 256 and p:getLastWritten("LegB", "Volume") == 0)
+
+    -- Linear curve check
+    mut:swapTo("synth", "fm", { fade = 1.0, curve = "linear" })
+    mut:update(0.5)
+    local linMid = mut:getSwap("synth")
+    check("linear midpoint gains are 0.5 / 0.5",
+      math.abs(linMid.gains.warm - 0.5) < 1e-4 and math.abs(linMid.gains.fm - 0.5) < 1e-4)
+    mut:update(0.5)
+    check("linear swap completes to fm=1", mut:getSwap("synth").gains.fm == 1 and #completed == 2)
+
+    rejects("swapTo unknown swap errors", "unknown swap", function() local x = mut:swapTo("nope", "warm"); return x end)
+    rejects("swapTo unknown variant errors", "unknown variant", function() local x = mut:swapTo("synth", "nope"); return x end)
+    check("removeSwap returns true then false", mut:removeSwap("synth") == true and mut:removeSwap("synth") == false)
+    p:close()
+  end
+
+  section("E6: seeded bounded mutation, determinism, drift macro two-way sync, walks & driftTargets")
+  do
+    local p = sunvox.new()
+    p:buildGraph({
+      modules = {
+        { name = "G", type = "Generator" },
+        { name = "Flt", type = "Filter", ctls = { Freq = 4000 } },
+      },
+      routes = { { "G", "Flt" }, { "Flt", "Output" } },
+    })
+    local mac1 = macrosMod.new()
+    local mut1 = mutateMod.new(p, { seed = 4242, macros = mac1, drift = 0.0 })
+    local mut2 = mutateMod.new(nil, { seed = 4242, drift = 0.0 })
+
+    check("mutate.new auto-creates drift macro in macros", mac1:get("drift") == 0)
+
+    mut1:addParam("cutoff", {
+      module = "Flt", ctl = "Freq", base = 4000, min = 800, max = 9000, span = 3000, rate = 0.8, tag = "tone",
+    })
+    mut1:addParam("detune", {
+      base = 0, min = -10, max = 10, span = 8, rate = 0.5, mode = "step", tag = "pitch",
+      onUpdate = function() end,
+    })
+
+    mut2:addParam("cutoff", {
+      base = 4000, min = 800, max = 9000, span = 3000, rate = 0.8, tag = "tone",
+      onUpdate = function() end,
+    })
+    mut2:addParam("detune", {
+      base = 0, min = -10, max = 10, span = 8, rate = 0.5, mode = "step", tag = "pitch",
+      onUpdate = function() end,
+    })
+
+    -- With drift = 0, walk params stay at base
+    mut1:update(1.0); mut2:update(1.0)
+    check("drift=0 holds walk param at exact base", mut1:getParam("cutoff").value == 4000)
+
+    -- Seeded mutation burst: byte-for-byte identical under same seed, strictly bounded
+    local b1 = mut1:mutate(1.0)
+    local b2 = mut2:mutate(1.0)
+    check("seeded mutate is deterministic across instances",
+      b1.cutoff == b2.cutoff and b1.detune == b2.detune)
+    for _ = 1, 25 do
+      local out = mut1:mutate(1.0, { mode = "add" })
+      check("bounded cutoff in [800, 9000]", out.cutoff >= 800 and out.cutoff <= 9000)
+      check("bounded detune in [-10, 10]", out.detune >= -10 and out.detune <= 10)
+    end
+    local fltWritten = p:getLastWritten("Flt", "Freq")
+    check("Flt Freq written to SunVox within bounds", fltWritten >= 800 and fltWritten <= 9000, tostring(fltWritten))
+
+    -- Reset restores exact base
+    mut1:resetParams()
+    mut2:resetParams()
+    check("resetParams restores base values", mut1:getParam("cutoff").value == 4000 and mut1:getParam("detune").value == 0)
+
+    -- Two-way drift macro sync
+    mut1:setDrift(0.75)
+    check("setDrift syncs to macros 'drift'", math.abs(mac1:get("drift") - 0.75) < 1e-6)
+    mac1:set("drift", 0.5)
+    mut1:update(0.25)
+    check("moving macros 'drift' syncs back into mutate on update", math.abs(mut1:getDrift() - 0.5) < 1e-6)
+
+    -- Drift targets receive (drift, walkValue, mut) and walk moves when drift > 0
+    local targetCalls = 0
+    local lastD, lastW
+    local h = mut1:addDriftTarget(function(d, w) targetCalls = targetCalls + 1; lastD = d; lastW = w end)
+    mut1:update(0.5)
+    check("driftTarget notified on update", targetCalls == 1 and math.abs(lastD - 0.5) < 1e-6 and type(lastW) == "number")
+    check("walk param moves away from base when drift > 0", mut1:getParam("cutoff").value ~= 4000)
+    check("step param does not walk on update", mut1:getParam("detune").value == 0)
+    check("removeDriftTarget returns true then false", mut1:removeDriftTarget(h) == true and mut1:removeDriftTarget(h) == false)
+
+    -- Overlay snapshot with adaptive + mutate
+    local am = adaptiveMod.new(nil)
+    am:addLayer("pad", { gain = 0.7, thinWithRadio = 0.5 })
+    am:addState("calm", { layers = { pad = 0.7 } })
+    am:setState("calm")
+    am:setKey("Dm")
+    local ov = overlayMod.new{ adaptive = am, mutate = mut1 }
+    local snap = ov:getSnapshot()
+    check("overlay snapshot exposes adaptive section",
+      snap.adaptive ~= nil and snap.adaptive.state == "calm" and snap.adaptive.key == "Dm" and #snap.adaptive.layers == 1)
+    check("overlay snapshot exposes mutate section",
+      snap.mutate ~= nil and math.abs(snap.mutate.drift - 0.5) < 1e-6 and snap.mutate.paramCount == 2 and snap.mutate.mutations == 26)
+
+    p:close()
+  end
+
   sunvox.setAudioTimeSource(nil)
 end
 
