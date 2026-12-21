@@ -11,6 +11,7 @@ Developed with Grok Bot and Cursor/Grok Build agents.
 ## 1. Purpose and licence
 
 - The library code is MIT. The root `LICENSE` covers `sunvox.lua`, `main.lua`, the tests and the tools. The moonvox (megagrump) MIT notice is in `licenses/moonvox-MIT.txt` and is reproduced in the header of `sunvox.lua`.
+- The demo games (`examples/Skipjack src/`, `examples/skipjack_v13/`, `examples/upbeat/`, `examples/phasewing/`, `examples/bellhop/`) are CC BY-NC-SA 4.0, not MIT; see each folder's `LICENSE`. Vendored lovevox copies inside them stay MIT.
 - The bundled SunVox binaries in `libs/` are not covered by that `LICENSE`. They are under SunVox's own licence (`licenses/LICENSE.txt`), which allows free use, including commercial use, on condition that a product shows the "Powered by SunVox (modular synth & tracker) Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru" credit and ships that licence's text files. Component notices are in `licenses/`.
 - `licenses/lib_sunvox-MIT.txt` is the verbatim source-tree MIT from `lib_sunvox/LICENSE` in the official SunVox library download: "SunVox library is distributed under the MIT license: Copyright (c) 2007 - 2025, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru".
 - `licenses/` also holds `sundog.txt`, `libflac.txt`, `tremor.txt`, and the verbatim component notices `devrgn.txt` (region clipping), `libogg.txt`, `libvorbis.txt`, and `dr_mp3.txt`. See `licenses/README.txt`.

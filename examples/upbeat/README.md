@@ -157,6 +157,13 @@ macOS, physical controllers and speakers were not tested.
 
 ## Dependencies and notices
 
+This game (its code, music, SunVox patches, art and text) is licensed under
+[Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+(CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/). See
+[LICENSE](LICENSE). Commercial use is not permitted. The vendored lovevox
+copy in `game/` stays MIT, and `build.py` puts this `LICENSE` into the
+packages it builds.
+
 The binding, six helper modules, native libraries and their notices are from
 [leastfraction/lovevox at e8b15d4](https://github.com/leastfraction/lovevox/tree/e8b15d4346df1ee8dc78009f414681f90413e624).
 See [the lovevox licence](game/LOVEVOX-LICENSE.txt) and the complete

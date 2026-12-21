@@ -23,6 +23,7 @@ DESKTOP_BINARIES = (
 )
 
 script_dir = Path(__file__).resolve().parent
+game_license = script_dir / "LICENSE"  # CC BY-NC-SA 4.0 for the game itself
 repo = script_dir.parents[1]
 
 parser = ArgumentParser(description=__doc__)
@@ -60,6 +61,8 @@ def archive(include_native: bool) -> bytes:
             z.write(repo / "LICENSE", "LOVEVOX-LICENSE.txt")
         for p in root_licenses:
             z.write(p, "licenses/" + p.relative_to(repo / "licenses").as_posix())
+        if game_license.is_file():
+            z.write(game_license, "LICENSE")
         if include_native:
             for rel in DESKTOP_BINARIES:
                 src = repo / rel
@@ -86,6 +89,8 @@ if args.windows:
         for p in sorted(runtime.glob("*.dll")):
             z.write(p, "Skipjack/" + p.name)
         z.write(runtime / "license.txt", "Skipjack/LOVE-LICENSE.txt")
+        if game_license.is_file():
+            z.write(game_license, "Skipjack/LICENSE")
         native = "libs/windows/x64/sunvox.dll"
         z.write(repo / native, "Skipjack/" + native)
         if (repo / "LICENSE").is_file():

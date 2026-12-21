@@ -16,6 +16,7 @@ parser = ArgumentParser(description=__doc__)
 parser.add_argument("--windows", type=Path)
 args = parser.parse_args()
 game, out = Path("game"), Path("dist")
+game_license = Path("LICENSE")  # CC BY-NC-SA 4.0 for the game itself
 out.mkdir(exist_ok=True)
 assert (game / "main.lua").is_file(), "Start in the directory containing game/"
 assets = [p for p in sorted(game.rglob("*"))
@@ -28,6 +29,8 @@ def archive(include_native):
         for p in assets:
             if include_native or "libs" not in p.parts:
                 z.write(p, p.relative_to(game).as_posix())
+        if game_license.is_file():
+            z.write(game_license, "LICENSE")
     return data.getvalue()
 
 def report(dest):
@@ -46,6 +49,8 @@ if args.windows:
         for p in sorted(runtime.glob("*.dll")):
             z.write(p, "Skipjack/" + p.name)
         z.write(runtime / "license.txt", "Skipjack/LOVE-LICENSE.txt")
+        if game_license.is_file():
+            z.write(game_license, "Skipjack/LICENSE")
         native = "libs/windows/x64/sunvox.dll"
         z.write(game / native, "Skipjack/" + native)
         for p in assets:

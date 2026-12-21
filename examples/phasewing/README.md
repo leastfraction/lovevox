@@ -151,6 +151,13 @@ lengths, expression and note pairing.
 
 ## Dependencies and notices
 
+This game (its code, music, SunVox patches, art and text) is licensed under
+[Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+(CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/). See
+[LICENSE](LICENSE). Commercial use is not permitted. The vendored lovevox
+copy in `game/` stays MIT, and `build.py` puts this `LICENSE` into the
+packages it builds.
+
 The bundled lovevox binding, six helper files and required native libraries
 come from [leastfraction/lovevox at e8b15d4](https://github.com/leastfraction/lovevox/tree/e8b15d4346df1ee8dc78009f414681f90413e624).
 See [LOVEVOX-LICENSE.txt](game/LOVEVOX-LICENSE.txt) and the accompanying

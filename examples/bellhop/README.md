@@ -79,7 +79,9 @@ love game --stems
 python tools/studio.py SAVE/album dist
 ```
 
-The platformer, pack, MIDI writer and game tools are separate from the vendored upstream code. The library's MIT terms and all required notices are included in [licenses](game/licenses/).
+## Licence
+
+This game (its code, music, SunVox patches, art and text) is licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [LICENSE](LICENSE). Commercial use is not permitted. The platformer, pack, MIDI writer and game tools are separate from the vendored upstream code. The vendored lovevox copy stays MIT; its MIT terms and all required notices are included in [licenses](game/licenses/). `build.py` puts this `LICENSE` into the packages it builds.
 
 Powered by SunVox (modular synth & tracker)  
 Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru  
