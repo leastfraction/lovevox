@@ -60,7 +60,7 @@ Lua-built synth graph): from this folder, `love examples/generative_poc`.
 
 **Core only** (just the FFI binding and `Project` API): copy `sunvox.lua`, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
-**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space, voices, roaming): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
 `require("sunvox")` finds `libs/` next to it (also when vendored in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`, and helpers load as `require("lib.sunvox.clock")` etc.). In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required; keep `love.audio` enabled if you use `sunvox/output.lua`).
 
@@ -663,7 +663,7 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 ### Debug overlay (D5)
 
 `sunvox/overlay.lua` is a small, toggleable HUD for development. `require("sunvox.overlay")`, then
-`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
+`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, voices =, roaming =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
 Every subsystem is optional, and only the ones you pass appear. Call `ov:update(dt)` once per frame, pass keys to `ov:keypressed(key)` (it returns `true` when it handled the toggle key, `f3` by default), and call `ov:draw()` last, on top of your game. Also `ov:toggle()`, `ov:setVisible(b)`, `ov:isVisible()`, `ov:setCompact(b)`. An optional `compactKey` toggles the compact layout, which drops the cue log and voice list.
 
 What it shows:
@@ -783,6 +783,53 @@ time constant for gain, pan and muffle changes (0.08 s), `opts.threshold` the au
 Filter Pro; 1, 2, 3 or Left/Right walk between rooms, R dream-rewires Lobby to Rooftop and seals the Generator Room. Tab switches to plane mode, a 2D map with zones and a
 generator from Aseprite-style slices and seeded drips and birds, walked with WASD or the arrows. B cycles the voice budget (4, 1, 2), F3 toggles the debug overlay with its
 space section, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/space_bench`.
+
+### Voice manager (v1.4 E4)
+
+`sunvox/voices.lua` plays notes on a pool of SunVox tracks with polyphony caps and hands back stale-safe handles.
+`require("sunvox.voices")`, then `voices.new(proj, { maxVoices = 8, tracks = { first = 0, last = 7 }, steal = "lowest_priority", groups = { lead = { maxVoices = 2 } }, clock = clock })`.
+`tracks` reserves the tracks the manager owns (default `0..maxVoices-1`), so clocks, cues and patterns can keep the others.
+`vm:play{ module =, note =, vel =, priority =, group =, tag =, duration =, durationBeats =, steal =, onSteal =, onRelease = }`
+returns a handle, or `nil, "voice budget full"`. When the global or group cap is full, the steal policy picks a victim:
+`lowest_priority` (the default; oldest on ties; refuses if every candidate has a strictly higher priority than the new voice),
+`oldest`, `quietest` (lowest velocity, oldest on ties) or `none`. A stolen voice gets a note-off, its handle goes stale and
+its `onSteal` runs. `vm:update(dt)` releases voices whose `duration` elapsed; `releaseGroup`, `releaseTag`, `releaseAll`;
+`vm:setGroup(name, { maxVoices =, steal = })`, `vm:setMaxVoices(n)`, `vm:getTelemetry()`.
+
+Handles: `h:isAlive()`, `h:release()`, `h:bend(semitones)` or `h:bend{ semitones = }` / `h:bend{ hz = }`,
+`h:ctl(controller, value)` (a controller event on this voice's track only), `h:setPriority(p)`, `h:getInfo()`, `h:getTrack()`.
+Once the voice has been released or stolen, `release`, `bend`, `ctl` and `setPriority` return `false, "stale voice"` and send
+nothing, so a late release cannot cut off the note that took the track (backlog s).
+
+### Roaming, carried emitters and the radio (v1.4 E4)
+
+`sunvox/roaming.lua` builds on `sunvox/space.lua`. `require("sunvox.roaming")`, then
+`roaming.new(space, { macros =, cues =, voices =, rng = })`. Call `space:update(dt)` and then `rm:update(dt)` each frame.
+
+- **Characters.** `rm:addCharacter(id, { node = | x =, y =, targets =, onUpdate =, transit =, speed =, presenceSmoothing = 0.15,
+  presenceMacro =, motif =, motifOn = "arrive", motifCooldown = 4, motifThreshold = 0.5, motifRadius =, onMotif = })`.
+  `rm:moveCharacter(id, node, { duration = })` (graph) or `rm:moveCharacter(id, x, y, { speed = | duration = })` (plane);
+  `rm:setPath(id, waypoints, { speed =, loop =, pingpong = })` walks a route (graph: a list of nodes, `speed` = seconds per move).
+  `presence` (0..1) follows how loudly the space hears the character, smoothed, and can drive a macro. `motif` is a cue name,
+  a note phrase (`{ module =, notes = { ... }, step =, duration = }` or a list of note specs) played through `sunvox.voices`, or a
+  function `(character, reason, rm)`. It fires on `arrive` (the character is in the listener's room, or within `motifRadius`
+  on a plane), on `approach` (presence rises past `motifThreshold`), `both`, or by hand with `rm:triggerMotif(id, reason, { force = })`,
+  never more often than `motifCooldown`. The game owns any schedule; lovevox owns the audio response.
+- **Carried emitters.** `rm:addCarried(id, { gain =, targets =, onUpdate = })` stays with the listener across room and plane moves.
+- **Radio.** `rm:addRadio(id, { stations = { { id =, freq =, key =, bandwidth = }, ... }, freq =, station =, on =, bandwidth = 0.6,
+  smoothing = 0.08, keyThreshold = 0.5, clarityMacro =, staticMacro =, clarityTarget =, staticTarget =, onUpdate = })` returns a
+  radio: `radio:setFreq(f)`, `radio:nudge(d)`, `radio:tune(stationId)`, `radio:setPower(on)`, `radio:togglePower()`, `radio:isOn()`,
+  `radio:getStations()`, `radio:getState()`. Each update, `tuningMatch` is 1 on a station and falls smoothly to 0 at its
+  `bandwidth`; `signal_clarity = reception * tuningMatch` (0 when off) and `static = 1 - signal_clarity` (0 when off), smoothed.
+  `getState().key` is the tuned station's key while `signal_clarity` is above `keyThreshold`, for adaptive music.
+- `rm:getTelemetry()` feeds the debug overlay.
+
+`examples/roaming_bench` has three rooms (Lobby, Basement, Rooftop) with reception 0.85, 0.2 and 1.0. Martha patrols them; her
+drone follows her presence through a macro, and she plays a three-note chime through the voice manager when she arrives in your
+room. You carry a radio with stations 88.5 (D), 96.0 (Am) and 104.3 (F): Left/Right or Q/E tune, 7/8/9 jump to a station, P toggles
+power; the Basement smothers reception and the Rooftop clears it. 1, 2, 3 walk between rooms. Z, X, C, V hold pad notes through a
+second voice manager, B cycles its polyphony cap (4, 2, 8) to hear stealing, F3 toggles the debug overlay with its space, voices
+and roaming sections, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/roaming_bench`.
 ### Skipjack (example game)
 
 Skipjack / Pirate Radio is a small arcade game built on lovevox. Its source lives in `examples/Skipjack src/` (from the repo root, `love "examples/Skipjack src/game"`). The packaged `.love`, the source zip and the gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0).

@@ -5691,12 +5691,662 @@ function T.spaceBenchSmoke()
   collectgarbage(); collectgarbage()
 end
 
+function T.roamingBenchSmoke()
+  section("Roaming bench smoke (examples/roaming_bench/main.lua)")
+  local path = "examples/roaming_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/roaming_bench/main.lua is present", false)
+    return
+  end
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io,
+  }, { __index = _G })
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Roaming bench love.load succeeds", okChunk and okLoad, chunkErr or loadErr)
+  local b = type(envLove.getRoamingBench) == "function" and envLove.getRoamingBench() or nil
+  check("Roaming bench exposes its state", b ~= nil and b.roaming ~= nil and b.radio ~= nil, b and b.status)
+  if okLoad and b and b.roaming then
+    local okRun, runErr = true, nil
+    local function listen(n)
+      for _ = 1, n do
+        local ok, e = pcall(envLove.update, 1 / 60)
+        if not ok then okRun, runErr = false, e; return end
+      end
+    end
+    local function key(k, release)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+      if release then pcall(envLove.keyreleased, k) end
+    end
+    local function vol(m) return b.proj:getCtl(m, "Volume", 0) end
+    listen(30)
+    local st = b.radio:getState()
+    check("radio starts tuned to 88.5 in the Lobby", st.station == "d" and st.key == "D", tostring(st.station))
+    check("Lobby reception 0.85 gives clarity about 0.85", math.abs(st.signal_clarity - 0.85) < 0.02, st.signal_clarity)
+    check("station D tone plays", vol("StationAmp d") > 100, vol("StationAmp d"))
+    check("static is low but present", vol("StaticAmp") > 5 and vol("StaticAmp") < 80, vol("StaticAmp"))
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Roaming bench draws, no error", okDraw, drawErr)
+    -- Martha walks from the Basement to the Lobby
+    local chimed = false
+    for _ = 1, 400 do
+      listen(1)
+      if b.roaming:getCharacter("martha").motifs > 0 then chimed = true; break end
+    end
+    check("Martha reaches the Lobby and plays her chime", chimed and b.roaming:getCharacter("martha").node == "lobby")
+    listen(30)
+    check("her presence drone opens in the Lobby", vol("MarthaAmp") > 150, vol("MarthaAmp"))
+    key("2"); listen(150)
+    check("2 walks to the Basement", b.space:getLocation() == "basement")
+    st = b.radio:getState()
+    check("Basement reception drops clarity", st.signal_clarity < 0.3, st.signal_clarity)
+    check("Basement: static rises and the station fades", vol("StaticAmp") > 120 and vol("StationAmp d") < 80,
+      vol("StaticAmp") .. "/" .. vol("StationAmp d"))
+    check("Basement: no key reported", st.key == nil, tostring(st.key))
+    key("3"); listen(150)
+    st = b.radio:getState()
+    check("3 walks to the Rooftop, clarity near 1", b.space:getLocation() == "rooftop" and st.signal_clarity > 0.95, st.signal_clarity)
+    key("right"); key("right"); key("right"); listen(60)
+    st = b.radio:getState()
+    check("Right detunes the radio", st.freq > 88.7 and st.signal_clarity < 0.9, st.freq .. " " .. st.signal_clarity)
+    key("8"); listen(90)
+    st = b.radio:getState()
+    check("8 tunes to the Am station", st.station == "am" and st.key == "Am" and vol("StationAmp am") > 150, tostring(st.station))
+    key("p"); listen(90)
+    st = b.radio:getState()
+    check("P turns the radio off: silence from stations and static", not st.on and vol("StationAmp am") == 0 and vol("StaticAmp") == 0,
+      vol("StationAmp am") .. "/" .. vol("StaticAmp"))
+    key("p"); listen(60)
+    check("P turns it back on", b.radio:isOn() and vol("StationAmp am") > 150)
+    -- pad polyphony
+    key("b")
+    check("B cycles the pad cap to 2", b.pad:getMaxVoices() == 2, b.pad:getMaxVoices())
+    key("z"); key("x"); key("c")
+    local t = b.pad:getTelemetry()
+    check("three pad notes with cap 2 steal one voice", t.active == 2 and t.stolenCount == 1, t.active .. "/" .. t.stolenCount)
+    local hz = b.held.z
+    check("the stolen Z handle is stale", hz ~= nil and not hz:isAlive() and hz:getInfo().stolen)
+    pcall(envLove.keyreleased, "z")
+    check("releasing a stolen key does not cut the new voice", b.pad:getTelemetry().active == 2, b.pad:getTelemetry().active)
+    pcall(envLove.keyreleased, "x"); pcall(envLove.keyreleased, "c")
+    listen(10)
+    check("releasing held pad keys frees their voices", b.pad:getTelemetry().active == 0, b.pad:getTelemetry().active)
+    key("f3")
+    check("F3 shows the overlay", b.overlay:isVisible())
+    local snap = b.overlay:getSnapshot()
+    check("overlay snapshot has space, voices and roaming sections",
+      snap.space and snap.space.mode == "graph" and snap.voices and snap.voices.maxVoices == 2 and snap.roaming and #snap.roaming.radios == 1)
+    okDraw, drawErr = pcall(envLove.draw)
+    check("Roaming bench runs its controls and draws with the overlay, no error", okRun and okDraw, runErr or drawErr)
+  end
+  if b and b.clock then pcall(b.clock.stop, b.clock) end
+  pcall(envLove.quit)
+  sunvox.setAudioTimeSource(nil)
+  collectgarbage(); collectgarbage()
+end
+
+
+-- v1.4 E4: voice manager and roaming, in their own function (T.run is close to LuaJIT's 200-local limit).
+function T.e4Tests()
+  local voicesMod = require("sunvox.voices")
+  local roamingMod = require("sunvox.roaming")
+  local spaceMod = require("sunvox.space")
+  local macrosMod = require("sunvox.macros")
+  local cuesMod = require("sunvox.cues")
+  local clockMod = require("sunvox.clock")
+  local overlayMod = require("sunvox.overlay")
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+  local function near(a, b, eps) return type(a) == "number" and math.abs(a - b) <= (eps or 1e-9) end
+  local function genProject()
+    local p = sunvox.new()
+    p:buildGraph({ modules = { { name = "G", type = "Generator", ctls = { Sustain = 1 } },
+      { name = "H", type = "Generator", ctls = { Sustain = 1 } } },
+      routes = { { "G", "Output" }, { "H", "Output" } } })
+    return p
+  end
+  local function held(p) return p:activeTracks() end
+
+  section("E4: voices.lua loading and constructor")
+  check("voices.lua loads", type(voicesMod) == "table" and type(voicesMod.new) == "function")
+  check("roaming.lua loads", type(roamingMod) == "table" and type(roamingMod.new) == "function")
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    local vBefore = #violations
+    local v = loadStrict("sunvox/voices.lua", "lib.sunvox.voices")
+    check("vendored voices attaches to the parent module, no globals", type(v) == "table" and type(v.new) == "function"
+      and #violations == vBefore, table.concat(violations, "; "))
+    vBefore = #violations
+    local r = loadStrict("sunvox/roaming.lua", "lib.sunvox.roaming")
+    check("vendored roaming attaches to the parent module, no globals", type(r) == "table" and type(r.new) == "function"
+      and #violations == vBefore, table.concat(violations, "; "))
+    package.loaded["lib.sunvox"] = nil
+  end
+  sunvox.init{ offline = true, freq = 48000 }
+  local p = genProject()
+  local vm = voicesMod.new(p)
+  check("default maxVoices is 32", vm:getMaxVoices() == 32)
+  check("default tracks are 0..31", #vm:getTracks() == 32 and vm:getTracks()[1] == 0 and vm:getTracks()[32] == 31)
+  check("default steal policy is lowest_priority", vm:getTelemetry().steal == "lowest_priority")
+  local vm2 = voicesMod.new(p, { tracks = { 4, 5, 6 } })
+  check("tracks list sets the pool and maxVoices", vm2:getMaxVoices() == 3 and vm2:getTracks()[2] == 5)
+  local vm3 = voicesMod.new(p, { tracks = { first = 10, last = 13 } })
+  check("tracks range { first, last }", #vm3:getTracks() == 4 and vm3:getTracks()[1] == 10 and vm3:getMaxVoices() == 4)
+  local vm4 = voicesMod.new(p, { tracks = { first = 10, last = 13 }, maxVoices = 2 })
+  check("maxVoices can be below the number of owned tracks", vm4:getMaxVoices() == 2)
+
+  section("E4: voices argument validation and caller-line errors")
+  rejects("voices.new without a project errors", "sunvox Project", function() local x = voicesMod.new(nil); return x end)
+  rejects("voices.new with unknown opts key errors", "unknown key", function() local x = voicesMod.new(p, { nope = 1 }); return x end)
+  rejects("maxVoices 0 errors", "maxVoices", function() local x = voicesMod.new(p, { maxVoices = 0 }); return x end)
+  rejects("maxVoices 33 errors", "maxVoices", function() local x = voicesMod.new(p, { maxVoices = 33 }); return x end)
+  rejects("maxVoices NaN errors", "maxVoices", function() local x = voicesMod.new(p, { maxVoices = 0 / 0 }); return x end)
+  rejects("track 32 errors", "tracks", function() local x = voicesMod.new(p, { tracks = { 32 } }); return x end)
+  rejects("duplicate track errors", "twice", function() local x = voicesMod.new(p, { tracks = { 1, 1 } }); return x end)
+  rejects("unknown tracks key errors", "tracks", function() local x = voicesMod.new(p, { tracks = { foo = 1 } }); return x end)
+  rejects("maxVoices above the track list errors", "more than", function() local x = voicesMod.new(p, { tracks = { 1, 2 }, maxVoices = 3 }); return x end)
+  rejects("bad steal policy errors", "steal", function() local x = voicesMod.new(p, { steal = "newest" }); return x end)
+  rejects("bad clock errors", "clock", function() local x = voicesMod.new(p, { clock = {} }); return x end)
+  rejects("bad group maxVoices errors", "maxVoices", function() local x = voicesMod.new(p, { groups = { a = { maxVoices = 0 } } }); return x end)
+  rejects("play without spec errors", "spec", function() local x = vm:play(nil); return x end)
+  rejects("play without module errors", "module", function() local x = vm:play{ note = "C4" }; return x end)
+  rejects("play with unknown module errors", nil, function() local x = vm:play{ module = "Nope", note = "C4" }; return x end)
+  rejects("play without note errors", "note", function() local x = vm:play{ module = "G" }; return x end)
+  rejects("play with a bad note errors", nil, function() local x = vm:play{ module = "G", note = "H9" }; return x end)
+  rejects("play with vel 1.5 errors", "vel", function() local x = vm:play{ module = "G", note = "C4", vel = 1.5 }; return x end)
+  rejects("play with inf priority errors", "priority", function() local x = vm:play{ module = "G", note = "C4", priority = math.huge }; return x end)
+  rejects("play with unknown key errors", "unknown key", function() local x = vm:play{ module = "G", note = "C4", trak = 1 }; return x end)
+  rejects("play with bad per-call steal errors", "steal", function() local x = vm:play{ module = "G", note = "C4", steal = "x" }; return x end)
+  rejects("play with duration and durationBeats errors", "not both", function() local x = vm:play{ module = "G", note = "C4", duration = 1, durationBeats = 1 }; return x end)
+  rejects("durationBeats without a clock errors", "clock", function() local x = vm:play{ module = "G", note = "C4", durationBeats = 1 }; return x end)
+  rejects("negative duration errors", "duration", function() local x = vm:play{ module = "G", note = "C4", duration = -1 }; return x end)
+  rejects("update with negative dt errors", "dt", function() local x = vm:update(-1); return x end)
+  rejects("releaseGroup with a number errors", "group", function() local x = vm:releaseGroup(3); return x end)
+  rejects("setGroup with a bad policy errors", "steal", function() local x = vm:setGroup("g", { steal = "loud" }); return x end)
+
+  section("E4: voices allocation, caps and release")
+  do
+    local q = genProject()
+    local m = voicesMod.new(q, { tracks = { 2, 3, 4 }, maxVoices = 3 })
+    local a = m:play{ module = "G", note = "C4", tag = "one" }
+    local b = m:play{ module = "G", note = "E4" }
+    local c = m:play{ module = "H", note = "G4" }
+    check("three voices play on the owned tracks", a and b and c and a:getTrack() == 2 and b:getTrack() == 3 and c:getTrack() == 4)
+    check("three notes are held", held(q) == 3, held(q))
+    check("handle info", a:getInfo().note == sunvox.noteNumber("C4") and a:getInfo().tag == "one" and a:isAlive())
+    check("release returns true", a:release() == true)
+    local ok2, e2 = a:release()
+    check("releasing twice returns false, stale voice", ok2 == false and e2 == "stale voice", tostring(e2))
+    check("release sends the note-off", held(q) == 2, held(q))
+    check("released handle is not alive", not a:isAlive() and a:getInfo().alive == false)
+    local d = m:play{ module = "G", note = "B4" }
+    check("a freed track is reused", d:getTrack() == 2)
+    check("the old handle stays stale after reuse", not a:isAlive())
+    check("releaseAll releases every voice", m:releaseAll() == 3 and m:getTelemetry().active == 0 and held(q) == 0)
+    q:close()
+  end
+
+  section("E4: steal policies")
+  do
+    local q = genProject()
+    local m = voicesMod.new(q, { maxVoices = 3 })
+    local a = m:play{ module = "G", note = "C4", priority = 1 }
+    local b = m:play{ module = "G", note = "D4", priority = 0 }
+    local c = m:play{ module = "G", note = "E4", priority = 2 }
+    local d = m:play{ module = "G", note = "F4", priority = 1 }
+    check("lowest_priority steals the lowest-priority voice", d ~= nil and not b:isAlive() and a:isAlive() and c:isAlive())
+    check("the stolen handle reports stolen", b:getInfo().stolen == true)
+    check("the new voice takes the stolen track", d:getTrack() == b:getTrack())
+    check("stolenCount is 1", m:getTelemetry().stolenCount == 1)
+    local e, err = m:play{ module = "G", note = "G4", priority = 0 }
+    check("lowest_priority refuses when every candidate outranks the new voice", e == nil and err == "voice budget full", tostring(err))
+    check("a refusal leaves the active voices alone", a:isAlive() and c:isAlive() and d:isAlive() and m:getTelemetry().rejectedCount == 1)
+    local got = {}
+    local f = m:play{ module = "G", note = "A4", priority = 1, onRelease = function(h) got.rel = h end }
+    check("equal priority may be stolen (oldest of the ties)", f ~= nil and not a:isAlive() and d:isAlive())
+    local stolenF
+    f = nil
+    local g1 = m:play{ module = "G", note = "C5", priority = 0, onSteal = function(h) stolenF = h end }
+    -- g1 has priority 0: it will be the next victim
+    m:play{ module = "G", note = "D5", priority = 9 }
+    check("onSteal runs with the stolen handle", stolenF == g1, tostring(stolenF))
+    m:releaseAll()
+    check("onRelease runs for released voices", got.rel ~= nil)
+
+    m = voicesMod.new(q, { maxVoices = 2, steal = "oldest" })
+    a = m:play{ module = "G", note = "C4", priority = 9 }
+    b = m:play{ module = "G", note = "D4", priority = 0 }
+    c = m:play{ module = "G", note = "E4", priority = 0 }
+    check("oldest steals the oldest voice regardless of priority", c ~= nil and not a:isAlive() and b:isAlive())
+    m:releaseAll()
+
+    m = voicesMod.new(q, { maxVoices = 2, steal = "quietest" })
+    a = m:play{ module = "G", note = "C4", vel = 0.9 }
+    b = m:play{ module = "G", note = "D4", vel = 0.3 }
+    c = m:play{ module = "G", note = "E4", vel = 0.5 }
+    check("quietest steals the quietest voice", c ~= nil and not b:isAlive() and a:isAlive())
+    local d2 = m:play{ module = "G", note = "F4", vel = 0.1 }
+    check("quietest again takes the new quietest", d2 ~= nil and not c:isAlive() and a:isAlive())
+    m:releaseAll()
+
+    m = voicesMod.new(q, { maxVoices = 2, steal = "none" })
+    a = m:play{ module = "G", note = "C4" }
+    b = m:play{ module = "G", note = "D4" }
+    c, err = m:play{ module = "G", note = "E4" }
+    check("none refuses when full", c == nil and err == "voice budget full" and a:isAlive() and b:isAlive())
+    check("none counts the rejection", m:getTelemetry().rejectedCount == 1)
+    a:release()
+    c = m:play{ module = "G", note = "E4" }
+    check("none plays again once a voice is released", c ~= nil)
+    local o = m:play{ module = "G", note = "F4", steal = "oldest" }
+    check("a per-call steal override applies", o ~= nil and not b:isAlive())
+    m:releaseAll()
+
+    m = voicesMod.new(q, { maxVoices = 2 })
+    a = m:play{ module = "G", note = "C4", priority = 0 }
+    b = m:play{ module = "G", note = "D4", priority = 1 }
+    check("setPriority returns true while alive", a:setPriority(5) == true)
+    c = m:play{ module = "G", note = "E4", priority = 2 }
+    check("after setPriority the other voice is the lowest", c ~= nil and not b:isAlive() and a:isAlive())
+    m:releaseAll()
+    q:close()
+  end
+
+  section("E4: per-group caps")
+  do
+    local q = genProject()
+    local m = voicesMod.new(q, { maxVoices = 6, groups = { lead = { maxVoices = 2 }, drums = { maxVoices = 1, steal = "none" } } })
+    local a = m:play{ module = "G", note = "C4", group = "lead" }
+    local b = m:play{ module = "G", note = "D4", group = "lead" }
+    local x = m:play{ module = "H", note = "C2", group = "drums" }
+    local c = m:play{ module = "G", note = "E4", group = "lead" }
+    check("a full group steals within the group", c ~= nil and not a:isAlive() and b:isAlive() and x:isAlive())
+    local y, yerr = m:play{ module = "H", note = "D2", group = "drums" }
+    check("a group with steal none refuses when its cap is full", y == nil and yerr == "voice budget full" and x:isAlive())
+    check("group telemetry", m:getGroup("lead").active == 2 and m:getGroup("drums").active == 1 and m:getGroup("drums").maxVoices == 1)
+    m:setGroup("lead", { maxVoices = 3 })
+    check("setGroup raises the cap at runtime", m:play{ module = "G", note = "F4", group = "lead" } ~= nil and m:getGroup("lead").active == 3)
+    check("releaseGroup releases only that group", m:releaseGroup("lead") == 3 and x:isAlive() and m:getTelemetry().active == 1)
+    m:setGroup("drums", { maxVoices = false })
+    check("maxVoices = false lifts a group cap", m:play{ module = "H", note = "D2", group = "drums" } ~= nil)
+    local t1 = m:play{ module = "G", note = "C3", tag = "fx" }
+    local t2 = m:play{ module = "G", note = "D3", tag = "fx" }
+    check("releaseTag releases matching voices", m:releaseTag("fx") == 2 and not t1:isAlive() and not t2:isAlive() and x:isAlive())
+    m:releaseAll()
+    check("after releaseAll the group counts are 0", m:getGroup("lead").active == 0 and m:getGroup("drums").active == 0)
+    q:close()
+  end
+
+  section("E4: timed releases")
+  do
+    local q = genProject()
+    local m = voicesMod.new(q, { maxVoices = 4 })
+    local rel = 0
+    local a = m:play{ module = "G", note = "C4", duration = 0.5, onRelease = function() rel = rel + 1 end }
+    local b = m:play{ module = "G", note = "E4" }
+    m:update(0.25)
+    check("a timed voice lives before its duration", a:isAlive() and near(a:getInfo().age, 0.25))
+    local n = m:update(0.25)
+    check("a timed voice is released when its duration elapses", n == 1 and not a:isAlive() and b:isAlive() and rel == 1)
+    check("timed release sends the note-off", held(q) == 1, held(q))
+    local clock = clockMod.new(q, { bpm = 120 })
+    local mc = voicesMod.new(q, { maxVoices = 4, clock = clock })
+    local c = mc:play{ module = "G", note = "G4", durationBeats = 2 }
+    mc:update(0.9)
+    check("durationBeats converts through the clock tempo (2 beats at 120 bpm = 1 s)", c:isAlive())
+    mc:update(0.11)
+    check("durationBeats releases after its time", not c:isAlive())
+    m:releaseAll()
+    q:close()
+  end
+
+  section("E4: stale-safe handles never touch the new occupant (backlog s)")
+  do
+    local q = genProject()
+    local m = voicesMod.new(q, { maxVoices = 1 })
+    local a = m:play{ module = "G", note = "C4" }
+    local track = a:getTrack()
+    local b = m:play{ module = "G", note = "E4" }
+    check("steal reuses the single track", b:getTrack() == track and b:isAlive() and not a:isAlive())
+    local r1, e1 = a:release()
+    check("stale release returns false, stale voice", r1 == false and e1 == "stale voice")
+    check("stale release leaves the new note held", held(q) == 1 and b:isAlive(), held(q))
+    local r2, e2 = a:bend(2)
+    check("stale bend returns false, stale voice", r2 == false and e2 == "stale voice")
+    local r3, e3 = a:ctl("Volume", 10)
+    check("stale ctl returns false, stale voice", r3 == false and e3 == "stale voice")
+    local r4, e4 = a:setPriority(3)
+    check("stale setPriority returns false, stale voice", r4 == false and e4 == "stale voice")
+    check("live bend in semitones works", b:bend(2) == true)
+    check("live bend{ hz } works", b:bend{ hz = 440 } == true)
+    check("live bend{ semitones } works", b:bend{ semitones = -1 } == true)
+    check("live ctl by name works", b:ctl("Volume", 80) == true)
+    check("live ctl by raw number works", b:ctl(0x0200, 80) == true)
+    rejects("bend with a string errors while alive", "semitones", function() local x = b:bend("up"); return x end)
+    rejects("bend{} without semitones or hz errors", "exactly one", function() local x = b:bend{}; return x end)
+    rejects("ctl with an unknown controller errors", nil, function() local x = b:ctl("Nope", 1); return x end)
+    b:release()
+    local r5, e5 = b:bend(1)
+    check("after release, bend is stale", r5 == false and e5 == "stale voice")
+    check("after release nothing is held", held(q) == 0)
+    q:close()
+  end
+
+  section("E4: voices drive real offline SunVox notes")
+  do
+    local q = genProject()
+    local function peak(seconds)
+      local sr = sunvox.getSampleRate()
+      local left, pk = math.floor(seconds * sr + 0.5), 0
+      while left > 0 do
+        local n = math.min(left, 1024)
+        local buf = sunvox.render(n)
+        for i = 0, n * 2 - 1 do pk = math.max(pk, math.abs(buf[i])) end
+        left = left - n
+      end
+      return pk
+    end
+    local function render(seconds)
+      local sr = sunvox.getSampleRate()
+      local left = math.floor(seconds * sr + 0.5)
+      while left > 0 do local n = math.min(left, 1024); sunvox.render(n); left = left - n end
+    end
+    q:allNotesOff(); render(0.3)
+    local m = voicesMod.new(q, { maxVoices = 2 })
+    local a = m:play{ module = "G", note = "C4" }
+    check("a managed note sounds", peak(0.2) > 0.01)
+    a:release()
+    render(2.0)
+    local quiet = peak(0.2)
+    check("releasing it silences the note", quiet < 0.002, quiet)
+    local b = m:play{ module = "G", note = "C4" }
+    local c = m:play{ module = "G", note = "E4" }
+    peak(0.1)
+    local d = m:play{ module = "G", note = "G4" }
+    check("steal keeps the polyphony at the cap", m:getTelemetry().active == 2 and held(q) == 2)
+    b:release()
+    check("a stale release after stealing keeps the new voice sounding", d:isAlive() and held(q) == 2, held(q))
+    check("...and audio keeps playing", peak(0.2) > 0.01)
+    m:releaseAll()
+    render(2.0)
+    quiet = peak(0.2)
+    check("releaseAll silences everything", quiet < 0.002 and held(q) == 0, quiet)
+    q:close()
+  end
+
+  section("E4: roaming characters on a graph")
+  local function graphSpace()
+    local sp = spaceMod.new{ mode = "graph", smoothing = 0 }
+    sp:addNode("lobby", { reception = 0.85 })
+    sp:addNode("basement", { reception = 0.2 })
+    sp:addNode("rooftop", { reception = 1 })
+    sp:addEdge("lobby", "basement", { bleed = 0.4, muffle = 0.5 })
+    sp:addEdge("basement", "rooftop", { bleed = 0.4, muffle = 0.5 })
+    sp:setLocation("lobby")
+    return sp
+  end
+  local function step(sp, rm, n, dt)
+    for _ = 1, n or 1 do sp:update(dt or 1 / 60); rm:update(dt or 1 / 60) end
+  end
+  rejects("roaming.new without a space errors", "sunvox.space", function() local x = roamingMod.new(nil); return x end)
+  rejects("roaming.new with unknown opts errors", "unknown key", function() local x = roamingMod.new(graphSpace(), { nope = 1 }); return x end)
+  rejects("roaming.new with bad macros errors", "macros", function() local x = roamingMod.new(graphSpace(), { macros = {} }); return x end)
+  do
+    local sp = graphSpace()
+    local rm = roamingMod.new(sp)
+    rejects("addCharacter with x in graph mode errors", "node", function() local x = rm:addCharacter("c", { x = 1 }); return x end)
+    rejects("addCharacter with an unknown node errors", nil, function() local x = rm:addCharacter("c", { node = "attic" }); return x end)
+    rm:addCharacter("martha", { node = "rooftop" })
+    check("a character creates a space emitter", sp:hasEmitter(rm:getCharacter("martha").emitter))
+    rejects("duplicate character errors", "already exists", function() local x = rm:addCharacter("martha", {}); return x end)
+    rejects("unknown character key errors", "unknown key", function() local x = rm:addCharacter("z", { colour = 1 }); return x end)
+    rejects("motif cue without cues errors", "cues", function() local x = rm:addCharacter("z", { motif = "chime" }); return x end)
+    rejects("motif notes without voices errors", "voices", function() local x = rm:addCharacter("z", { motif = { notes = { "C5" } } }); return x end)
+    rejects("bad motifOn errors", "motifOn", function() local x = rm:addCharacter("z", { motifOn = "leave" }); return x end)
+    rejects("moveCharacter to an unknown node errors", nil, function() local x = rm:moveCharacter("martha", "attic"); return x end)
+    rejects("moveCharacter on an unknown character errors", "no character", function() local x = rm:moveCharacter("bob", "lobby"); return x end)
+    rejects("negative move duration errors", "duration", function() local x = rm:moveCharacter("martha", "lobby", { duration = -1 }); return x end)
+    step(sp, rm, 5)
+    check("a character two rooms away has presence 0", near(rm:getCharacter("martha").presence, 0))
+    rm:moveCharacter("martha", "basement")
+    step(sp, rm, 60)
+    local pb = rm:getCharacter("martha").presence
+    check("moving next door gives muffled presence", pb > 0.1 and pb < 0.9, pb)
+    rm:moveCharacter("martha", "lobby")
+    step(sp, rm, 60)
+    check("moving into the listener's room gives full presence", near(rm:getCharacter("martha").presence, 1, 2e-3), rm:getCharacter("martha").presence)
+    check("the character is in the lobby", rm:getCharacter("martha").node == "lobby")
+    -- timed transit
+    rm:moveCharacter("martha", "rooftop", { duration = 1 })
+    step(sp, rm, 30)
+    check("during a transit the character stays in its departure room", rm:getCharacter("martha").node == "lobby" and rm:getCharacter("martha").moving)
+    step(sp, rm, 31)
+    check("after the transit it is in the destination", rm:getCharacter("martha").node == "rooftop" and not rm:getCharacter("martha").moving)
+    -- graph path patrol
+    rm:setPath("martha", { "basement", "lobby" }, { speed = 0.5 })
+    local seen = {}
+    for _ = 1, 200 do step(sp, rm, 1); seen[rm:getCharacter("martha").node] = true end
+    check("a graph path visits its nodes", seen.basement and seen.lobby)
+    rm:stopCharacter("martha")
+    check("stopCharacter ends the path", not rm:getCharacter("martha").moving)
+    check("removeCharacter removes the emitter", rm:removeCharacter("martha") and #sp:listEmitters() == 0)
+  end
+
+  section("E4: presence macros and motifs")
+  do
+    local sp = graphSpace()
+    local macros = macrosMod.new()
+    macros:add("martha_presence")
+    local q = genProject()
+    local vm = voicesMod.new(q, { tracks = { 0, 1, 2, 3 } })
+    local fired = {}
+    local rm = roamingMod.new(sp, { macros = macros, voices = vm })
+    rm:addCharacter("martha", { node = "rooftop", presenceMacro = "martha_presence", motifCooldown = 2,
+      motif = { module = "G", notes = { "C6", "E6", "G6" }, step = 0.1, duration = 0.2 },
+      onMotif = function(c, reason) fired[#fired + 1] = reason end })
+    step(sp, rm, 5)
+    check("presence macro starts at 0", near(macros:get("martha_presence"), 0))
+    rm:moveCharacter("martha", "lobby")
+    step(sp, rm, 1)
+    check("arrive motif fires when the character reaches the listener's room", #fired == 1 and fired[1] == "arrive", table.concat(fired, ","))
+    check("motif note list plays the first note at once", vm:getTelemetry().active == 1, vm:getTelemetry().active)
+    step(sp, rm, 13)
+    check("the phrase plays its later notes through voices", vm:getTelemetry().active == 3, vm:getTelemetry().active)
+    step(sp, rm, 30)
+    vm:update(0.5)
+    check("phrase notes release after their duration", vm:getTelemetry().active == 0, vm:getTelemetry().active)
+    for _ = 1, 60 do step(sp, rm, 1) end
+    check("presence macro follows presence", near(macros:get("martha_presence"), rm:getCharacter("martha").presence, 1e-9)
+      and macros:get("martha_presence") > 0.99)
+    rm:moveCharacter("martha", "rooftop")
+    step(sp, rm, 2)
+    rm:moveCharacter("martha", "lobby")
+    step(sp, rm, 2)
+    check("motifCooldown blocks a second arrival motif", #fired == 1, #fired)
+    step(sp, rm, 150)
+    rm:moveCharacter("martha", "basement")
+    step(sp, rm, 2)
+    rm:moveCharacter("martha", "lobby")
+    step(sp, rm, 2)
+    check("after the cooldown an arrival motif fires again", #fired == 2, #fired)
+    check("manual triggerMotif respects the cooldown", rm:triggerMotif("martha") == false)
+    check("triggerMotif{ force = true } ignores it", rm:triggerMotif("martha", "manual", { force = true }) == true and fired[3] == "manual")
+    check("motif count is reported", rm:getCharacter("martha").motifs == 3)
+
+    -- approach
+    local appr = {}
+    rm:addCharacter("cat", { node = "rooftop", motifOn = "approach", motifThreshold = 0.3, motifCooldown = 0,
+      motif = function(c, reason) appr[#appr + 1] = reason end, presenceSmoothing = 0 })
+    step(sp, rm, 2)
+    rm:moveCharacter("cat", "basement")
+    step(sp, rm, 2)
+    check("approach motif fires when presence rises past the threshold", #appr == 1 and appr[1] == "approach", table.concat(appr, ","))
+    rm:moveCharacter("cat", "lobby")
+    step(sp, rm, 2)
+    check("approach does not refire while already above the threshold", #appr == 1, #appr)
+
+    -- cue motif
+    local cues = cuesMod.new{ proj = q }
+    cues:defineElement("ding", { module = "H", note = "C6", duration = 0.1 })
+    cues:defineCue("ding", { { element = "ding" } })
+    local rm2 = roamingMod.new(sp, { cues = cues })
+    rm2:addCharacter("bell", { node = "lobby", motif = "ding", motifOn = "none" })
+    check("cue motif fires by hand", rm2:triggerMotif("bell") == true)
+    q:close()
+  end
+
+  section("E4: plane characters and waypoint patrols")
+  do
+    local sp = spaceMod.new{ mode = "plane", smoothing = 0, refDist = 50, maxDist = 500, listener = { x = 0, y = 0 } }
+    local rm = roamingMod.new(sp)
+    rejects("addCharacter with node in plane mode errors", "x and y", function() local x = rm:addCharacter("c", { node = "a" }); return x end)
+    local log = {}
+    rm:addCharacter("dog", { x = 400, y = 0, motifRadius = 80, motifCooldown = 0, presenceSmoothing = 0,
+      onMotif = function(c, reason) log[#log + 1] = reason end })
+    step(sp, rm, 2)
+    check("a far plane character has low presence", rm:getCharacter("dog").presence < 0.3, rm:getCharacter("dog").presence)
+    rm:moveCharacter("dog", 100, 0, { speed = 100 })
+    step(sp, rm, 60)
+    local c = rm:getCharacter("dog")
+    check("speed moves the character toward the target", near(c.x, 300, 1e-6), c.x)
+    step(sp, rm, 130)
+    c = rm:getCharacter("dog")
+    check("the character arrives at the target", near(c.x, 100, 1e-6) and not c.moving, c.x)
+    step(sp, rm, 60)
+    c = rm:getCharacter("dog")
+    check("closer means more presence", c.presence > 0.8, c.presence)
+    rm:moveCharacter("dog", 30, 0, { duration = 0.5 })
+    step(sp, rm, 31)
+    check("entering motifRadius fires the arrive motif", #log == 1 and log[1] == "arrive", table.concat(log, ","))
+    rm:setPath("dog", { { 200, 0 }, { x = 200, y = 200 } }, { speed = 200, pingpong = true })
+    local maxY, minX = 0, 1e9
+    for _ = 1, 400 do step(sp, rm, 1); local d = rm:getCharacter("dog"); maxY = math.max(maxY, d.y); minX = math.min(minX, d.x) end
+    check("a pingpong path reaches its far waypoint", maxY > 190, maxY)
+    check("a pingpong path keeps walking", rm:getCharacter("dog").moving)
+    rm:setPath("dog", { { 0, 0 }, { 50, 0 } }, { speed = 500 })
+    step(sp, rm, 120)
+    check("a path without loop or pingpong ends", not rm:getCharacter("dog").moving)
+    rejects("plane moveCharacter with a node errors", nil, function() local x = rm:moveCharacter("dog", "lobby"); return x end)
+    rejects("empty path errors", "empty", function() local x = rm:setPath("dog", {}); return x end)
+  end
+
+  section("E4: carried emitters and the radio")
+  do
+    local sp = graphSpace()
+    local macros = macrosMod.new()
+    macros:add("signal_clarity"); macros:add("radio_static")
+    local rm = roamingMod.new(sp, { macros = macros })
+    rm:addCarried("torch", {})
+    local radio = rm:addRadio("radio", { clarityMacro = "signal_clarity", staticMacro = "radio_static", stations = {
+      { id = "d", freq = 88.5, key = "D" }, { id = "am", freq = 96.0, key = "Am" }, { id = "f", freq = 104.3, key = "F" } } })
+    check("a new radio starts tuned to its first station", radio:getFreq() == 88.5 and radio:isOn())
+    step(sp, rm, 60)
+    check("carried emitter follows the listener's room", rm:getCarried("torch").node == "lobby")
+    local st = radio:getState()
+    check("tuned in the lobby: clarity = reception", near(st.signal_clarity, 0.85, 1e-6) and st.station == "d", st.signal_clarity)
+    check("static = 1 - clarity", near(st.static, 0.15, 1e-6), st.static)
+    check("key reported when clear", st.key == "D", tostring(st.key))
+    check("clarity macro driven", near(macros:get("signal_clarity"), 0.85, 1e-6))
+    check("static macro driven", near(macros:get("radio_static"), 0.15, 1e-6))
+    sp:moveTo("basement", { fade = 0 })
+    step(sp, rm, 120)
+    check("carried emitter moves with the listener", rm:getCarried("torch").node == "basement")
+    st = radio:getState()
+    check("basement reception lowers clarity", near(st.signal_clarity, 0.2, 1e-6), st.signal_clarity)
+    check("no key reported when clarity is below the key threshold", st.key == nil, tostring(st.key))
+    sp:moveTo("rooftop", { fade = 0 })
+    step(sp, rm, 120)
+    check("rooftop reception gives full clarity", near(radio:getState().signal_clarity, 1, 1e-6))
+    radio:setFreq(88.8)
+    step(sp, rm, 120)
+    st = radio:getState()
+    local expect = 0.5 + 0.5 * math.cos(math.pi * 0.3 / 0.6)
+    check("detuning lowers tuningMatch smoothly", near(st.tuningMatch, expect, 1e-9) and near(st.signal_clarity, expect, 1e-6), st.tuningMatch)
+    radio:setFreq(92)
+    step(sp, rm, 120)
+    st = radio:getState()
+    check("between stations: no signal, full static", near(st.signal_clarity, 0, 1e-9) and near(st.static, 1, 1e-9) and st.station == nil)
+    radio:tune("am")
+    step(sp, rm, 120)
+    st = radio:getState()
+    check("tune(station) locks onto it", st.station == "am" and st.key == "Am" and near(st.signal_clarity, 1, 1e-6))
+    check("nudge moves the dial", near(radio:nudge(0.2), 96.2))
+    radio:setPower(false)
+    step(sp, rm, 120)
+    st = radio:getState()
+    check("power off: clarity and static are 0, no key", st.signal_clarity == 0 and st.static == 0 and st.key == nil and not st.on)
+    radio:togglePower()
+    check("togglePower turns it back on", radio:isOn())
+    rejects("tune to an unknown station errors", "no station", function() local x = radio:tune("zz"); return x end)
+    rejects("setPower with a number errors", "true or false", function() local x = radio:setPower(1); return x end)
+    rejects("setFreq NaN errors", "freq", function() local x = radio:setFreq(0 / 0); return x end)
+    rejects("radio without stations errors", "stations", function() local x = rm:addRadio("r2", {}); return x end)
+    rejects("duplicate station ids error", "twice", function() local x = rm:addRadio("r3", { stations = { { id = "a", freq = 1 }, { id = "a", freq = 2 } } }); return x end)
+    rejects("clarity macro without macros errors", "macros", function() local x = roamingMod.new(graphSpace()):addRadio("r", { clarityMacro = "x", stations = { { freq = 1 } } }); return x end)
+    local tel = rm:getTelemetry()
+    check("roaming telemetry lists carried and radios", #tel.carried == 1 and #tel.radios == 1 and tel.radios[1].id == "radio")
+    local ov = overlayMod.new{ space = sp, roaming = rm }
+    local snap = ov:getSnapshot()
+    check("overlay snapshot has the roaming section", snap.roaming and #snap.roaming.radios == 1)
+    check("removeCarried removes a radio", rm:removeCarried("radio") and rm:getRadio("radio") == nil)
+    check("removeCarried removes a carried emitter", rm:removeCarried("torch") and #sp:listEmitters() == 0)
+  end
+
+  section("E4: carried emitters on a plane, radio targets")
+  do
+    local q = genProject()
+    q:buildGraph({})
+    local sp = spaceMod.new(q, { mode = "plane", smoothing = 0, listener = { x = 10, y = 20 } })
+    local rm = roamingMod.new(sp)
+    rm:addCarried("bag", {})
+    local radio = rm:addRadio("radio", { stations = { { id = "a", freq = 90 } },
+      clarityTarget = { module = "G", ctl = "Volume", min = 0, max = 100 },
+      staticTarget = { module = "H", ctl = "Volume", min = 0, max = 100 } })
+    sp:update(0.1); rm:update(0.1)
+    local b = rm:getCarried("bag")
+    check("plane carried emitter sits on the listener", b.x == 10 and b.y == 20)
+    sp:setListener(300, 50)
+    sp:update(0.1); rm:update(0.1)
+    b = rm:getCarried("bag")
+    check("plane carried emitter follows setListener", b.x == 300 and b.y == 50)
+    sp:update(0.1); sunvox.render(256)
+    check("clarity target writes the station level", q:getCtl("G", "Volume", 0) == 100, q:getCtl("G", "Volume", 0))
+    check("static target is silent when clear", q:getCtl("H", "Volume", 0) == 0, q:getCtl("H", "Volume", 0))
+    radio:setFreq(95)
+    for _ = 1, 30 do sp:update(0.1); rm:update(0.1) end
+    sp:update(0.1); sunvox.render(256)
+    check("off station the static target rises", q:getCtl("H", "Volume", 0) == 100, q:getCtl("H", "Volume", 0))
+    local vm = voicesMod.new(q)
+    local ov = overlayMod.new{ voices = vm, roaming = rm }
+    local snap = ov:getSnapshot()
+    check("overlay snapshot has the voices section", snap.voices and snap.voices.maxVoices == 32)
+    rejects("overlay voices must be a manager", "voices", function() local x = overlayMod.new{ voices = {} }; return x end)
+    rejects("overlay roaming must be a roaming manager", "roaming", function() local x = overlayMod.new{ roaming = {} }; return x end)
+    q:close()
+  end
+end
+
   T.e1Tests()
   T.signalBenchSmoke()
   T.r5Tests()
   T.e2e3Tests()
   T.spaceIntegrationTests()
   T.spaceBenchSmoke()
+  T.e4Tests()
+  T.roamingBenchSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()

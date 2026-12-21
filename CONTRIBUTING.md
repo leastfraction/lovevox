@@ -40,6 +40,9 @@ sunvox/signals.lua       v1.4 E1 scope and signals: taps, levels, FFT bands, ons
 examples/signal_bench/   v1.4 E1 Signal bench
 sunvox/space.lua         v1.4 E2 + E3 space model, zones and emitters: graph and plane spaces, Aseprite slices, scatter, budget (require("sunvox.space"))
 examples/space_bench/    v1.4 E2 + E3 Space bench
+sunvox/voices.lua        v1.4 E4 voice manager: polyphony caps, steal policies, stale-safe voice handles (require("sunvox.voices"))
+sunvox/roaming.lua       v1.4 E4 roaming characters, carried emitters and the carried radio, on sunvox/space.lua (require("sunvox.roaming"))
+examples/roaming_bench/  v1.4 E4 Roaming bench
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```
