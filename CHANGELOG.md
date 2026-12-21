@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- v1.4 E7 + P3 Slot mixer and Three rooms proof of concept:
+  - New `sunvox/mixer.lua` (`require("sunvox.mixer")`): mixes several SunVox slots (`Project` instances) through SunVox's native per-slot `sv_volume` (`proj:volume`), with no double rendering in native playback or D0 `sunvox/output.lua`. `addSlot` (gain, dB, mute, solo, `maxVolume` ceiling; refuses duplicate ids or projects), `removeSlot`, `getSlot`, `listSlots`, `setGain` / `setDb` / `getGain` / `getEffectiveGain`, master gain, `setMute` / `setSolo` with `sunvox/buses.lua` semantics, `fadeTo` (linear default, `equal_power` option), `crossfade` (equal-power default, `linear` option, `target`), `update(dt)`, and `getTelemetry()`.
+  - New optional read-only `mixer` section in `sunvox/overlay.lua`.
+  - New `examples/three_rooms/`: the v1.4 proof of concept combining signals, space, voices, roaming, adaptive, mutate and the slot mixer over D0 output.
 - v1.4 E5 + E6 Adaptive music, swaps and bounded mutation:
   - New `sunvox/adaptive.lua` (`require("sunvox.adaptive")`): named states and crossfaded layers, immediate or `sunvox/clock`-quantized (`"beat"` / `"bar"`) state switching with generation-guarded pending replacement, cue/callback stingers, musical key parsing via `sunvox/music` (`parseKey`, `setKey`, `getScale`) with deduplicated `onKeyChange`, `followRadio` with opt-in `thinWithRadio` layer ducking and station key following, `followSpace`, and `getTelemetry()`.
   - New `sunvox/mutate.lua` (`require("sunvox.mutate")`): crossfaded sub-graph swaps (`addSwap`, `swapTo`) using equal-power (`cos`/`sin`, default) or `linear` curves with smooth mid-fade retargeting; deterministic, strictly bounded seeded parameter mutation (`addParam`, `mutate`, `resetParams`) under `sunvox/rng`; and the `drift` dial (`0..1`) with two-way `sunvox/macros` sync, continuous seeded walks, and `addDriftTarget` for lockstep audio/visual drift.
