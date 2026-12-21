@@ -1,5 +1,6 @@
 --- Debug overlay for lovevox (D5): a lightweight, toggleable HUD showing live telemetry from the clock,
---- LÖVE output (D0), buses (D3), macros (D1), cues (D2), a data pack (D4), signals (v1.4 E1) and the project.
+--- LÖVE output (D0), buses (D3), macros (D1), cues (D2), a data pack (D4), signals (v1.4 E1), a space
+--- (v1.4 E2 + E3) and the project.
 --- require("sunvox.overlay") from the repo root.
 --
 -- Every subsystem is optional: only the ones passed to overlay.new appear. The overlay only reads public
@@ -20,7 +21,7 @@ end
 local function show(v) if type(v) == "string" then return ("%q"):format(v) end return tostring(v) end
 
 local KEYS = { proj = true, clock = true, output = true, buses = true, macros = true, cues = true, pack = true,
-  signals = true, toggleKey = true, compactKey = true, visible = true, x = true, y = true, width = true, compact = true,
+  signals = true, space = true, toggleKey = true, compactKey = true, visible = true, x = true, y = true, width = true, compact = true,
   title = true, scale = true }
 
 local function checkBool(v, what)
@@ -34,7 +35,7 @@ end
 local function hasFn(o, f) return type(o) == "table" and type(o[f]) == "function" end
 
 --- overlay.new(opts) -> overlay.
---- Subsystems (all optional): proj, clock, output, buses, macros, cues, pack, signals.
+--- Subsystems (all optional): proj, clock, output, buses, macros, cues, pack, signals, space.
 --- Look: toggleKey ("f3"), compactKey (nil; a key that toggles compact mode), visible (false), x (12), y (12),
 --- width (360), compact (false), title ("lovevox"), scale (1).
 function overlay.new(opts)
@@ -51,7 +52,7 @@ function overlay.new(opts)
     error(fn .. ": unknown opts key " .. table.concat(bad, ", ") .. ". Valid keys: " .. table.concat(ok, ", "), 2)
   end
   local checks = { proj = "activeTracks", clock = "getBeat", output = "getQueueDepth", buses = "getState",
-    macros = "getNames", cues = "getActive", pack = "getReloadCount", signals = "getTelemetry" }
+    macros = "getNames", cues = "getActive", pack = "getReloadCount", signals = "getTelemetry", space = "getTelemetry" }
   for k, f in pairs(checks) do
     if opts[k] ~= nil and not hasFn(opts[k], f) then
       error(fn .. ": " .. k .. " does not look like a lovevox " .. k .. " object (no " .. f .. ")", 2)
@@ -68,6 +69,7 @@ function overlay.new(opts)
   return setmetatable({
     proj = opts.proj, clock = opts.clock, output = opts.output, buses = opts.buses, macros = opts.macros,
     cues = opts.cues, pack = opts.pack, signals = opts.signals,
+    space = opts.space,
     toggleKey = opts.toggleKey == nil and "f3" or opts.toggleKey,
     compactKey = opts.compactKey or false,
     visible = opts.visible == true, compact = opts.compact == true,
@@ -123,6 +125,7 @@ end
 --- { visible, compact, fps, frames, proj = { activeTracks, modules }, clock = {...}, output = {...},
 ---   buses = { list = { { name, ... }, ... } }, macros = { list = {...}, mods, lfos, envs },
 ---   signals = { taps = { { name, db, env, onsetPulse, onsetCount, bands }, ... } },
+---   space = sp:getTelemetry(),
 ---   cues = { active = {...}, elements = { { name, voices }, ... }, log = {...} }, pack = {...} }
 function Overlay:getSnapshot()
   local s = { visible = self.visible, compact = self.compact, fps = self.fps, frames = self.frames, title = self.title }
@@ -194,6 +197,10 @@ function Overlay:getSnapshot()
   if self.signals then
     local t = call(self.signals, "getTelemetry")
     s.signals = type(t) == "table" and t or { taps = {} }
+  end
+  if self.space then
+    local t = call(self.space, "getTelemetry")
+    s.space = type(t) == "table" and t or {}
   end
   return s
 end
@@ -341,6 +348,35 @@ function Overlay:draw()
       add(txt, (x.onsetPulse or 0) > 0.5 and COL.warn or nil,
         { bar = { frac = dbToFrac(x.db, -60), colour = COL.level },
           bar2 = { frac = clamp01(x.onsetPulse or 0), colour = COL.warn } })
+    end
+  end
+
+  local sp = s.space
+  if sp and sp.mode then
+    head("space")
+    local ac = sp.acoustics or {}
+    local where
+    if sp.mode == "plane" then
+      local l = sp.listener or {}
+      where = ("at %s,%s%s"):format(f("%.0f", l.x), f("%.0f", l.y), sp.location and ("  zone " .. tostring(sp.location)) or "")
+    else
+      where = "in " .. tostring(sp.location or "-")
+      if sp.transitioning then where = where .. ("  -> %s %s"):format(tostring(sp.to), f("%.2f", sp.blend)) end
+    end
+    local budget = sp.budget == math.huge and "inf" or tostring(sp.budget)
+    add(("  %s  %s  reverb %s  reception %s  key %s"):format(tostring(sp.mode), where, f("%.2f", ac.reverb),
+      f("%.2f", ac.reception), tostring(ac.key or "-")))
+    add(("  emitters %s active  %s virtual  of %s  budget %s"):format(tostring(sp.active or 0), tostring(sp.virtual or 0),
+      tostring(sp.total or 0), budget), (sp.virtual or 0) > 0 and COL.warn or nil)
+    if not self.compact then
+      for _, e in ipairs(sp.emitters or {}) do
+        local pos = e.node and tostring(e.node) or ("%s,%s"):format(f("%.0f", e.x), f("%.0f", e.y))
+        local extra = e.distance and ("  d %s"):format(f("%.0f", e.distance)) or (e.hops and ("  hops %d"):format(e.hops) or "")
+        add(("  %-10s %-8s %-10s p%s  aud %s  pan %s  muffle %s%s"):format(tostring(e.id):sub(1, 10),
+          e.enabled == false and "off" or (e.active and "active" or "virtual"), pos:sub(1, 10), tostring(e.priority or 0),
+          f("%.2f", e.audibility), f("%+.2f", e.pan), f("%.2f", e.muffle), extra),
+          e.active and nil or COL.dim, { bar = { frac = clamp01(e.gain or 0), colour = COL.level } })
+      end
     end
   end
 

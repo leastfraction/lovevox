@@ -5046,9 +5046,657 @@ function T.signalBenchSmoke()
   collectgarbage(); collectgarbage()
 end
 
+
+-- v1.4 E2 + E3: sunvox/space.lua and the overlay space section, in their own function.
+function T.e2e3Tests()
+  local spaceMod = require("sunvox.space")
+  local rngMod = require("sunvox.rng")
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)   -- not a tail call, so the caller's frame stays
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+  local function near(a, b, eps) return type(a) == "number" and math.abs(a - b) <= (eps or 1e-9) end
+  local function settle(sp, n) for _ = 1, n or 120 do sp:update(1 / 60) end end
+  local function smooth(t) return t * t * (3 - 2 * t) end
+
+  section("E2: space loading and constructor")
+  check("space.lua loads", type(spaceMod) == "table" and type(spaceMod.new) == "function")
+  do
+    package.loaded["lib.sunvox"] = sunvox
+    local vBefore = #violations
+    local v = loadStrict("sunvox/space.lua", "lib.sunvox.space")
+    check("vendored space attaches to the parent module, no globals", type(v) == "table" and type(v.new) == "function"
+      and #violations == vBefore, table.concat(violations, "; "))
+    package.loaded["lib.sunvox"] = nil
+  end
+  local g = spaceMod.new()
+  check("default mode is graph", g:getMode() == "graph")
+  check("default budget is 8", g:getBudget() == 8)
+  check("space.new(opts) works without a project", spaceMod.new{ mode = "plane" }:getMode() == "plane")
+  check("budget false is unlimited", spaceMod.new{ budget = false }:getBudget() == math.huge)
+  check("budget math.huge is unlimited", spaceMod.new{ budget = math.huge }:getBudget() == math.huge)
+  rejects("space.new with a number errors", "opts must be", function() local x = spaceMod.new(5); return x end)
+  rejects("space.new with an unknown mode errors", "mode", function() local x = spaceMod.new({ mode = "sphere" }); return x end)
+  rejects("space.new with an unknown opts key errors", "unknown key", function() local x = spaceMod.new({ bugdet = 2 }); return x end)
+  rejects("space.new budget 0 errors", "budget", function() local x = spaceMod.new({ budget = 0 }); return x end)
+  rejects("space.new budget 1.5 errors", "budget", function() local x = spaceMod.new({ budget = 1.5 }); return x end)
+  rejects("space.new maxHops -1 errors", "maxHops", function() local x = spaceMod.new({ maxHops = -1 }); return x end)
+  rejects("space.new smoothing NaN errors", "smoothing", function() local x = spaceMod.new({ smoothing = 0 / 0 }); return x end)
+  rejects("space.new maxDist below refDist errors", "maxDist", function() local x = spaceMod.new({ mode = "plane", maxDist = 10 }); return x end)
+  rejects("space.new bad rolloff errors", "rolloff", function() local x = spaceMod.new({ rolloff = "cubic" }); return x end)
+
+  section("E2: graph nodes, edges and caller-line errors")
+  check("addNode returns the id", g:addNode("lobby", { reverb = 0.2, key = "C" }) == "lobby")
+  g:addNode("gen", { reverb = 0.8, damping = 0.5, reception = 0.4, key = "Am", tags = { machine = true } })
+  g:addNode("roof", { reverb = 0.1, key = "F" })
+  g:addNode("cellar")
+  local n = g:getNode("gen")
+  check("node keeps its acoustics", n.reverb == 0.8 and n.damping == 0.5 and n.reception == 0.4 and n.key == "Am" and n.tags.machine)
+  local c = g:getNode("cellar")
+  check("node defaults: reverb 0, damping 0, reception 1, no key", c.reverb == 0 and c.damping == 0 and c.reception == 1 and c.key == nil)
+  check("first node becomes the location", g:getLocation() == "lobby")
+  check("listNodes is in add order", table.concat(g:listNodes(), ",") == "lobby,gen,roof,cellar")
+  rejects("addNode duplicate errors", "already exists", function() local x = g:addNode("lobby"); return x end)
+  rejects("addNode empty id errors", "node id", function() local x = g:addNode(""); return x end)
+  rejects("addNode numeric id errors", "node id", function() local x = g:addNode(3); return x end)
+  rejects("addNode reverb out of range errors", "reverb", function() local x = g:addNode("x", { reverb = 1.5 }); return x end)
+  rejects("addNode unknown spec key errors", "unknown key", function() local x = g:addNode("x", { reverbe = 1 }); return x end)
+  rejects("addNode key as a number errors", "key", function() local x = g:addNode("x", { key = 4 }); return x end)
+  rejects("getNode unknown errors", "no node", function() local x = g:getNode("nope"); return x end)
+  rejects("plane call on a graph space errors", "plane", function() local x = g:setListener(0, 0); return x end)
+
+  g:addEdge("lobby", "gen", { bleed = 0.5, muffle = 0.5, pan = 0.6, fade = 0.5 })
+  local e1, e2 = g:getEdge("lobby", "gen"), g:getEdge("gen", "lobby")
+  check("bidirectional edge exists both ways", e1 ~= nil and e2 ~= nil)
+  check("reverse edge inverts pan", e1.pan == 0.6 and e2.pan == -0.6, e2 and e2.pan)
+  check("edge keeps bleed, muffle and fade", e1.bleed == 0.5 and e1.muffle == 0.5 and e1.fade == 0.5)
+  g:addEdge("gen", "roof", { bleed = 0.4 })
+  local d = g:getEdge("roof", "gen")
+  check("edge defaults: muffle 0.6, pan 0, fade 0.6", d.muffle == 0.6 and d.pan == 0 and d.fade == 0.6)
+  g:addEdge("roof", "cellar", { bidirectional = false, bleed = 0.3 })
+  check("directed edge has no reverse", g:getEdge("roof", "cellar") ~= nil and g:getEdge("cellar", "roof") == nil)
+  g:addEdge("lobby", "cellar", { cutoffHz = 500 })
+  check("cutoffHz 500 maps to full muffle", near(g:getEdge("lobby", "cellar").muffle, 1, 1e-9))
+  g:removeEdge("lobby", "cellar")
+  check("removeEdge removes both ways", g:getEdge("lobby", "cellar") == nil and g:getEdge("cellar", "lobby") == nil)
+  rejects("addEdge to an unknown node errors", "no node", function() local x = g:addEdge("lobby", "nope"); return x end)
+  rejects("addEdge to itself errors", "different", function() local x = g:addEdge("lobby", "lobby"); return x end)
+  rejects("addEdge bleed > 1 errors", "bleed", function() local x = g:addEdge("lobby", "roof", { bleed = 2 }); return x end)
+  rejects("addEdge pan > 1 errors", "pan", function() local x = g:addEdge("lobby", "roof", { pan = 1.5 }); return x end)
+
+  section("E2: graph hearing, bleed and hops")
+  g:addEmitter("radio", { node = "lobby" })
+  g:addEmitter("hum", { node = "gen", gain = 0.8 })
+  g:addEmitter("wind", { node = "roof" })
+  g:addEmitter("drips", { node = "cellar" })
+  g:update(0)
+  local r, h, w, dr = g:getEmitter("radio"), g:getEmitter("hum"), g:getEmitter("wind"), g:getEmitter("drips")
+  check("emitter in the listener's node is fully heard", r.audibility == 1 and r.hops == 0 and r.active)
+  check("neighbour is heard at edge bleed, times emitter gain", near(h.audibility, 0.4) and h.hops == 1, h.audibility)
+  check("neighbour carries the exit's pan and muffle", near(h.pan, 0.6) and near(h.muffle, 0.5))
+  check("two hops away is silent with maxHops 1", w.audibility == 0 and w.hops == nil and w.virtual)
+  check("unconnected node is silent", dr.audibility == 0)
+  g:setLocation("cellar")
+  g:update(0)
+  check("directed edge roof -> cellar: nothing comes back from the cellar's side", g:getEmitter("wind").audibility == 0)
+  g:setLocation("roof")
+  g:update(0)
+  check("directed edge roof -> cellar: the cellar is heard from the roof", near(g:getEmitter("drips").audibility, 0.3))
+  g:setLocation("lobby")
+  local gm = spaceMod.new{ maxHops = 2, smoothing = 0 }
+  gm:addNode("a"); gm:addNode("b"); gm:addNode("c"); gm:addNode("dd")
+  gm:addEdge("a", "b", { bleed = 0.5, muffle = 0.5 })
+  gm:addEdge("b", "c", { bleed = 0.5, muffle = 0.5 })
+  gm:addEdge("c", "dd", { bleed = 0.5 })
+  gm:addEdge("a", "c", { bleed = 0.1 })
+  gm:addNode("far")
+  gm:addEdge("dd", "far", { bleed = 0.5 })
+  gm:addEmitter("c", { node = "c" }); gm:addEmitter("dd", { node = "dd" }); gm:addEmitter("far", { node = "far" })
+  gm:setLocation("a")
+  gm:update(0)
+  local ec = gm:getEmitter("c")
+  check("maxHops 2: strongest path wins (a-b-c 0.25 over direct 0.1)", near(ec.audibility, 0.25) and ec.hops == 2, ec.audibility)
+  check("muffle compounds along the path", near(ec.muffle, 0.75), ec.muffle)
+  check("dd is reached in two hops via the direct a-c exit", near(gm:getEmitter("dd").audibility, 0.05) and gm:getEmitter("dd").hops == 2)
+  check("three hops away is silent with maxHops 2", gm:getEmitter("far").audibility == 0)
+  local loop = spaceMod.new{ maxHops = 50 }
+  for _, id in ipairs({ "a", "b", "c" }) do loop:addNode(id) end
+  loop:addEdge("a", "b", { bleed = 0.9 }); loop:addEdge("b", "c", { bleed = 0.9 }); loop:addEdge("c", "a", { bleed = 0.9 })
+  loop:addEmitter("c", { node = "c" })
+  loop:update(0)
+  check("cycles terminate and the stronger one-hop way round wins", near(loop:getEmitter("c").audibility, 0.9))
+  local g0 = spaceMod.new{ maxHops = 0 }
+  g0:addNode("a"); g0:addNode("b"); g0:addEdge("a", "b", { bleed = 1 })
+  g0:addEmitter("b", { node = "b" })
+  g0:update(0)
+  check("maxHops 0 hears only the listener's node", g0:getEmitter("b").audibility == 0)
+
+  section("E2: moveTo crossfades and acoustics")
+  local mv = spaceMod.new{ smoothing = 0 }
+  mv:addNode("lobby", { reverb = 0.2, reception = 1, key = "C" })
+  mv:addNode("gen", { reverb = 0.8, reception = 0.4, key = "Am" })
+  mv:addNode("roof", { reverb = 0.1, key = "F" })
+  mv:addEdge("lobby", "gen", { bleed = 0.5, fade = 1.0 })
+  mv:addEdge("gen", "roof", { bleed = 0.4 })
+  mv:addEmitter("radio", { node = "lobby" })
+  mv:addEmitter("hum", { node = "gen" })
+  mv:addEmitter("wind", { node = "roof" })
+  mv:update(0)
+  mv:moveTo("gen")
+  check("moveTo starts a crossfade", mv:isTransitioning() and mv:getLocation() == "lobby")
+  mv:update(0.25)
+  local a = mv:getAcoustics()
+  local p = smooth(0.25)
+  check("acoustics blend during the crossfade (smoothstep)", near(a.reverb, 0.2 + 0.6 * p, 1e-9) and a.transitioning
+    and near(a.reception, 1 - 0.6 * p, 1e-9), a.reverb)
+  check("radio fades out while walking away", near(mv:getEmitter("radio").audibility, 1 - 0.5 * p, 1e-9), mv:getEmitter("radio").audibility)
+  check("hum fades in while walking towards it", near(mv:getEmitter("hum").audibility, 0.5 + 0.5 * p, 1e-9))
+  check("the far room fades in through the neighbour", near(mv:getEmitter("wind").audibility, 0.4 * p, 1e-9))
+  mv:update(0.3)
+  check("location switches at halfway", mv:getLocation() == "gen" and mv:getAcoustics().key == "Am")
+  mv:update(0.5)
+  a = mv:getAcoustics()
+  check("crossfade ends on the edge's fade time", not mv:isTransitioning() and mv:getLocation() == "gen" and near(a.reverb, 0.8))
+  check("after arrival the hum is fully heard", mv:getEmitter("hum").audibility == 1)
+  mv:moveTo("roof", { fade = 0 })
+  check("moveTo with fade 0 jumps", not mv:isTransitioning() and mv:getLocation() == "roof")
+  mv:setLocation("lobby")
+  mv:moveTo("roof", { fade = 2 })
+  mv:update(1)
+  check("moveTo to an unconnected node crossfades too", mv:isTransitioning() and near(mv:getEmitter("wind").audibility, 0.5, 1e-9),
+    mv:getEmitter("wind").audibility)
+  mv:setLocation("lobby")
+  check("setLocation jumps and cancels a crossfade", not mv:isTransitioning() and mv:getLocation() == "lobby")
+  rejects("moveTo unknown node errors", "no node", function() local x = mv:moveTo("nope"); return x end)
+  rejects("moveTo negative fade errors", "fade", function() local x = mv:moveTo("gen", { fade = -1 }); return x end)
+  rejects("removeNode of the listener's node errors", "listener", function() local x = mv:removeNode("lobby"); return x end)
+
+  section("E2: live dream rewiring")
+  local dw = spaceMod.new{ smoothing = 0.1 }
+  dw:addNode("lobby"); dw:addNode("gen"); dw:addNode("roof")
+  dw:addEdge("lobby", "gen", { bleed = 0.5 }); dw:addEdge("gen", "roof", { bleed = 0.5 })
+  dw:addEmitter("radio", { node = "lobby" })
+  dw:addEmitter("wind", { node = "roof" })
+  dw:setLocation("roof")
+  settle(dw)
+  check("before the dream the lobby radio is out of reach", dw:getEmitter("radio").audibility == 0)
+  dw:rewire("lobby", "roof", { bleed = 0.6, muffle = 0.3, pan = -0.7 })
+  dw:update(1 / 60)
+  local outNow = dw:getEmitter("radio").outGain
+  check("rewire opens a new exit: the radio becomes audible", near(dw:getEmitter("radio").audibility, 0.6))
+  check("the change is smoothed, not jumped", outNow > 0 and outNow < 0.6, outNow)
+  settle(dw)
+  local rr = dw:getEmitter("radio")
+  check("after smoothing the radio is heard at the new bleed", near(rr.outGain, 0.6, 1e-4) and near(rr.pan, 0.7, 1e-6) and near(rr.muffle, 0.3, 1e-6),
+    tostring(rr.outGain) .. " " .. tostring(rr.pan) .. " " .. tostring(rr.muffle))
+  check("rewire is bidirectional with inverted pan", dw:getEdge("roof", "lobby").pan == 0.7)
+  dw:rewire("lobby", "roof", { bleed = 0.2 })
+  check("rewire patches only the given fields", dw:getEdge("lobby", "roof").bleed == 0.2 and dw:getEdge("lobby", "roof").muffle == 0.3)
+  dw:removeEdge("lobby", "roof")
+  settle(dw)
+  check("removeEdge seals the exit again", dw:getEmitter("radio").audibility == 0 and dw:getEmitter("radio").outGain < 1e-4)
+  dw:addEdge("lobby", "gen", { bleed = 0.5 })
+  dw:rewire("lobby", "roof", { replace = "gen", bleed = 0.45 })
+  check("rewire replace moves an exit to another node", dw:getEdge("lobby", "gen") == nil and dw:getEdge("gen", "lobby") == nil
+    and near(dw:getEdge("lobby", "roof").bleed, 0.45))
+  dw:setNode("roof", { reception = 0.2, key = "Dm" })
+  local ra = dw:getAcoustics()
+  check("setNode changes acoustics live", ra.reception == 0.2 and ra.key == "Dm" and ra.reverb == 0)
+  dw:addNode("vault")
+  dw:addEmitter("gold", { node = "vault" })
+  dw:addEdge("roof", "vault")
+  settle(dw)
+  check("a new exit brings in the vault", near(dw:getEmitter("gold").audibility, 0.35))
+  dw:removeNode("vault")
+  settle(dw)
+  check("removeNode drops the node and its edges; its emitter goes silent", dw:getEmitter("gold").audibility == 0
+    and #dw:listNodes() == 3)
+  rejects("rewire to an unknown node errors", "no node", function() local x = dw:rewire("lobby", "nope"); return x end)
+
+  section("E3: plane listener, rolloff, pan and muffle")
+  local pl = spaceMod.new{ mode = "plane", smoothing = 0, budget = false }
+  check("plane mode", pl:getMode() == "plane")
+  pl:addEmitter("src", { x = 0, y = 0 })
+  local function at(x, y, facing)
+    pl:setListener(x, y, facing and { facing = facing } or nil)
+    pl:update(0)
+    return pl:getEmitter("src")
+  end
+  check("inside refDist the emitter is fully heard", at(40, 0).audibility == 1)
+  check("linear rolloff halfway between refDist and maxDist", near(at(340, 0).audibility, 1 - 260 / 520), at(340, 0).audibility)
+  check("beyond maxDist it is silent", at(700, 0).audibility == 0 and at(700, 0).virtual)
+  check("pan follows the sideways offset / panWidth (emitter right of the listener = right)", near(at(-100, 0).pan, 0.25) and near(at(200, 0).pan, -0.5))
+  check("pan clamps to -1..1", at(-900, 0).pan == 1)
+  pl:addEmitter("s2", { x = 0, y = 200 })
+  at(0, 0, math.pi / 2)
+  check("facing turns the stereo axis", near(pl:getEmitter("s2").pan, 0.5), pl:getEmitter("s2").pan)
+  pl:removeEmitter("s2")
+  pl:setListener(0, 0, { facing = 0 })
+  local m1 = at(340, 0)
+  check("muffle grows with distance up to muffleMax", near(m1.muffle, 0.5 * 260 / 520) and near(m1.distance, 340), m1.muffle)
+  check("muffle at maxDist is muffleMax", near(at(600, 0).muffle, 0.5))
+  pl:addEmitter("inv", { x = 0, y = 0, rolloff = "inverse" })
+  pl:addEmitter("exp", { x = 0, y = 0, rolloff = "exp" })
+  at(160, 0)
+  local inv, ex = pl:getEmitter("inv").audibility, pl:getEmitter("exp").audibility
+  check("inverse rolloff falls as refDist / distance (to 0 at maxDist)", near(inv, (80 / 160 - 80 / 600) / (1 - 80 / 600), 1e-9), inv)
+  check("exp rolloff halves every quarter of the range", near(ex, (2 ^ (-4 * 80 / 520) - 1 / 16) / (1 - 1 / 16), 1e-9), ex)
+  check("inverse and exp rolloffs stay within 0..1", inv > 0 and inv < 1 and ex > 0 and ex < 1)
+  pl:setEmitter("src", { refDist = 10, maxDist = 110, rolloff = "linear" })
+  check("per-emitter refDist and maxDist", near(at(60, 0).audibility, 0.5), at(60, 0).audibility)
+  rejects("graph call on a plane space errors", "graph", function() local x = pl:addNode("a"); return x end)
+  rejects("setListener NaN errors", "x", function() local x = pl:setListener(0 / 0, 0); return x end)
+  rejects("emitter node in plane mode errors", "node", function() local x = pl:addEmitter("q", { node = "a" }); return x end)
+  rejects("bad emitter rolloff errors", "rolloff", function() local x = pl:addEmitter("q", { rolloff = "fast" }); return x end)
+  rejects("emitter gain > 1 errors", "gain", function() local x = pl:addEmitter("q", { gain = 2 }); return x end)
+  pl:setEmitterPosition("src", 3, 4)
+  check("setEmitterPosition moves an emitter", pl:getEmitter("src").x == 3 and pl:getEmitter("src").y == 4)
+
+  section("E3: plane zones, feathering and priority")
+  local zn = spaceMod.new{ mode = "plane", acoustics = { reverb = 0.1, key = "C" } }
+  zn:addZone("hall", { x = 0, y = 0, w = 100, h = 100, reverb = 0.5, key = "D" })
+  zn:addZone("cave", { x = 200, y = 0, radius = 50, feather = 50, reverb = 0.9, reception = 0.2, key = "Am" })
+  zn:addZone("pit", { points = { { 400, 0 }, { 500, 0 }, { 450, 100 } }, reverb = 0.7 })
+  zn:addZone("stage", { x = 20, y = 20, w = 20, h = 20, priority = 5, reverb = 0.3, key = "G" })
+  check("listZones in add order", table.concat(zn:listZones(), ",") == "hall,cave,pit,stage")
+  check("zone shapes are recorded", zn:getZone("hall").shape == "rect" and zn:getZone("cave").shape == "circle"
+    and zn:getZone("pit").shape == "polygon")
+  local function acousticsAt(x, y) zn:setListener(x, y); return zn:getAcoustics() end
+  local za = acousticsAt(80, 80)
+  check("inside a rectangle zone: its acoustics and key", near(za.reverb, 0.5) and za.key == "D" and za.location == "hall", za.reverb)
+  za = acousticsAt(150, 250)
+  check("outside every zone: base acoustics", near(za.reverb, 0.1) and za.key == "C" and za.location == nil)
+  za = acousticsAt(30, 30)
+  check("higher priority zone wins where they overlap", near(za.reverb, 0.3) and za.key == "G" and za.location == "stage")
+  za = acousticsAt(275, 0)
+  check("feather: halfway outside the circle is halfway blended", near(za.reverb, 0.1 + 0.8 * 0.5) and near(za.reception, 1 - 0.8 * 0.5), za.reverb)
+  local zb = acousticsAt(285, 0)
+  check("feather weight below 0.5 does not take the key", zb.key == "C" and zb.reverb > 0.1 and zb.reverb < 0.5, zb.reverb)
+  za = acousticsAt(260, 0)
+  check("feather: nearer the edge leans to the zone", near(za.reverb, 0.1 + 0.8 * 0.8), za.reverb)
+  za = acousticsAt(250, 0)
+  check("inside the circle: full zone acoustics", near(za.reverb, 0.9) and za.key == "Am")
+  za = acousticsAt(450, 30)
+  check("inside a polygon zone", near(za.reverb, 0.7), za.reverb)
+  za = acousticsAt(405, 90)
+  check("outside the polygon (inside its bounding box)", near(za.reverb, 0.1), za.reverb)
+  local zw = zn:getZoneWeights()
+  acousticsAt(250, 0)
+  zw = zn:getZoneWeights()
+  check("getZoneWeights reports the listener's weights", zw.pit == 0 and zw.cave == 1, zw.cave)
+  zn:setZone("hall", { reverb = 0.6 })
+  check("setZone patches a zone", zn:getZone("hall").reverb == 0.6)
+  zn:removeZone("stage")
+  check("removeZone removes it", #zn:listZones() == 3)
+  rejects("zone without a shape errors", "zone needs", function() local x = zn:addZone("q", { x = 0, y = 0 }); return x end)
+  rejects("zone with two shapes errors", "not several", function() local x = zn:addZone("q", { x = 0, y = 0, w = 1, h = 1, radius = 2 }); return x end)
+  rejects("polygon with 2 points errors", "3 points", function() local x = zn:addZone("q", { points = { { 0, 0 }, { 1, 1 } } }); return x end)
+  rejects("duplicate zone errors", "already exists", function() local x = zn:addZone("hall", { x = 0, y = 0, w = 1, h = 1 }); return x end)
+  rejects("zone feather negative errors", "feather", function() local x = zn:addZone("q", { x = 0, y = 0, w = 1, h = 1, feather = -1 }); return x end)
+
+  section("E3: Aseprite slices")
+  local AJ = [[{ "frames": [], "meta": { "slices": [
+    { "name": "snd:generator", "color": "#00f", "keys": [ { "frame": 0, "bounds": { "x": 100, "y": 50, "w": 20, "h": 20 }, "pivot": { "x": 4, "y": 6 } } ], "data": "priority=2, maxDist=500" },
+    { "name": "snd:radio", "keys": [ { "frame": 0, "bounds": { "x": 10, "y": 20, "w": 30, "h": 40 } } ], "data": "gain=0.5; rolloff=exp enabled=false" },
+    { "name": "snd:cave", "keys": [ { "frame": 0, "bounds": { "x": 300, "y": 0, "w": 80, "h": 60 } } ], "data": "type=zone, reverb=0.9, key=Am, feather=10" },
+    { "name": "ui:panel", "keys": [ { "frame": 0, "bounds": { "x": 0, "y": 0, "w": 8, "h": 8 } } ] }
+  ] } }]]
+  local asp = spaceMod.new{ mode = "plane" }
+  local seen = {}
+  local ids = asp:loadAsepriteSlices(AJ, { onSlice = function(e) seen[#seen + 1] = e.id .. "@" .. e.x .. "," .. e.y end })
+  check("snd: slices become emitters and type=zone slices become zones", table.concat(ids, ",") == "generator,radio,cave", table.concat(ids, ","))
+  check("other prefixes are skipped", not asp:hasEmitter("panel"))
+  local ge = asp:getEmitter("generator")
+  check("emitter placed at the slice pivot", ge.x == 104 and ge.y == 56, ge.x .. "," .. ge.y)
+  check("slice data sets emitter fields", ge.priority == 2 and ge.maxDist == 500)
+  local re = asp:getEmitter("radio")
+  check("emitter without pivot sits at the bounds centre", re.x == 25 and re.y == 40)
+  check("slice data parses ; and space separators, numbers, strings and booleans", re.gain == 0.5 and re.rolloff == "exp" and re.enabled == false)
+  local cz = asp:getZone("cave")
+  check("zone slice takes the bounds as a rectangle and its acoustics", cz.x == 300 and cz.w == 80 and cz.h == 60 and cz.reverb == 0.9
+    and cz.key == "Am" and cz.feather == 10)
+  check("onSlice sees each created entry", table.concat(seen, " ") == "generator@104,56 radio@25,40 cave@340,30", table.concat(seen, " "))
+  local packMod = require("sunvox.pack")
+  local asp2 = spaceMod.new{ mode = "plane" }
+  local ids2 = asp2:loadAsepriteSlices(packMod.decodeJson(AJ))
+  check("a decoded Lua table works the same", table.concat(ids2, ",") == "generator,radio,cave")
+  local ids3 = asp2:loadAsepriteSlices(AJ, { prefix = "", ids = function(name) return "all_" .. name:gsub(":", "_") end })
+  check("prefix \"\" takes every slice", #ids3 == 4 and asp2:hasEmitter("all_ui_panel"), table.concat(ids3, ","))
+  local gs = spaceMod.new{ mode = "graph" }
+  gs:addNode("lobby"); gs:addNode("generator")
+  local gids = gs:loadAsepriteSlices({ meta = { slices = {
+    { name = "snd:hum", data = "node=generator, priority=3", keys = { { bounds = { x = 0, y = 0, w = 4, h = 4 } } } },
+    { name = "snd:tune", data = "node=lobby", keys = { { bounds = { x = 0, y = 0, w = 4, h = 4 } } } } } } })
+  check("graph slices attach emitters to node=", #gids == 2 and gs:getEmitter("hum").node == "generator" and gs:getEmitter("tune").node == "lobby")
+  rejects("invalid JSON errors", "json", function() local x = asp:loadAsepriteSlices("{ nope"); return x end)
+  rejects("data without slices errors", "slices", function() local x = asp:loadAsepriteSlices({}); return x end)
+  rejects("slice id already used errors", "already exists", function() local x = asp:loadAsepriteSlices(AJ); return x end)
+  rejects("unknown slice opts key errors", "unknown key", function() local x = asp:loadAsepriteSlices(AJ, { prefx = "" }); return x end)
+
+  section("E3: seeded scatter")
+  local function positions(sp, ids)
+    local t = {}
+    for _, id in ipairs(ids) do local e = sp:getEmitter(id); t[#t + 1] = ("%.6f,%.6f"):format(e.x, e.y) end
+    return table.concat(t, " ")
+  end
+  local s1 = spaceMod.new{ mode = "plane" }
+  local s2 = spaceMod.new{ mode = "plane" }
+  local s3 = spaceMod.new{ mode = "plane" }
+  local area = { x = 0, y = 0, w = 300, h = 200 }
+  local a1 = s1:scatter(area, 12, { seed = 42, minSpacing = 30 })
+  local a2 = s2:scatter(area, 12, { minSpacing = 30 }, 42)
+  local a3 = s3:scatter(area, 12, { minSpacing = 30 }, rngMod.newStream(43))
+  check("scatter places the requested count", #a1 == 12, #a1)
+  check("same seed replays the same placement", positions(s1, a1) == positions(s2, a2) and #a2 == 12)
+  check("a different seed gives a different placement", positions(s1, a1) ~= positions(s3, a3))
+  local spaced, inside = true, true
+  for i, id in ipairs(a1) do
+    local e = s1:getEmitter(id)
+    if e.x < 0 or e.x > 300 or e.y < 0 or e.y > 200 then inside = false end
+    for j = i + 1, #a1 do
+      local f = s1:getEmitter(a1[j])
+      if (e.x - f.x) ^ 2 + (e.y - f.y) ^ 2 < 30 * 30 - 1e-9 then spaced = false end
+    end
+  end
+  check("scattered emitters stay inside the area", inside)
+  check("minSpacing is honoured", spaced)
+  local tight = s1:scatter({ x = 0, y = 0, radius = 5 }, 10, { minSpacing = 50, prefix = "tight", attempts = 5 })
+  check("impossible spacing gives up after bounded attempts", #tight < 10, #tight)
+  s1:addZone("pool", { x = 500, y = 500, radius = 40 })
+  local inp = s1:scatter("pool", 6, { seed = 3, prefix = "pool" })
+  local allIn = #inp == 6
+  for _, id in ipairs(inp) do local e = s1:getEmitter(id); if (e.x - 500) ^ 2 + (e.y - 500) ^ 2 > 40 * 40 + 1e-6 then allIn = false end end
+  check("scatter inside a circle zone by id", allIn)
+  local created = 0
+  local poly = s1:scatter({ points = { { 0, 0 }, { 100, 0 }, { 0, 100 } } }, 8, { seed = 9, prefix = "tri", gain = 0.5,
+    onCreate = function() created = created + 1 end })
+  local inTri = true
+  for _, id in ipairs(poly) do local e = s1:getEmitter(id); if e.x + e.y > 100 + 1e-9 or e.gain ~= 0.5 then inTri = false end end
+  check("scatter inside a polygon calls onCreate and applies spec fields", #poly == 8 and inTri and created == 8)
+  local sg = spaceMod.new{ mode = "graph" }
+  sg:addNode("a"); sg:addNode("b")
+  local gA = sg:scatter({ "a", "b" }, 20, { seed = 5 })
+  local sg2 = spaceMod.new{ mode = "graph" }
+  sg2:addNode("a"); sg2:addNode("b")
+  local gB = sg2:scatter({ "a", "b" }, 20, { seed = 5 })
+  local nodesA, nodesB, both = {}, {}, {}
+  for i, id in ipairs(gA) do nodesA[i] = sg:getEmitter(id).node; both[nodesA[i]] = true end
+  for i, id in ipairs(gB) do nodesB[i] = sg2:getEmitter(id).node end
+  check("graph scatter spreads emitters over the nodes, replayably", #gA == 20 and table.concat(nodesA) == table.concat(nodesB)
+    and both.a and both.b, table.concat(nodesA))
+  local one = sg:scatter("b", 3, { prefix = "one" })
+  check("graph scatter on a single node", #one == 3 and sg:getEmitter(one[1]).node == "b")
+  rejects("scatter with a bad count errors", "count", function() local x = s1:scatter(area, -1); return x end)
+  rejects("scatter with a bad rng errors", "rng", function() local x = s1:scatter(area, 1, nil, true); return x end)
+  rejects("scatter on an unknown zone errors", "no zone", function() local x = s1:scatter("nowhere", 1); return x end)
+  rejects("graph scatter on an unknown node errors", "no node", function() local x = sg:scatter("zz", 1); return x end)
+
+  section("E3: budget and virtual emitters")
+  local bg = spaceMod.new{ mode = "plane", budget = 2, smoothing = 0 }
+  bg:setListener(0, 0)
+  local events = {}
+  local function hook(kind) return function(id) events[#events + 1] = kind .. ":" .. id end end
+  bg:addEmitter("near", { x = 10, y = 0, onActivate = hook("on"), onVirtualize = hook("off") })
+  bg:addEmitter("mid", { x = 200, y = 0, onActivate = hook("on"), onVirtualize = hook("off") })
+  bg:addEmitter("far", { x = 400, y = 0, onActivate = hook("on"), onVirtualize = hook("off") })
+  bg:addEmitter("vip", { x = 500, y = 0, priority = 5, onActivate = hook("on"), onVirtualize = hook("off") })
+  bg:update(0)
+  local function flags()
+    local t = {}
+    for _, id in ipairs(bg:listEmitters()) do t[#t + 1] = id .. (bg:getEmitter(id).active and "+" or "-") end
+    return table.concat(t, " ")
+  end
+  check("priority beats audibility; then the loudest", flags() == "near+ mid- far- vip+", flags())
+  check("first update fires onActivate / onVirtualize", table.concat(events, " ") == "on:near off:mid off:far on:vip", table.concat(events, " "))
+  events = {}
+  bg:setBudget(3)
+  bg:update(0)
+  check("setBudget live lets another emitter in", flags() == "near+ mid+ far- vip+", flags())
+  check("only the change fires", table.concat(events, " ") == "on:mid", table.concat(events, " "))
+  bg:setBudget(false)
+  bg:update(0)
+  check("unlimited budget activates every audible emitter", flags() == "near+ mid+ far+ vip+", flags())
+  bg:setBudget(1)
+  bg:setEmitter("vip", { enabled = false })
+  bg:update(0)
+  local vip = bg:getEmitter("vip")
+  check("disabled emitters are neither active nor virtual", flags() == "near+ mid- far- vip-" and not vip.active and not vip.virtual)
+  local tel = bg:getTelemetry()
+  check("telemetry counts active, virtual and total", tel.active == 1 and tel.virtual == 2 and tel.total == 4 and tel.budget == 1
+    and tel.mode == "plane" and tel.listener.x == 0, tel.active)
+  local tie = spaceMod.new{ mode = "plane", budget = 1, smoothing = 0 }
+  tie:addEmitter("b", { x = 0, y = 0 }); tie:addEmitter("a", { x = 0, y = 0 }); tie:addEmitter("c", { x = 0, y = 0 })
+  tie:update(0)
+  check("ties break by id ascending", tie:getEmitter("a").active and not tie:getEmitter("b").active and not tie:getEmitter("c").active)
+  local updates = 0
+  tie:setEmitter("b", { onUpdate = function(st, id) if id == "b" and st.virtual then updates = updates + 1 end end })
+  tie:update(0)
+  check("onUpdate runs every update with the state", updates == 1)
+  tie:setListener(5000, 0)
+  tie:update(0)
+  check("inaudible emitters do not take budget slots", not tie:getEmitter("a").active and tie:getEmitter("a").virtual)
+  rejects("setBudget 0 errors", "budget", function() local x = tie:setBudget(0); return x end)
+  rejects("duplicate emitter errors", "already exists", function() local x = tie:addEmitter("a"); return x end)
+  rejects("unknown emitter errors", "no emitter", function() local x = tie:getEmitter("zz"); return x end)
+  rejects("unknown emitter spec key errors", "unknown key", function() local x = tie:addEmitter("zz", { gian = 1 }); return x end)
+  rejects("callback that is not a function errors", "onUpdate", function() local x = tie:addEmitter("zz", { onUpdate = 3 }); return x end)
+end
+
+-- E2 + E3 real SunVox integration and Space bench smoke, in their own function.
+function T.spaceIntegrationTests()
+  local spaceMod = require("sunvox.space")
+  local overlayMod = require("sunvox.overlay")
+  local function rejects(name, needle, fn, ...)
+    local line = debug.getinfo(2, "l").currentline
+    local ok, err = pcall(function(...) local x = fn(...); return x end, ...)
+    err = tostring(err)
+    check(name, not ok and (needle == nil or err:find(needle, 1, true) ~= nil) and tonumber(err:match(":(%d+):")) == line,
+      err .. " (expected line " .. line .. ")")
+  end
+  section("E2 + E3: emitters driving real SunVox modules")
+  sunvox.init{ offline = true, freq = 48000 }
+  local proj = sunvox.new()
+  proj:buildGraph({ scaled = "real", modules = {
+    { name = "Src", type = "Generator", ctls = { Volume = 100, Waveform = 3, Sustain = 1 } },
+    { name = "Filt", type = "Filter Pro", ctls = { Freq = 12000 } },
+    { name = "Amp", type = "Amplifier", ctls = { Volume = 256 } },
+    { name = "Src2", type = "Generator", ctls = { Volume = 100, Waveform = 3, Sustain = 1 } },
+    { name = "Filt2", type = "Filter Pro", ctls = { Freq = 12000 } },
+    { name = "Amp2", type = "Amplifier", ctls = { Volume = 256 } },
+  }, routes = { { "Src", "Filt" }, { "Filt", "Amp" }, { "Amp", "Output" },
+    { "Src2", "Filt2" }, { "Filt2", "Amp2" }, { "Amp2", "Output" } } })
+  proj:note("Src", "C4", 1)
+  proj:note("Src2", "C4", 1)
+  -- rms, left rms, right rms, brightness (rms of the sample-to-sample difference over rms)
+  local function measure(blocks)
+    local frames = 1024
+    local sl, sr, dl, n = 0, 0, 0, 0
+    local prev = 0
+    for _ = 1, blocks or 12 do
+      local buf = sunvox.render(frames)
+      for i = 0, frames - 1 do
+        local l, r = buf[i * 2], buf[i * 2 + 1]
+        sl, sr = sl + l * l, sr + r * r
+        local m = (l + r) / 2
+        dl = dl + (m - prev) ^ 2
+        prev = m
+      end
+      n = n + frames
+    end
+    local level = math.sqrt((sl + sr) / (2 * n))
+    return level, math.sqrt(sl / n), math.sqrt(sr / n), math.sqrt(dl / n) / math.max(level, 1e-12)
+  end
+  local function targets(amp, filt)
+    return { gain = { module = amp, ctl = "Volume", min = 0, max = 256 }, pan = { module = amp, ctl = "Balance" },
+      muffle = { module = filt, ctl = "Freq", open = 12000, closed = 400, unit = "hz" } }
+  end
+  local sp = spaceMod.new(proj, { mode = "graph", smoothing = 0 })
+  sp:addNode("lobby"); sp:addNode("hall"); sp:addNode("vault")
+  sp:addEdge("lobby", "hall", { bleed = 0.5, muffle = 0.7, pan = 0.8 })
+  sp:addEmitter("a", { node = "lobby", targets = targets("Amp", "Filt") })
+  sp:addEmitter("b", { node = "vault", targets = targets("Amp2", "Filt2") })
+  sp:update(0)
+  measure(4)
+  local loud, _, _, bright = measure(12)
+  check("emitter in the listener's room plays at full volume", proj:getCtl("Amp", "Volume", 0) == 256 and loud > 0.01, loud)
+  check("emitter in an unconnected room is silenced", proj:getCtl("Amp2", "Volume", 0) == 0 and sp:getEmitter("b").virtual)
+  sp:setLocation("hall")
+  sp:update(0)
+  measure(4)
+  local quiet, ql, qr, dull = measure(12)
+  check("next door the emitter is quieter", quiet < loud * 0.7 and quiet > loud * 0.2, quiet / loud)
+  check("next door the emitter is muffled (less high-frequency energy)", dull < bright * 0.8, dull .. " vs " .. bright)
+  -- in the hall the lobby lies back through the exit, on the opposite side
+  check("the exit's pan puts the lobby to the left when heard from the hall", ql > qr * 1.5, ql .. " / " .. qr)
+  check("Filter Pro Freq follows the muffle", proj:getCtl("Filt", "Freq", 0) < 3000, proj:getCtl("Filt", "Freq", 0))
+  sp:rewire("hall", "vault", { bleed = 0.8, pan = -1 })
+  sp:update(0)
+  measure(4)
+  check("dream rewiring lets the vault emitter through", proj:getCtl("Amp2", "Volume", 0) > 150, proj:getCtl("Amp2", "Volume", 0))
+  local _, vl, vr = measure(12)
+  check("its pan follows the new exit to the left", vl > vr * 1.5, vl .. " / " .. vr)
+  sp:setBudget(1)
+  sp:update(0)
+  measure(2)
+  local act = (sp:getEmitter("a").active and 1 or 0) + (sp:getEmitter("b").active and 1 or 0)
+  check("budget 1 keeps one of the two active", act == 1 and sp:getTelemetry().virtual == 1, act)
+  local silenced = sp:getEmitter("a").active and "Amp2" or "Amp"
+  check("the virtualised emitter's Volume goes to its minimum", proj:getCtl(silenced, "Volume", 0) == 0)
+  local ov = overlayMod.new{ proj = proj, space = sp, visible = true }
+  local snap = ov:getSnapshot()
+  check("overlay snapshot has a space section", snap.space and snap.space.mode == "graph" and #snap.space.emitters == 2)
+  local okDraw, drawErr = pcall(ov.draw, ov)
+  check("overlay draws the space section without error", okDraw, drawErr)
+  ov.compact = true
+  okDraw, drawErr = pcall(ov.draw, ov)
+  check("overlay draws the compact space section without error", okDraw, drawErr)
+  rejects("overlay.new rejects a non-space object", "space", function() local x = overlayMod.new({ space = {} }); return x end)
+  rejects("targets without a project error", "project", function() local x = spaceMod.new():addEmitter("q", { targets = { gain = { module = "Amp" } } }); return x end)
+  rejects("target on an unknown module errors", "Nope", function() local s = spaceMod.new(proj); local x = s:addEmitter("q", { targets = { gain = { module = "Nope" } } }); return x end)
+  sp:removeEmitter("a")
+  check("removeEmitter silences its gain target", proj:getCtl("Amp", "Volume", 0) == 0)
+
+  local gp = spaceMod.new(proj, { smoothing = 0 })
+  gp:addNode("here")
+  gp:addEmitter("g", { node = "here", gain = 0.5, targets = { gain = { module = "Amp", min = -40, max = 0, unit = "db" } } })
+  gp:update(0)
+  measure(1)
+  local half = proj:getCtl("Amp", "Volume", 0)
+  check("gain target in dB: half audibility is about -6 dB", math.abs(half - 256 * 0.5) <= 2, half)
+
+  -- plane distance through real modules
+  proj:setBase("Amp2", "Volume", 0, { scaled = 0 })
+  local pp = spaceMod.new(proj, { mode = "plane", smoothing = 0, budget = false })
+  pp:addEmitter("p", { x = 0, y = 0, targets = targets("Amp", "Filt") })
+  pp:setListener(0, 0); pp:update(0)
+  measure(4)
+  local p0 = measure(12)
+  pp:setListener(450, 0); pp:update(0)
+  measure(4)
+  local p1, p1l, p1r, p1b = measure(12)
+  check("plane: walking away makes the emitter quieter", p1 < p0 * 0.5 and p1 > 0, p1 / p0)
+  check("plane: walking away muffles it", p1b < bright * 0.8, p1b .. " vs " .. bright)
+  check("plane: emitter to the left of the listener pans left", p1l > p1r * 1.5, p1l .. " / " .. p1r)
+  proj:close()
+end
+
+function T.spaceBenchSmoke()
+  section("Space bench smoke (examples/space_bench/main.lua)")
+  local path = "examples/space_bench/main.lua"
+  if not love.filesystem.getInfo(path) then
+    check("examples/space_bench/main.lua is present", false)
+    return
+  end
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io,
+  }, { __index = _G })
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Space bench love.load succeeds", okChunk and okLoad, chunkErr or loadErr)
+  local b = type(envLove.getSpaceBench) == "function" and envLove.getSpaceBench() or nil
+  check("Space bench exposes its state", b ~= nil and b.graph ~= nil and b.plane ~= nil, b and b.status)
+  if okLoad and b and b.graph then
+    local okRun, runErr = true, nil
+    local function listen(n)
+      for _ = 1, n do
+        local ok, e = pcall(envLove.update, 1 / 60)
+        if not ok then okRun, runErr = false, e; return end
+      end
+    end
+    local function key(k)
+      local ok, e = pcall(envLove.keypressed, k)
+      if not ok then okRun, runErr = false, e end
+    end
+    local function vol(id) local c = b.chains[id == "generator" and "pgen" or id]; return b.proj:getCtl(c.amp, "Volume", 0) end
+    check("Space bench starts in graph mode", b.mode == "graph")
+    listen(90)
+    check("graph: radio in the Lobby plays", vol("radio") > 200, vol("radio"))
+    check("graph: generator hum bleeds in muffled", vol("hum") > 20 and vol("hum") < 200, vol("hum"))
+    check("graph: rooftop wind is out of reach", vol("wind") == 0, vol("wind"))
+    local okDraw, drawErr = pcall(envLove.draw)
+    check("Space bench draws, no error", okDraw, drawErr)
+    key("3"); listen(120)
+    check("3 walks to the Rooftop", b.graph:getLocation() == "rooftop")
+    check("on the Rooftop the wind plays and the radio is out of reach", vol("wind") > 200 and vol("radio") == 0, vol("wind") .. "/" .. vol("radio"))
+    key("r"); listen(90)
+    check("R dream-rewires: the Lobby radio bleeds onto the Rooftop", envLove.getSpaceBench().dream and vol("radio") > 20, vol("radio"))
+    check("dream seals the Generator Room", vol("hum") == 0, vol("hum"))
+    key("r"); listen(90)
+    check("R again restores the old exits", not envLove.getSpaceBench().dream and vol("hum") > 20 and vol("radio") == 0)
+    key("b"); listen(30)
+    check("B cycles the budget to 1", b.graph:getBudget() == 1)
+    local t = b.graph:getTelemetry()
+    check("budget 1 leaves one active emitter", t.active == 1, t.active)
+    key("b"); key("b"); listen(30)
+    check("B cycles back to 4", b.graph:getBudget() == 4, b.graph:getBudget())
+    key("1"); listen(120)
+    check("1 walks back to the Lobby", b.graph:getLocation() == "lobby")
+    key("tab"); listen(60)
+    b = envLove.getSpaceBench()
+    check("Tab switches to plane mode", b.mode == "plane")
+    check("plane emitters come from slices and seeded scatter", #b.plane:listEmitters() == 9, #b.plane:listEmitters())
+    check("plane zones come from zone: slices", table.concat(b.plane:listZones(), ",") == "hall,cave")
+    check("graph emitters are silenced in plane mode", vol("radio") == 0 and vol("hum") == 0 and vol("wind") == 0)
+    okDraw, drawErr = pcall(envLove.draw)
+    check("Space bench draws plane mode, no error", okDraw, drawErr)
+    local x0 = b.plane:getListener().x
+    for _ = 1, 80 do key("d"); listen(1) end
+    pcall(envLove.keyreleased, "d")
+    listen(30)
+    check("D walks the listener right", b.plane:getListener().x > x0 + 100, b.plane:getListener().x)
+    check("near the generator it plays", vol("generator") > 150, vol("generator"))
+    key("tab"); listen(60)
+    b = envLove.getSpaceBench()
+    check("Tab switches back to graph mode", b.mode == "graph" and vol("radio") > 200, vol("radio"))
+    key("f3")
+    check("F3 shows the overlay", b.overlay:isVisible())
+    local snap = b.overlay:getSnapshot()
+    check("overlay snapshot has the space section", snap.space and snap.space.mode == "graph")
+    okDraw, drawErr = pcall(envLove.draw)
+    check("Space bench runs its controls and draws with the overlay, no error", okRun and okDraw, runErr or drawErr)
+  end
+  if b and b.clock then pcall(b.clock.stop, b.clock) end
+  pcall(envLove.quit)
+  sunvox.setAudioTimeSource(nil)
+  collectgarbage(); collectgarbage()
+end
+
   T.e1Tests()
   T.signalBenchSmoke()
   T.r5Tests()
+  T.e2e3Tests()
+  T.spaceIntegrationTests()
+  T.spaceBenchSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()

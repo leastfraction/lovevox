@@ -38,6 +38,8 @@ sunvox/rng.lua           F4 seeded streams and walks (require("sunvox.rng"))
 examples/metronome_garden/ P1 Metronome garden (v1.2 proof of concept)
 sunvox/signals.lua       v1.4 E1 scope and signals: taps, levels, FFT bands, onsets (require("sunvox.signals"))
 examples/signal_bench/   v1.4 E1 Signal bench
+sunvox/space.lua         v1.4 E2 + E3 space model, zones and emitters: graph and plane spaces, Aseprite slices, scatter, budget (require("sunvox.space"))
+examples/space_bench/    v1.4 E2 + E3 Space bench
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```
