@@ -95,32 +95,31 @@ local function buildProject()
   local modules = {
     -- Pad layer (opted-in to thinWithRadio): warm analog chord, slow-ish attack, low-passed, light reverb
     { name = "Pad", type = "Analog generator", ctls = {
-        Volume = 60, Waveform = 0, Attack = 70, Release = 110, Sustain = 1, ["Exponential envelope"] = 1,
-        Filter = 1, ["F.freq"] = 1700, ["F.resonance"] = 40, Polyphony = 6 } },
+        Volume = 140, Waveform = 0, Attack = 55, Release = 110, Sustain = 1, ["Exponential envelope"] = 1,
+        Filter = 1, ["F.freq"] = 2000, ["F.resonance"] = 40, Polyphony = 6 } },
     { name = "PadVerb", type = "Reverb",    ctls = { Dry = 256, Wet = 70, Feedback = 170, Damp = 120 } },
     { name = "PadAmp",  type = "Amplifier", ctls = { Volume = 0 } },
-    -- Bass layer (NOT opted-in to thinWithRadio): saw through a resonant low-pass with a filter envelope
+    -- Bass layer (NOT opted-in to thinWithRadio): punchy low-passed saw, gated cleanly by durationBeats
     { name = "Bass", type = "Analog generator", ctls = {
-        Volume = 95, Waveform = 1, Attack = 0, Release = 40, Sustain = 0, ["Exponential envelope"] = 1,
-        Filter = 1, ["F.freq"] = 420, ["F.resonance"] = 520, ["F.attack"] = 0, ["F.release"] = 45,
-        ["F.envelope"] = 1, Polyphony = 2 } },
+        Volume = 145, Waveform = 2, Attack = 4, Release = 42, Sustain = 1, ["Exponential envelope"] = 1,
+        Filter = 1, ["F.freq"] = 950, ["F.resonance"] = 320, ["F.envelope"] = 0, Polyphony = 2 } },
     { name = "BassAmp", type = "Amplifier", ctls = { Volume = 0 } },
     -- Arp / Lead A/B Swap legs (Warm Analog pluck vs Metallic FM bell) -> Filter + Echo + Reverb -> ArpAmp
     { name = "WarmSyn", type = "Analog generator", ctls = {
-        Volume = 80, Waveform = 1, Attack = 0, Release = 55, Sustain = 0, ["Exponential envelope"] = 1,
-        Filter = 1, ["F.freq"] = 2600, ["F.resonance"] = 180, ["F.release"] = 40, ["F.envelope"] = 1, Polyphony = 3 } },
+        Volume = 135, Waveform = 2, Attack = 2, Release = 45, Sustain = 1, ["Exponential envelope"] = 1,
+        Filter = 1, ["F.freq"] = 3600, ["F.resonance"] = 160, ["F.envelope"] = 0, Polyphony = 3 } },
     { name = "WarmLeg", type = "Amplifier",        ctls = { Volume = 256 } },
     { name = "FMSyn",   type = "FM", ctls = {
-        ["C.Volume"] = 90, ["M.Volume"] = 150, ["C.Freq ratio"] = 1, ["M.Freq ratio"] = 3,
-        ["C.Attack"] = 0, ["C.Decay"] = 150, ["C.Sustain"] = 0, ["C.Release"] = 120,
-        ["M.Attack"] = 0, ["M.Decay"] = 70, ["M.Sustain"] = 0, ["M.Release"] = 60, Polyphony = 3 } },
+        ["C.Volume"] = 95, ["M.Volume"] = 140, ["C.Freq ratio"] = 1, ["M.Freq ratio"] = 3,
+        ["C.Attack"] = 0, ["C.Decay"] = 95, ["C.Sustain"] = 0, ["C.Release"] = 65,
+        ["M.Attack"] = 0, ["M.Decay"] = 55, ["M.Sustain"] = 0, ["M.Release"] = 45, Polyphony = 3 } },
     { name = "FMLeg",   type = "Amplifier",        ctls = { Volume = 0 } },
     { name = "LeadFlt", type = "Filter",           ctls = { Freq = 5200, Resonance = 200 } },
     { name = "LeadEcho",type = "Echo",             ctls = { Dry = 256, Wet = 56, Feedback = 96, Delay = 83 } },
     { name = "LeadVerb",type = "Reverb",           ctls = { Dry = 256, Wet = 30, Feedback = 180, Damp = 90 } },
     { name = "ArpAmp",  type = "Amplifier",        ctls = { Volume = 0 } },
     -- Stinger chime
-    { name = "Stinger", type = "FM", ctls = { ["C.Volume"] = 95, ["M.Volume"] = 70, ["C.Sustain"] = 0,
+    { name = "Stinger", type = "FM", ctls = { ["C.Volume"] = 135, ["M.Volume"] = 85, ["C.Sustain"] = 0,
         ["C.Decay"] = 200, ["C.Release"] = 140, ["M.Sustain"] = 0, ["M.Decay"] = 120 } },
     -- Carried radio static + station voices (band-limited square, a short broadcast jingle, not a drone)
     { name = "Static",    type = "Generator",  ctls = { Volume = 35, Waveform = 4, Attack = 0, Release = 0, Sustain = 1 } },
@@ -140,7 +139,7 @@ local function buildProject()
   }
   for _, s in ipairs(STATIONS) do
     local src, amp = "St " .. s.id, "StAmp " .. s.id
-    modules[#modules + 1] = { name = src, type = "Generator", ctls = { Volume = 55, Waveform = 2, Attack = 4, Release = 30, Sustain = 0 } }
+    modules[#modules + 1] = { name = src, type = "Generator", ctls = { Volume = 95, Waveform = 2, Attack = 4, Release = 30, Sustain = 0 } }
     modules[#modules + 1] = { name = amp, type = "Amplifier", ctls = { Volume = 0 } }
     routes[#routes + 1] = { src, amp }
     routes[#routes + 1] = { amp, "RadioBand" }
@@ -332,8 +331,11 @@ function love.load(args)
   buildProject()
   buildSubsystems()
   if not offline then
-    local ok, o = pcall(outputMod.new, { rate = 48000, limiter = true, step = stepAudio })
-    if ok then out = o else offline = true; status = "Audio output unavailable; running offline: " .. tostring(o) end
+    local o, err = outputMod.new{
+      sampleRate = 48000, block = 480, buffers = 7, limiter = true,
+      onBlock = function(bs) stepAudio(bs) end,
+    }
+    if o then out = o else offline = true; status = "Audio output unavailable; running offline: " .. tostring(err) end
   end
   ov = overlayMod.new{
     proj = proj, clock = clock, output = out, macros = macros, cues = cues,
