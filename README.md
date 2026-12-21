@@ -60,7 +60,7 @@ Lua-built synth graph): from this folder, `love examples/generative_poc`.
 
 **Core only** (just the FFI binding and `Project` API): copy `sunvox.lua`, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
-**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space, voices, roaming): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space, voices, roaming, adaptive, mutate): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
 `require("sunvox")` finds `libs/` next to it (also when vendored in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`, and helpers load as `require("lib.sunvox.clock")` etc.). In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required; keep `love.audio` enabled if you use `sunvox/output.lua`).
 
@@ -663,7 +663,7 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 ### Debug overlay (D5)
 
 `sunvox/overlay.lua` is a small, toggleable HUD for development. `require("sunvox.overlay")`, then
-`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, voices =, roaming =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
+`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, voices =, roaming =, adaptive =, mutate =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
 Every subsystem is optional, and only the ones you pass appear. Call `ov:update(dt)` once per frame, pass keys to `ov:keypressed(key)` (it returns `true` when it handled the toggle key, `f3` by default), and call `ov:draw()` last, on top of your game. Also `ov:toggle()`, `ov:setVisible(b)`, `ov:isVisible()`, `ov:setCompact(b)`. An optional `compactKey` toggles the compact layout, which drops the cue log and voice list.
 
 What it shows:
@@ -830,6 +830,25 @@ room. You carry a radio with stations 88.5 (D), 96.0 (Am) and 104.3 (F): Left/Ri
 power; the Basement smothers reception and the Rooftop clears it. 1, 2, 3 walk between rooms. Z, X, C, V hold pad notes through a
 second voice manager, B cycles its polyphony cap (4, 2, 8) to hear stealing, F3 toggles the debug overlay with its space, voices
 and roaming sections, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/roaming_bench`.
+
+### Adaptive music (v1.4 E5)
+
+`sunvox/adaptive.lua` manages named musical states, crossfaded layers, quantized or immediate switching, stingers, and key/radio following. `require("sunvox.adaptive")`, then `adaptive.new(proj, { clock =, macros =, cues =, music =, defaultFade = 0.6, defaultQuantize =, onKeyChange =, onStateChange = })`.
+
+- **Layers.** `am:addLayer(id, { module =, ctl =, min =, max =, units =, targets =, macro =, gain = 0, fade =, thinWithRadio = 0, onUpdate =, onKeyChange = })`. `thinWithRadio` is opt-in (`0..1`, default `0`): when `followRadio` is active, effective gain scales by `1 - thinWithRadio * signal_clarity`.
+- **States.** `am:addState(name, { layers = { id = gain }, keepOthers =, macros =, stinger =, fade =, quantize =, onEnter =, onLeave = })`. `am:setState(name, { quantize = "immediate" | "beat" | "bar", fade =, stinger = })` switches immediately or on the next `sunvox/clock` boundary (replacing any pending switch cleanly).
+- **Key & Radio following.** `am:setKey(key, { quantize = })` parses key strings (`"D"`, `"Am"`, `"F#m"`, `"C# dorian"`) via `sunvox/music` and deduplicates `onKeyChange`. `am:getScale(octave)` returns a `sunvox.music` Scale. `am:followRadio(radio, { keyThreshold = 0.35, quantize =, fallbackKey = })` and `am:followSpace(space, { quantize = })` track tuned station keys and radio clarity.
+- `am:getTelemetry()` feeds the debug overlay.
+
+### Swaps and bounded mutation (v1.4 E6)
+
+`sunvox/mutate.lua` handles crossfaded sub-graph swaps and deterministic, bounded parameter mutation. `require("sunvox.mutate")`, then `mutate.new(proj, { rng =, seed = 1, macros =, driftMacro = "drift", drift = 0, defaultFade = 0.8, defaultCurve = "equal_power" })`.
+
+- **Sub-graph swaps.** `mut:addSwap(id, { variants = { name = targetSpec }, initial =, fade =, curve = "equal_power" | "linear", onComplete = })` and `mut:swapTo(id, variantName, { fade =, curve = })` crossfade cleanly between pre-wired legs (equal-power `cos`/`sin` by default) with smooth mid-fade retargeting.
+- **Seeded bounded mutation & `drift`.** `mut:addParam(id, { module =, ctl =, macro =, onUpdate =, base =, min =, max =, span =, rate = 0.25, mode = "walk" | "step", tag = })`. `mut:mutate(amount, { ids =, tag =, mode = "replace" | "add" })` applies a deterministic seeded burst strictly clamped to `[min, max]`; `mut:resetParams()` restores base values. `mut:setDrift(0..1)` syncs two-way with the `drift` macro in `sunvox/macros`, scales continuous seeded walks, and notifies `mut:addDriftTarget(fn)` so audio and visuals drift in lockstep.
+- `mut:getTelemetry()` feeds the debug overlay.
+
+`examples/adaptive_bench` demonstrates states (`1`/`2`/`3`, `Q` bar-line vs. immediate), carried radio key following + opt-in pad thinning (`Left`/`Right`, `7`/`8`/`9`, `P`), equal-power A/B synth swaps (`S`), and `drift` + seeded mutation (`Up`/`Down`, `M`, `R`), with `F3` overlay. From the repo root: `love examples/adaptive_bench`.
 ### Skipjack (example game)
 
 Skipjack / Pirate Radio is a small arcade game built on lovevox. Its source lives in `examples/Skipjack src/` (from the repo root, `love "examples/Skipjack src/game"`). The packaged `.love`, the source zip and the gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0).

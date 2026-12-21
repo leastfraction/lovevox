@@ -43,6 +43,9 @@ examples/space_bench/    v1.4 E2 + E3 Space bench
 sunvox/voices.lua        v1.4 E4 voice manager: polyphony caps, steal policies, stale-safe voice handles (require("sunvox.voices"))
 sunvox/roaming.lua       v1.4 E4 roaming characters, carried emitters and the carried radio, on sunvox/space.lua (require("sunvox.roaming"))
 examples/roaming_bench/  v1.4 E4 Roaming bench
+sunvox/adaptive.lua      v1.4 E5 adaptive music: states, layers, quantized switching, stingers, key/radio following (require("sunvox.adaptive"))
+sunvox/mutate.lua        v1.4 E6 crossfaded sub-graph swaps, seeded bounded mutation, drift macro (require("sunvox.mutate"))
+examples/adaptive_bench/ v1.4 E5 + E6 Adaptive & Mutate bench
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```
