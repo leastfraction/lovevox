@@ -10,7 +10,7 @@
 --   arp     module tap on Arp, level and onset only (fft = false)
 --
 -- Keys:
---   Space   pause / resume
+--   Space   pause / resume the beat (audio keeps rendering, so held notes ring out and keys 1-3 still play)
 --   1       kick hit      2   bass note      3   chime
 --   F3      debug overlay (with the signals section)
 --   Esc     quit
@@ -61,8 +61,9 @@ local function libPath()
   end
 end
 
+-- Runs per rendered block. While the beat is paused the clock is stopped (it releases the notes it holds),
+-- but sunvox.update keeps running so releases, ramps and timers still advance.
 local function stepAudio(dt)
-  if paused then return end
   if clock then clock:update(dt) end
   sunvox.update(dt)
 end
@@ -137,8 +138,7 @@ function love.update(dt)
     if not n then addLog("output: " .. tostring(err)) end
   else
     stepAudio(dt)
-    if not paused then
-      sampleAcc = sampleAcc + dt * (sunvox.getSampleRate() or 48000)
+    sampleAcc = sampleAcc + dt * (sunvox.getSampleRate() or 48000)
       local n = math.floor(sampleAcc)
       sampleAcc = sampleAcc - n
       n = math.min(n, 48000 * 10)
@@ -146,24 +146,28 @@ function love.update(dt)
         local buf = sunvox.render(n)
         if buf then sig:push("master", buf, n, 2) end
       end
-    end
   end
   sig:update(dt)
 end
 
+-- Space pauses the beat, not the audio: rendering continues, so proj:scope keeps seeing fresh samples and
+-- the taps fall to silence as the held notes are released. (Pausing the output instead would freeze
+-- SunVox's scope buffers on their last rendered samples.)
 local function setPaused(p)
   paused = p
-  if out then if p then out:pause() else out:resume() end end
-  addLog(p and "paused" or "resumed")
+  if clock then
+    if p then clock:stop() else clock:start() end
+  end
+  addLog(p and "beat paused" or "beat resumed")
 end
 
 function love.keypressed(key)
   if not proj then return end
   if ov and ov:keypressed(key) then return end
   if key == "space" then setPaused(not paused)
-  elseif key == "1" then proj:note("Kick", "C3", 0.9); addLog("kick")
-  elseif key == "2" then proj:note("Bass", "C2", 0.7); addLog("bass")
-  elseif key == "3" then proj:note("Chime", "G5", 0.7); addLog("chime")
+  elseif key == "1" then proj:note("Kick", "C3", 0.9, nil, 0.25); addLog("kick")
+  elseif key == "2" then proj:note("Bass", "C2", 0.7, nil, 0.4); addLog("bass")
+  elseif key == "3" then proj:note("Chime", "G5", 0.7, nil, 0.3); addLog("chime")
   elseif key == "escape" then love.event.quit()
   end
 end
@@ -194,8 +198,8 @@ function love.draw()
   g.circle("fill", 930, 612, 24 + 36 * low + 12 * onsetFlash)
 
   g.setColor(0.9, 0.9, 0.92)
-  g.print("Signal bench (v1.4 E1)   " .. tostring(status) .. (paused and "   PAUSED" or ""), 24, 16)
-  g.print("Space pause/resume   1 kick   2 bass   3 chime   F3 overlay   Esc quit", 24, 36)
+  g.print("Signal bench (v1.4 E1)   " .. tostring(status) .. (paused and "   BEAT PAUSED" or ""), 24, 16)
+  g.print("Space pause/resume beat   1 kick   2 bass   3 chime   F3 overlay   Esc quit", 24, 36)
 
   -- oscilloscope of the master tap
   local wave, n = sig:getWaveform("master")

@@ -21,7 +21,7 @@ The circle in the lower right swells with the low band and flashes on master ons
 
 | Key | Action |
 | --- | --- |
-| Space | pause / resume |
+| Space | pause / resume the beat (audio keeps rendering, so notes ring out and keys 1-3 still play and move the meters) |
 | 1 | kick hit |
 | 2 | bass note |
 | 3 | chime |

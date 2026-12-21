@@ -5009,10 +5009,29 @@ function T.signalBenchSmoke()
     for _, k in ipairs({ "1", "2", "3" }) do key(k) end
     listen(10)
     key("space")
-    check("Space pauses the bench", envLove.getSignalBench().paused == true)
-    listen(10)
+    check("Space pauses the beat", envLove.getSignalBench().paused == true and not b.clock:isRunning())
+    check("Space leaves the output running", not b.output or not b.output:isPaused())
+    listen(60)
+    local silent = true
+    for _, n in ipairs(b.signals:list()) do if b.signals:getLevel(n).rms > 0 then silent = false end end
+    check("with the beat paused, all four taps fall to silence (no frozen scope)", silent and b.proj:activeTracks() == 0)
+    local peaks = {}
+    for _, k in ipairs({ "1", "2", "3" }) do
+      key(k)
+      local mx = 0
+      for _ = 1, 20 do listen(1); mx = math.max(mx, b.signals:getLevel("master").peak) end
+      peaks[k] = mx
+      listen(90)
+    end
+    check("keys 1-3 still play while the beat is paused", peaks["1"] > 0.005 and peaks["2"] > 0.005 and peaks["3"] > 0.005,
+      ("%.3f %.3f %.3f"):format(peaks["1"], peaks["2"], peaks["3"]))
+    silent = true
+    for _, n in ipairs(b.signals:list()) do if b.signals:getLevel(n).rms > 0 then silent = false end end
+    check("manual hits ring out and leave no stuck notes", silent and b.proj:activeTracks() == 0, b.proj:activeTracks())
     key("space")
-    check("Space resumes the bench", envLove.getSignalBench().paused == false)
+    listen(60)
+    check("Space resumes the beat", envLove.getSignalBench().paused == false and b.clock:isRunning())
+    check("the music returns after resume", b.signals:getLevel("master").rms > 0.005, b.signals:getLevel("master").rms)
     check("overlay starts hidden", b.overlay and not b.overlay:isVisible())
     key("f3")
     check("F3 shows the overlay", b.overlay:isVisible())

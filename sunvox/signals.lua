@@ -20,6 +20,8 @@
 --   the tap's magnitudes (or RMS) so the detector follows loudness. A flux above threshold times the mean of
 --   the last "history" fluxes, and above minFlux, fires once per cooldown.
 --
+-- Paused output: if rendering stops (e.g. output:pause()), SunVox's proj:scope buffer keeps its last rendered samples until rendering resumes, so skip sig:update(dt) or call sig:reset() while output is paused.
+--
 -- Error levels: error() in a public body uses level 2; helpers raise at 3. No tail calls into helpers.
 
 local loadedAs = ...

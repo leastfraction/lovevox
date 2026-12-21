@@ -701,6 +701,8 @@ What it shows:
 
 Levels: peak and RMS are linear (1 = full scale); `db` is `20*log10(rms)`, never below `floorDb`. Band and spectrum values map dB from `floorDb` to 0 dB onto 0..1.
 
+If rendering stops (for example `output:pause()`), SunVox's `proj:scope` buffer keeps its last rendered samples until rendering resumes, so skip `sig:update(dt)` or call `sig:reset()` while the output is paused. To pause music without freezing the meters, pause the clock or beat instead and keep rendering.
+
 ### Metronome garden (P1, v1.2 proof of concept)
 
 `examples/metronome_garden` shows clock, music, rhythm, seeded rng, units and snapshots working together. A metronome ticks the beat; around it grow up to four Euclidean "plants" (bass, melody, bells, chimes) playing a D pentatonic scale. The seed, shown on screen, fixes each plant's hits and the melody walk, so the same seed always grows the same garden. Keys: A/X plant or prune, Space grows or prunes by itself every 4 bars, Left/Right swing, Up/Down chance, T switches 12-TET and just pentatonic, ,/. filter cutoff in Hz, -/= volume in dB, [/] tempo, N new seed, R replay the seed, S store the garden, L recall it with a 2-second morph. From the repo root: `love examples/metronome_garden`.
