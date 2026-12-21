@@ -60,7 +60,7 @@ Lua-built synth graph): from this folder, `love examples/generative_poc`.
 
 **Core only** (just the FFI binding and `Project` API): copy `sunvox.lua`, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
-**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space, voices, roaming, adaptive, mutate): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
+**Full helpers** (clock, music, rhythm, rng, units, snapshot, output, macros, cues, buses, pack, overlay, signals, space, voices, roaming, adaptive, mutate, mixer): copy `sunvox.lua`, the `sunvox/` folder, `libs/` (only the platforms you ship), the root `LICENSE`, and `licenses/` into your game.
 
 `require("sunvox")` finds `libs/` next to it (also when vendored in a subfolder: `require("lib.sunvox")` looks in `lib/libs/`, then `libs/`, and helpers load as `require("lib.sunvox.clock")` etc.). In `conf.lua`, nothing is required. Set `t.modules.audio = false` if you do not use `love.audio` (not required; keep `love.audio` enabled if you use `sunvox/output.lua`).
 
@@ -663,7 +663,7 @@ A pack is a table with `version = 1` and any of: `meta = { name, author, descrip
 ### Debug overlay (D5)
 
 `sunvox/overlay.lua` is a small, toggleable HUD for development. `require("sunvox.overlay")`, then
-`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, voices =, roaming =, adaptive =, mutate =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
+`overlay.new{ proj =, clock =, output =, buses =, macros =, cues =, pack =, signals =, space =, voices =, roaming =, adaptive =, mutate =, mixer =, toggleKey = "f3", visible = false, x = 12, y = 12, width = 360, compact = false, title = "lovevox" }`.
 Every subsystem is optional, and only the ones you pass appear. Call `ov:update(dt)` once per frame, pass keys to `ov:keypressed(key)` (it returns `true` when it handled the toggle key, `f3` by default), and call `ov:draw()` last, on top of your game. Also `ov:toggle()`, `ov:setVisible(b)`, `ov:isVisible()`, `ov:setCompact(b)`. An optional `compactKey` toggles the compact layout, which drops the cue log and voice list.
 
 What it shows:
@@ -849,6 +849,21 @@ and roaming sections, Esc quits. Add `--offline` without an audio device. From t
 - `mut:getTelemetry()` feeds the debug overlay.
 
 `examples/adaptive_bench` demonstrates states (`1`/`2`/`3`, `Q` bar-line vs. immediate), carried radio key following + opt-in pad thinning (`Left`/`Right`, `7`/`8`/`9`, `P`), equal-power A/B synth swaps (`S`), and `drift` + seeded mutation (`Up`/`Down`, `M`, `R`), with `F3` overlay. From the repo root: `love examples/adaptive_bench`.
+### Slot mixer (v1.4 E7)
+
+`sunvox/mixer.lua` mixes several SunVox slots (`Project` instances) under one mixer. `require("sunvox.mixer")`, then `mixer.new({ master = 1, curve = "equal_power" })`.
+
+- **Levels through `sv_volume`.** Each slot's level is written with SunVox's native per-slot volume (`proj:volume`), so it works the same with SunVox's own audio device and with D0 `sunvox/output.lua`, which renders every open slot and sums them: no double rendering and no PCM copies. `effective = gain * master`, or 0 when the slot is muted or silenced by another slot's solo; the slot gets `round(effective * maxVolume)`.
+- **Slots.** `mx:addSlot(id, proj, { gain = 1, db =, mute = false, solo = false, maxVolume = 256 })` (refuses a duplicate id or a project already added), `mx:removeSlot(id)`, `mx:getSlot(id)`, `mx:listSlots()`.
+- **Gain and master.** `mx:setGain(id, 0..1)`, `mx:setDb(id, db)`, `mx:getGain(id)`, `mx:getEffectiveGain(id)`, `mx:setMaster(0..1)`, `mx:setMasterDb(db)`, `mx:getMaster()`. Setting a gain cancels that slot's fade.
+- **Mute and solo** follow `sunvox/buses.lua`: `mx:setMute(id, on)`, `mx:setSolo(id, on)`. While any slot is soloed, slots that are not soloed are silent; a muted slot stays silent even when soloed.
+- **Fades.** `mx:fadeTo(id, targetGain, secs, { curve = "linear" | "equal_power" })`, `mx:crossfade(fromId, toId, secs, { curve = "equal_power" | "linear", target = 1 })`, `mx:isFading([id])`, and `mx:update(dt)` to advance fades.
+- `mx:getTelemetry()` returns `{ master, curve, slotCount, anySolo, slots = {...} }` and feeds the optional read-only `mixer` section of the debug overlay (`overlay.new{ mixer = mx }`).
+
+### Three rooms (v1.4 P3 proof of concept)
+
+`examples/three_rooms` ties every v1.4 module together over D0 `sunvox/output.lua`: two SunVox slots mixed by `sunvox/mixer` (a `bed` slot with the room pad, pulse and muffled neighbour room sounds; a `world` slot with the carried radio and Martha), three rooms in a `sunvox/space` graph with dream rewiring (`W`), Martha roaming with `sunvox/roaming` and her chime through `sunvox/voices`, the carried radio tuning the `sunvox/adaptive` bed key and thinning the pad, the `sunvox/mutate` `drift` dial, live `sunvox/signals` meters per slot, mixer mute/solo/crossfade, and the `F3` overlay. From the repo root: `love examples/three_rooms`.
+
 ### Skipjack (example game)
 
 Skipjack / Pirate Radio is a small arcade game built on lovevox. Its source lives in `examples/Skipjack src/` (from the repo root, `love "examples/Skipjack src/game"`). The packaged `.love`, the source zip and the gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0).

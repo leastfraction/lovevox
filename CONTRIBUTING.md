@@ -46,6 +46,8 @@ examples/roaming_bench/  v1.4 E4 Roaming bench
 sunvox/adaptive.lua      v1.4 E5 adaptive music: states, layers, quantized switching, stingers, key/radio following (require("sunvox.adaptive"))
 sunvox/mutate.lua        v1.4 E6 crossfaded sub-graph swaps, seeded bounded mutation, drift macro (require("sunvox.mutate"))
 examples/adaptive_bench/ v1.4 E5 + E6 Adaptive & Mutate bench
+sunvox/mixer.lua         v1.4 E7 slot mixer: per-slot gain, fades, mute/solo, crossfades via sv_volume (require("sunvox.mixer"))
+examples/three_rooms/    v1.4 P3 Three rooms proof of concept
 examples/generative_poc/ interactive example                      main.lua + conf.lua  clickable demo
 assets/                  demo.sunvox, the radio MetaModule         reference/  sunvox.h, changelog
 ```
