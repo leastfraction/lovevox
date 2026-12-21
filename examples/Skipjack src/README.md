@@ -113,6 +113,14 @@ signed 16-bit PCM in a new test folder. Allow at least 6 GB of free
 space for this developer capture. The capture script is omitted from
 the release archives built by build.py.
 
+## Licence
+
+This game (its code, music, SunVox patches, art and text) is licensed under
+[Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+(CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/). See
+[LICENSE](LICENSE). Commercial use is not permitted. The vendored lovevox copy in `game/` (`game/sunvox.lua`, `game/sunvox/`) stays MIT.
+`build.py` puts this `LICENSE` into the packages it builds.
+
 ## Credits
 
 LÖVE 11.5 by the LÖVE Development Team. lovevox by Jason Donnelly,

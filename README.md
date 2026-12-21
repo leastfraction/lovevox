@@ -733,6 +733,8 @@ Four small games built on lovevox live under `examples/`, each with its own READ
 | Phasewing / Arcade Theremin | `examples/phasewing/` | v1.2 | `love examples/phasewing/game` | `--check`, `--live-check` |
 | Bellhop / The Clockwork Choir | `examples/bellhop/` | v1.3 | `love examples/bellhop/game` | `--check`, `--live` |
 
+The demo games, including `examples/skipjack_v13/`, are licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/); each game folder has its own `LICENSE`. The lovevox library itself and the small API examples stay MIT (see [Licence](#licence)).
+
 Skipjack, Upbeat and Phasewing keep their own vendored v1.2 `sunvox.lua` and `sunvox/`. Bellhop keeps its vendored v1.3 copy. Upbeat, Phasewing and Bellhop do not vendor the native SunVox libraries: their `sunvox.lua` also looks in the repository's `libs/`, and their `build.py` stages those libraries into the `.love` it builds. Skipjack's packaged `.love`, source zip and gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0). Bellhop is the demo game for v1.3.0.
 
 ## Gotchas
@@ -803,6 +805,8 @@ Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, s
 ## Licence
 
 The bindings (`sunvox.lua`, `main.lua`, the tests and the tools) are MIT. See the root `LICENSE`. That licence does not cover the binaries in `libs/`.
+
+The demo games are an exception. Skipjack (`examples/Skipjack src/`), Skipjack v1.3 (`examples/skipjack_v13/`), Upbeat (`examples/upbeat/`), Phasewing (`examples/phasewing/`) and Bellhop (`examples/bellhop/`) are licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/): their code, music, SunVox patches, art and text may be shared and adapted for non-commercial purposes, with attribution, under the same licence. Each of those folders carries the full licence in its own `LICENSE`. Inside them, the vendored copies of lovevox (`sunvox.lua`, `sunvox/`) stay MIT, and the SunVox Library stays under its own licence (`licenses/`). The small API examples under `examples/` (such as `pack_bench`, `cue_bench` and `music_scales`) are part of the MIT library.
 
 The binaries in `libs/` are under SunVox's own licence (`licenses/LICENSE.txt`). That licence allows free use, including commercial use, on condition that a product shows the "Powered by SunVox (modular synth & tracker) Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru" credit and ships that licence's text files. Component notices are in [`licenses/`](licenses/README.txt). `sunvox.drawCredit()` draws the credit.
 

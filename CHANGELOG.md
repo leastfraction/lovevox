@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Licence: the five demo games (Skipjack, Skipjack v1.3, Upbeat, Phasewing, Bellhop) are now CC BY-NC-SA 4.0, each with its own `LICENSE`; the lovevox library and the small API examples stay MIT. Each game's `build.py` includes its `LICENSE` in the packages it builds.
+
 ## 1.3.0
 
 - `sunvox.VERSION` is now `1.3.0`.

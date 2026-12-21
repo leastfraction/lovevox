@@ -28,6 +28,7 @@ parser = ArgumentParser(description=__doc__)
 parser.add_argument("--windows", type=Path)
 args = parser.parse_args()
 here = Path(__file__).resolve().parent
+game_license = here / "LICENSE"  # CC BY-NC-SA 4.0 for the game itself
 game, out = here / "game", here / "dist"
 out.mkdir(exist_ok=True)
 assert (game / "main.lua").is_file(), "Start in the directory containing game/"
@@ -40,6 +41,8 @@ def archive(include_native):
     with ZipFile(data, "w", ZIP_DEFLATED, compresslevel=9) as z:
         for p in assets:
             z.write(p, p.relative_to(game).as_posix())
+        if game_license.is_file():
+            z.write(game_license, "LICENSE")
         if include_native:
             for rel in DESKTOP_BINARIES:
                 src = REPO_LIBS / rel
@@ -63,6 +66,8 @@ if args.windows:
         for p in sorted(runtime.glob("*.dll")):
             z.write(p, "Phasewing/" + p.name)
         z.write(runtime / "license.txt", "Phasewing/LOVE-LICENSE.txt")
+        if game_license.is_file():
+            z.write(game_license, "Phasewing/LICENSE")
         native = "libs/windows/x64/sunvox.dll"
         z.write(REPO_LIBS / native[len("libs/"):], "Phasewing/" + native)
         for p in assets:

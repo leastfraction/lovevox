@@ -27,8 +27,9 @@ def build(path,folders):
         for p,name in folders: add(z,name,p.read_bytes())
     print(path.name,path.stat().st_size)
 
-build(portable,[(p,p.relative_to(game)) for p in files]+native)
-sources=files+[root/"build.py",root/"README.md",root/"tools"/"film.py",root/"tools"/"studio.py"]
+game_license=[(root/"LICENSE","LICENSE")] if (root/"LICENSE").is_file() else []  # CC BY-NC-SA 4.0 for the game itself
+build(portable,[(p,p.relative_to(game)) for p in files]+native+game_license)
+sources=files+[root/"build.py",root/"README.md",root/"tools"/"film.py",root/"tools"/"studio.py"]+[p for p,_ in game_license]
 build(dest/"Bellhop-Source.zip",[(p,"Bellhop/"+p.relative_to(root).as_posix()) for p in sources])
 if not runtime.is_file():
     print("The optional Windows runtime ZIP was not supplied.")
@@ -44,6 +45,7 @@ with zipfile.ZipFile(runtime) as love,zipfile.ZipFile(win,"w") as z:
         if name=="license.txt": add(z,"Bellhop/LOVE-LICENSE.txt",love.read(member))
     for p in files:
         if "licenses" in p.parts or p.name=="PLAY.txt": add(z,"Bellhop/"+p.relative_to(game).as_posix(),p.read_bytes())
+    for p,_ in game_license: add(z,"Bellhop/LICENSE",p.read_bytes())
 with zipfile.ZipFile(win) as z:
     assert z.read("Bellhop/Bellhop.exe").endswith(portable.read_bytes())
 print(win.name,win.stat().st_size)
