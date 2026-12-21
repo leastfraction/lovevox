@@ -1,0 +1,133 @@
+UPBEAT    /    ROOFTOP RAVE                                          1.0.1
+A vertical arcade game and a miniature live instrument for LÖVE 11.5
+
+The last train has left. A party is starting 96 floors up. You have two
+paws, a bag of records and a very forgiving landing.
+
+START
+  Windows x64     Extract the whole folder. Run Upbeat.exe in that folder.
+  With LÖVE       Open Upbeat.love in LÖVE 11.5 or run love game from source.
+  Title           Up/down selects. Enter starts. Tab plays a demo.
+                  Left/right changes difficulty. Q/E changes the city seed.
+                  Esc quits. F1 opens the guide. F11 toggles fullscreen.
+
+YOUR FIRST FOUR FLOORS
+  Start on Club. Move right and hold Space until the cat clears the first
+  fire escape. Aim for the gold cassette. Let go of right before you reach
+  the edge. Jump left toward the second ledge.
+
+  In the air, release and tap Space again. A record appears under your feet
+  and kicks you upward. Try this near the top of a jump to skip a floor, or
+  save it to recover a miss. When the beat ring glows lime, the first timed
+  air jump in that flight refunds the record. Spend the extra one whenever
+  you like. You never have to be on beat to jump.
+
+CONTROLS
+  Left/right or A/D     Run and steer. Press toward a wall to slow your fall.
+  Space, Z, Up or W     Jump. Hold for height. Tap again to spend a disc.
+                        Near the apex or on descent, kick off a wall once
+                        per flight without spending a disc.
+  Down or S             Fall through ledges. Hold to keep falling.
+  R                     Hold for a lift back to the last deck if below it.
+                        Costs up to 250 points.
+  P or Esc              Pause, options, restart at street level or go to title.
+  F1                    Guide. Left/right turns pages. Esc goes back.
+  Gamepad               D-pad or left stick to run. A jumps. D-pad down drops.
+                        Hold X for lift. Start pauses. B goes back. Y for help.
+                        Use the D-pad and A for menus. Bumpers change seed.
+
+NO LIVES TO LOSE
+  The camera follows you all the way back to the pavement. Land below your
+  takeoff floor and lose 55 points per floor, down to zero. Your chain breaks
+  and a turntable scratch pulls the mix underwater. The kick stays. Climb
+  twice to restore the set early, or wait up to nine beats. No unlocked
+  voices, powers or collected tapes are lost to a fall.
+
+  A fresh floor scores 90, plus 40 for landing on the kick. The multiplier
+  increases every five linked landings up to x5. Climb within 4.5 beats to
+  keep it. Skipping floors pays for the distance. A cassette is worth 250.
+  Repeating a floor never farms its climb points.
+
+READ THE BUILDING
+  Gridded platform      Solid fire escape. Walk off either side.
+  Lime arrows           Spring awning. Jump from it for extra height.
+  Blue hub              Moving lift. Its cycle follows the beat.
+  Orange stripes        Crumbles after landing. Returns four beats later.
+  Pink with timer       A pulse bridge. Dark dots mean it is out of phase.
+  Streaming arrows      Crosswind. It affects you only in the air.
+  Star on a side rail   Bonus disc. Spend it before the next landing.
+  Full-width deck       Pick a record with left/right. Listen, then Enter.
+                        Each track comes with a different movement or score
+                        perk. The choice is saved. Time stops while you pick.
+
+  Cruise gives an extra disc, wider platforms and a generous beat window.
+  Club is the standard game. Afterhours has narrower ledges, quicker lifts,
+  brittle grates and a tighter window. Change the seed for a new layout,
+  key and arrangement. Seed 0909 starts in D Dorian.
+
+THE SOUND OF ALTITUDE
+  At street level there is only a kick at 114 BPM. Each new eight-floor mark
+  brings in another part. Every 16 floors the tempo rises on the next bar.
+  Five listening decks let you choose between pairs of synth patches. At
+  the roof all 13 layers play at 138 BPM. Each cassette also writes a note
+  into one of 16 steps. The last eight tapes can replace earlier notes.
+  Try for all 24 before you touch the roof to earn GOLD TAPE.
+
+  The crew on the roof makes room wherever you land. Your time stops
+  and the result saves on arrival. Enjoy the two-bar cheer or press
+  Enter to skip to the results.
+
+  The top bars are the beat, score and current floor. The bottom shows your
+  discs, mix activity, tape sequence and climb time. The ring at lower right
+  is a visual metronome. On high-latency devices raise Beat Offset in Options
+  if you are tapping to the kick and consistently landing late. UV glow can
+  be set to zero and landing shake switched off. Use integer scale for the
+  sharpest pixels, or fullscreen for more space.
+
+MIXTOWER
+  Enter on the results screen carries the performance straight into the
+  sequencer. Mixtower is also available immediately on the title screen.
+  Each floor of lit windows is a note in the selected scale. Each column is
+  one sixteenth. The cursor wraps around one bar, against an eight-bar band.
+
+  Click or drag         Light windows. Click again or right-drag to erase.
+  Arrows + Space        Move and toggle. Delete erases a column.
+  1 through 9           Mute or restore a group. Or click a meter.
+  Tab / X               Select a synth pair and flip it. Or click a pair.
+  Q / E                 D Dorian, F minor, G Mixolydian, C Lydian.
+  Minus / plus          Tempo from 80 to 172 BPM.
+  [ and ]               Morph the live filter, echo and reverb.
+  R / C / U             Remix the tape, clear it, restore the entry state.
+  Esc                   Save the sequence, scale, tempo and patch choices.
+
+CAPTURE
+  F7    Save the last eight completed bars to .sunvox and type-1 .mid.
+        Earlier in a performance, shorter phrases repeat to fill the loop.
+        The tracker takes the current tempo and synth settings. Live sweeps
+        and the separate movement cues are not written as tracker automation.
+  F8    Start or stop a stereo 48 kHz 16-bit WAV of the live game, including
+        cues and transitions. Pausing stops time on the recording too.
+        Each take ends automatically at 30 minutes. Quit normally to close it.
+  F9    Open the save directory. On Windows this is usually under
+        %APPDATA% and ends in upbeat-rooftop. Files stay on the computer.
+
+SAVE RULES
+  A single resume slot updates after each deck choice, including on a new
+  climb. It restores that deck and your score, run time, patches and tapes.
+  Reaching the roof clears it and stores your mix. The last edited Mixtower
+  song is separate from a climb in progress. Demos never replace your saves.
+  High scores and fastest finishes are tracked by difficulty.
+
+AUDIO TROUBLE
+  If SILENT MODE appears, keep the Windows folder intact, including
+  libs/windows/x64/sunvox.dll, and restart with an available audio device.
+  The portable game needs a LuaJIT build of LÖVE and permission to load the
+  native SunVox library. See the source README for supported architectures.
+
+MUSIC ENGINE
+  lovevox by Jason Donnelly (leastfraction), with portions from moonvox.
+  https://github.com/leastfraction/lovevox
+  All game graphics and sound patches are made in code.
+
+Powered by SunVox (modular synth & tracker)
+Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru

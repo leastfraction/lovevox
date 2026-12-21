@@ -1,6 +1,6 @@
 <img width="621" height="574" alt="Neon Pixel Lovevox Badge_export" src="https://github.com/user-attachments/assets/632cb595-6b3e-425f-ae57-088284c5a945" />
 
-A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current released version is **1.2.0** (`sunvox.VERSION`). The v1.3 design layer (D0–D5, P2) and reliability passes (R5, R6) are implemented on `main` and awaiting the v1.3 release tag. lovevox is an independent project for LÖVE 11.5.
+A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current version is **1.3.0** (`sunvox.VERSION`), which adds the v1.3 design layer (D0–D5, P2) and the reliability passes (R5, R6). lovevox is an independent project for LÖVE 11.5.
 
 `sunvox.lua` binds the official **SunVox Library 2.1.4d** (all 96 `sv_*` functions) and adds a small, game-oriented
 layer on top: projects as objects, modules and controllers **by name**, notes with automatic track allocation,
@@ -12,7 +12,7 @@ whole synth patch can live as a plain Lua table (or mod data) with no `.sunvox` 
 
 **Latency.** Calling the engine directly adds no delay of its own, but sound still reaches the speakers later. In real-time mode, SunVox's own output buffer sets that delay; set its size with `config = "buffer=..."` in `sunvox.init`. `sunvox/clock.lua` can compensate for a known output latency with `opts.latency` (seconds) when it schedules quantized events through `sv_set_event_t`. If a game pulls audio offline and feeds it to LÖVE's own output queue (using the optional `sunvox/output.lua` helper), the queue depth adds its own buffer latency on top.
 
-Contributor conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Planned v1.3 work is listed, without dates, in [ROADMAP.md](ROADMAP.md). The test suite runs on Linux x64. The other builds in `libs/` are unmodified upstream binaries and are not executed by those tests.
+Contributor conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Planned work is listed, without dates, in [ROADMAP.md](ROADMAP.md). The test suite runs on Linux x64. The other builds in `libs/` are unmodified upstream binaries and are not executed by those tests.
 
 ## Quick start
 
@@ -721,6 +721,19 @@ What it shows:
 ### Skipjack (example game)
 
 Skipjack / Pirate Radio is a small arcade game built on lovevox. Its source lives in `examples/Skipjack src/` (from the repo root, `love "examples/Skipjack src/game"`). The packaged `.love`, the source zip and the gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0).
+
+### Demo games
+
+Four small games built on lovevox live under `examples/`, each with its own README and player guide:
+
+| Game | Folder | Built on | Run from the repo root | Checks |
+| --- | --- | --- | --- | --- |
+| Skipjack / Pirate Radio | `examples/Skipjack src/` | v1.2 | `love "examples/Skipjack src/game"` | `--check`, `--live-check` |
+| Upbeat / Rooftop Rave (2.0) | `examples/upbeat/` | v1.2 | `love examples/upbeat/game` | `--check`, `--live-check` |
+| Phasewing / Arcade Theremin | `examples/phasewing/` | v1.2 | `love examples/phasewing/game` | `--check`, `--live-check` |
+| Bellhop / The Clockwork Choir | `examples/bellhop/` | v1.3 | `love examples/bellhop/game` | `--check`, `--live` |
+
+Skipjack, Upbeat and Phasewing keep their own vendored v1.2 `sunvox.lua` and `sunvox/`. Bellhop keeps its vendored v1.3 copy. Upbeat, Phasewing and Bellhop do not vendor the native SunVox libraries: their `sunvox.lua` also looks in the repository's `libs/`, and their `build.py` stages those libraries into the `.love` it builds. Skipjack's packaged `.love`, source zip and gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0). Bellhop is the demo game for v1.3.0.
 
 ## Gotchas
 

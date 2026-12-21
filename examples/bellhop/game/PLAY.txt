@@ -1,0 +1,94 @@
+BELLHOP
+THE CLOCKWORK CHOIR                         Version 1.0   /   20 December 2026
+
+You are Pip, a courier on the last shift at the sky post. The clockwork cuckoo
+has scattered eighteen songbirds across six routes. Ring the great bell at the
+far right of each route, then bring as many voices home as you can.
+
+START
+Extract the whole Windows folder before running Bellhop.exe. Leave its DLLs in
+place. The portable Bellhop.love opens with LÖVE 11.5 on supported desktops.
+For the source edition, run "love game" from the unpacked project folder.
+
+Up and Down pick a menu item. Enter confirms. At the title, Left and Right
+choose an unlocked route, Tab starts the demo and A switches the rules.
+Arcade and Soft keep separate saves. Soft adds one midair jump, longer
+protection after damage, forgiving crumbling ledges and free retries.
+
+PLAY
+Left and Right or A and D run. Hold Shift to walk.
+Z, Space, W or Up jumps. Hold longer to go higher. You have a short grace
+period at an edge and can press jump a fraction early when landing.
+Down plus jump drops through a raised platform.
+X or C rings the handbell. Face left or right first. The short dash smashes
+red wax seals, breaks wind-up enemies, disperses projectiles and carries Pip
+across gaps. Every ring switches the active bridge colour, even on the ground.
+The filled ledge is safe. Gold is sun, turquoise is moon. Your bell recharges
+on landing after a short cooldown. Ring near the top of a jump to travel far.
+A gamepad can use the left stick or D-pad, A to jump, X to ring, Y for Music
+Box and Start to pause. Keyboard and mouse give full access to the studio.
+
+Stomp the wind-up walkers and moths. Keep jump held to rebound higher.
+Ring through red spikes. Pass beneath a press when it rises or dash through
+during your brief protection. Its red warning marks the next downstroke.
+The final cuckoo takes six hits. Dash through its body or land on its head.
+You can take a breather on the side ledges between attacks.
+
+Leap into parcels from below. A red cross restores a heart. Every 24 notes
+also restore one if injured. Rescued songbirds give one heart and 500 points.
+Finish with all three birds on each route to complete the choir. The counter
+on the result screen uses each route's best bird total.
+
+The midway postbox saves one resumable route per ruleset. Crossing it in
+another route replaces that checkpoint. Falls and lost hearts cost 225 points
+in Arcade and bring you back to the latest postbox. A retry keeps the birds
+and notes you've already gathered. A disk resume restores the checkpoint's
+collection and phrase, while the clock and moving scenery begin afresh.
+Unlocked routes, best scores and best bird totals persist.
+
+LISTEN
+The eight meters at the bottom are your melody. The red cursor marks the next
+step to overwrite. High notes in the world write high scale degrees. Downbeats
+lean towards the chord and the two lead instruments trade phrases. Each bird
+sings a four-note trill and joins the answering part. Its arrival also turns
+the progression. Cross into moonlight to change mode and turn the chords
+backwards. On the last heart, listen for harmonic minor or Phrygian colour.
+
+F1    Field guide. Escape or P pauses in play.
+F2    Enter Music Box with the current melody. Escape or F2 goes back.
+F3    lovevox inspector. F4 toggles its compact view.
+F5    In play, show all six dials and the output waveform.
+F6    Toggle live pack watching. Use the source edition to edit orchestra.lua.
+F7    Save up to eight bars of score as a SunVox project and multitrack MIDI.
+F8    Start or finish a live stereo WAV. The tap runs before listening volume.
+F9    Open the save and recording folder.
+F11   Fullscreen toggle. Minus and equals adjust listening volume.
+
+MUSIC BOX
+Drag the six horizontal sliders or select and adjust with the arrows. Space
+rings the bell. Click a note in the grid to clear it, or drag to draw a new
+tune. R generates a new figure. B adds a bird or clears a full trio. The
+number keys 1 to 7 toggle mutes. Click M and S beside each bus to mute or solo.
+N cycles all six scores when entering Music Box from the title.
+L replays up to four bars of movement from just before you entered. Watch
+Eclipse, Rush, Lift, Bloom and Peril retrace your climb while Tide keeps time.
+Press L again to get the sliders back. This loops movement, so you can improvise
+a different tune over it. The world waits while Music Box plays. Your changes
+to the phrase carry back into the route. Mutes and solos clear when you leave.
+
+F7 captures the generated band and controller samples at sixteenth-note
+intervals. In MIDI, channel 16 CC 20 through 25 carry the six dials in order.
+Tracker gates round to an eight-lines-per-beat grid. Select F8 for the precise
+mix with footsteps, bells, damage effects, ducking and the intervening sweeps.
+
+If sound crackles, try a larger queue, e.g. Bellhop.exe --buffers=10.
+Each block is 10 ms. The default is seven blocks or eleven on llvmpipe.
+If no audio device can be opened, the score can still render silently.
+
+CREDITS
+Original game, music, pixel artwork and lettering created for this project.
+LÖVE 11.5   love2d.org
+lovevox by Jason Donnelly (leastfraction)   github.com/leastfraction/lovevox
+Powered by SunVox (modular synth & tracker)
+Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+Full library notices are in licenses/.

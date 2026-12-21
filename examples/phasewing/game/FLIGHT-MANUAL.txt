@@ -1,0 +1,137 @@
+PHASEWING    /    ARCADE THEREMIN                                     1.0
+==========================================================================
+
+The Bell Eater has swallowed the last note of every song. Fly a mechanical
+luna moth along five suspended keyboards. Find the missing notes, teach your
+echo to shoot and silence the eye.
+
+GET AIRBORNE
+
+Windows 64-bit    Extract the whole ZIP, then run Phasewing.exe.
+LÖVE 11.5         Open Phasewing.love with LÖVE, or run love Phasewing.love.
+Source            Run love game from the folder containing this project.
+
+There is no separate SunVox installation step. Keep the native library and
+licence folders with the game. Headphones make it easier to hear the two
+sides of a duet.
+
+Up / Down         Choose a menu item. Enter or Space selects it.
+Left / Right      Choose Legato, Arcade or Virtuoso at the title.
+Q / E             Change the 4-digit seed for new flights and Soundcheck.
+Tab               Watch the pilot fly. Escape leaves the demonstration.
+F1                Read the three-page field guide from flight or the title.
+F4 / F11          Toggle four CGA inks / fullscreen.
+Esc               Back. On the title screen it closes the game.
+
+THE FIRST TEN BEATS
+
+Hold Space. The gold tuning fork is dead ahead at height 3. The radar on
+the left then names the next gate. Your white cross is on a 5 by 5 grid.
+Columns are lanes. Rows are pitch, from 1 at the bottom to 5 at the top.
+The number marked BT counts down to contact in beats.
+
+On the first flight in Citrine Sea, move one lane right and go up one note.
+Stay there until the gate passes. Any blue cell is safe. The little gold
+square is the best one. Fly through it to write your last four notes into
+the accompaniment. In the next bar, listen for them to climb back down.
+
+FLIGHT CONTROLS
+
+Left / Right      Move across the causeway and pan the instrument.
+Up / Down         Climb / dive, bending to the new note.
+W A S D           Same movements as the arrows.
+1 2 3 4 5         Select a pitch directly. A target's small digit is its row.
+Space / Z         Hold for eighth-note shots. A tap queues a shot.
+X / Shift         Spend four charge to phase through danger. On the beat
+                  you get four beats of immunity. Between beats you get two.
+P / Esc           Pause. Retry the current stage, read the guide, adjust
+                  options or return to the title. Focus loss pauses a flight.
+
+A standard gamepad can use the left stick or D-pad, A to fire and B or X to
+phase. Start pauses. On the title use the D-pad, A, and the shoulder buttons.
+Keyboard shortcuts give access to the studio and file functions.
+
+SCORING AND SURVIVAL
+
+* A clean gate scores 100. The gold centre scores 300, adds two charge and
+  stamps your four-beat memory into a repeating synth figure.
+* Hit or touch a gold fork for one hull point and two charge. Other targets
+  are dangerous on contact. Aim at the right height. A shot may hit one
+  lane to either side on Legato and Arcade. Virtuoso demands the exact lane.
+* Red sights remember the cell you occupied when they opened. Move one
+  step in either direction. The gun fires two beats after acquiring you.
+  Shooting its owner cancels the attack.
+* A gate, a kill or a fork advances your chain. Every four successes raise
+  your multiplier, up to x5. Every sixth repairs a point. A hit breaks it.
+* Listen for your route coming back a bar late on FM bells. From chain 4
+  the violet echo moth also shoots at the positions where you fired on
+  the beats of that bar. Echo kills are worth twice as much.
+* In open sky the causeway disappears. Unfinished business from the first
+  part of a flight can follow you here. Watch the radar for moving targets.
+* On the fifth flight, shoot the Bell Eater at the highlighted pitch and
+  lane. When the red cross appears, leave BOTH the row and column before
+  it flashes. The eye changes position more often below half health.
+
+A stage clear saves the next stage, starting score, seed and skill locally.
+Resume uses that checkpoint. Starting a fresh run replaces it at the next
+clear. After victory you can replay the last stage. Retries reset its score
+to the entry value. Each difficulty remembers a separate high score.
+The demonstration never advances your save.
+
+SOUNDCHECK    /    THE TWO-MOTH INSTRUMENT
+
+Choose Soundcheck at the title for the flight synthesizer without enemies.
+
+Mouse XY          Move across the pad. X changes stereo position, harmonic
+                  brightness and vibrato. Y changes pitch.
+Arrows / 1-5      Play from the keyboard.
+Click / Space     Toggle the held note or record a rest.
+T                 Scale, just intervals, 19 equal divisions, continuous glide.
+L                 Arm a two-bar gesture recording at the next bar. Wait for
+                  PLAY. Your loop returns an octave down, panned opposite
+                  your hand. Play a second line over it. L clears the loop.
+A S D F G H       Toggle drums, bass, chords, glass, pulse and canon.
+M                 Mute all six parts or restore all. The duet keeps playing.
+[ and ]           Morph filter, echo and reverb from Glass to Nebula.
+- and +           Change tempo by 4 BPM. The loop stays in musical time.
+Q / E             Load another movement. This clears the gesture loop.
+F2 or Tab         Inspect live patch cables and per-module waveforms.
+Esc               Return to the title.
+
+Try this. Press M, then L. Once REC appears, play 1 3 4 3 | 1 3 5 4, one
+key per beat. In PLAY, switch to Glide with T and draw a slow oval. Press
+A and S for drums and bass, then ] a few times. F2 reveals the two lines
+as Silk and Luna. The six part meters on the pad show note activity. The
+patch page reads audio directly from the modules.
+
+TAKE IT INTO A DAW
+
+F7                Save the most recent eight complete bars as an editable
+                  SunVox project and a type-1 MIDI file. A shorter history
+                  repeats to fill eight bars. Before the first bar closes,
+                  the available phrase includes the remaining silence.
+F8                Start / finish a 48 kHz 16-bit stereo WAV take of the live
+                  mix. Includes effects, enemy fire and all continuous bends.
+                  Pause suspends recording. A take closes after 30 minutes
+                  or a normal quit. Allow roughly 12 MB per minute.
+F9                Open the save folder. On Windows the standalone version
+                  usually writes to %APPDATA%\phasewing. A .love launch
+                  normally writes to %APPDATA%\LOVE\phasewing.
+
+The tracker and MIDI versions use the current tempo throughout. The tracker
+holds a copy of the synth graph and reconstructs notes on a grid. MIDI uses
+channels 1 and 11 for the two expressive voices with pitch bend, CC10 pan
+and CC11 expression. Set both receiving instruments to a +/-2 semitone bend
+range if they ignore the RPN messages. Drums use channel 10. To keep every
+sound and tempo change exactly as played, choose F8.
+
+CREDITS
+
+Built with LÖVE 11.5 and lovevox by leastfraction.
+https://love2d.org/     https://github.com/leastfraction/lovevox
+
+Powered by SunVox (modular synth & tracker)
+Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+
+The folder licenses contains the SunVox notices. See LOVEVOX-LICENSE.txt
+and, in the Windows package, LOVE-LICENSE.txt for the other notices.

@@ -2,7 +2,7 @@
 
 The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83b328feca1/afa3b90e-75a6-4503-a627-667723d5d34c>.
 
-`sunvox.VERSION` remains `1.2.0` until the v1.3 release is tagged.
+`sunvox.VERSION` is `1.3.0`.
 
 ## v1.2 Foundations (released)
 
@@ -15,7 +15,7 @@ The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83
 - P1 Metronome garden (proof of concept)
 - R4 reliability pass
 
-## v1.3 Design layer (implemented on `main`, pre-release)
+## v1.3 Design layer (released as 1.3.0)
 
 - Docs & release cleanup
 - D0 LÖVE output (`sunvox/output.lua`, optional)
@@ -28,5 +28,6 @@ The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83
 - P2 proof of concept: `examples/pack_bench/` + `examples/skipjack_v13/`
 - R5 core reliability pass (merged on `main`)
 - R6 design-layer, examples, CI & docs reliability pass
+- Demo games: `examples/upbeat/`, `examples/phasewing/` and `examples/bellhop/` join `examples/Skipjack src/`
 
 Where the code for these modules lives is described in [CONTRIBUTING.md](CONTRIBUTING.md).
