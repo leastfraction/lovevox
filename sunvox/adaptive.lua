@@ -223,7 +223,9 @@ local function compileTarget(am, spec, fn, what)
     end
     local okm, m = pcall(am.proj.module, am.proj, spec.module)
     if not okm then error(fn .. ": " .. what .. ": " .. tostring(m), 3) end
-    local ctlArg = spec.ctl == nil and 1 or spec.ctl
+    -- LV50: an omitted ctl selects the controller named Volume, not controller 1 (Balance on an Amplifier).
+    local ctlArg = spec.ctl
+    if ctlArg == nil then ctlArg = "Volume" end
     local okc, info = pcall(am.proj.ctlInfo, am.proj, m, ctlArg)
     if not okc then error(fn .. ": " .. what .. ": " .. tostring(info), 3) end
     if spec.scaled ~= nil and spec.scaled ~= "norm" and spec.scaled ~= "real" then
@@ -236,10 +238,25 @@ local function compileTarget(am, spec, fn, what)
       end
       unitMod = am._units or require(parentName .. ".units")
       am._units = unitMod
+      local valid = unitMod.getUnits(am.proj, m, info.index)
+      local known = false
+      for _, u in ipairs(valid) do if u == spec.units then known = true end end
+      if not known then
+        error(fn .. ": " .. what .. ".units " .. show(spec.units) .. " is not available for '" .. info.name .. "'. Valid units: " .. table.concat(valid, ", "), 3)
+      end
     end
     local isAmpVol = am.proj:getModuleType(m) == "Amplifier" and info.name == "Volume"
-    local defaultLo = spec.scaled == "norm" and 0 or (isAmpVol and 0 or info.min)
-    local defaultHi = spec.scaled == "norm" and 1 or (isAmpVol and 256 or info.max)
+    -- LV42: ranges are in the declared unit. In dB, gain 0 is silence and gain 1 is unity (0 dB).
+    local defaultLo, defaultHi
+    if spec.units == "db" then
+      defaultLo, defaultHi = -math.huge, 0
+    elseif spec.scaled == "norm" then
+      defaultLo, defaultHi = 0, 1
+    elseif isAmpVol then
+      defaultLo, defaultHi = 0, 256
+    else
+      defaultLo, defaultHi = info.min, info.max
+    end
     local lo = spec.min ~= nil and finiteArg(spec.min, fn, what .. ".min", 4) or defaultLo
     local hi = spec.max ~= nil and finiteArg(spec.max, fn, what .. ".max", 4) or defaultHi
     return {
@@ -266,12 +283,17 @@ local function writeTarget(am, t, gain, layerView)
     return
   elseif t.kind == "macro" then
     local v = t.lo + (t.hi - t.lo) * x
-    if t.written == v then return end
+    if t.written == v then return true end
     t.written = v
     am.macros:set(t.macro, v)
-    return
+    return true
   elseif t.kind == "ctl" then
     local raw = t.lo + (t.hi - t.lo) * x
+    if t.units == "db" then
+      -- LV42: gain is a linear amplitude. Silence at 0; otherwise hi dB plus the amplitude in dB.
+      raw = x <= 0 and -math.huge or t.hi + 20 * math.log(x) / math.log(10)
+      if t.lo ~= -math.huge and raw < t.lo then raw = t.lo end
+    end
     local v
     if t.units then
       v = t.unitMod.toReal(am.proj, t.module, t.ctl, raw, t.units)
@@ -281,10 +303,18 @@ local function writeTarget(am, t, gain, layerView)
       v = math.floor(raw + 0.5)
     end
     v = clamp(v, t.cmin, t.cmax)
-    if t.written == v then return end
-    t.written = v
-    am.proj:setBase(t.module, t.ctl, v, { scaled = 0 })
+    if t.written == v and not t.dirty then return true end
+    local ok = am.proj:setBase(t.module, t.ctl, v, { scaled = 0 })
+    if ok == nil then
+      t.dirty = true
+      t.tries = (t.tries or 0) + 1
+      if t.tries >= 8 then t.dirty = nil end
+      return false
+    end
+    t.written, t.dirty, t.tries = v, nil, 0
+    return true
   end
+  return true
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -385,13 +415,17 @@ end
 
 local function applyLayer(am, l, force)
   local eff = clamp(l.gain * (1 - l.thinWithRadio * am.radioClarity), 0, 1)
-  local changed = force or l.effectiveGain == nil or math.abs(eff - l.effectiveGain) > 1e-7
-  l.effectiveGain = eff
+  local dirty = false
+  for _, t in ipairs(l.targets) do if t.dirty then dirty = true end end
+  local changed = force or dirty or l.effectiveGain == nil or math.abs(eff - l.effectiveGain) > 1e-7
   if not changed then return end
   local view = layerView(l)
+  local accepted = true
   for _, t in ipairs(l.targets) do
-    writeTarget(am, t, eff, view)
+    if writeTarget(am, t, eff, view) == false then accepted = false end
   end
+  -- LV35: remember the gain as applied only when every controller write was accepted.
+  if accepted then l.effectiveGain = eff else l.effectiveGain = nil end
   if l.macro then
     am.macros:set(l.macro, eff)
   end
@@ -461,7 +495,12 @@ function Adaptive:addLayer(id, spec)
   }
   self.layers[id] = layer
   self.layerOrder[#self.layerOrder + 1] = id
-  applyLayer(self, layer, true)
+  local ok, err = pcall(applyLayer, self, layer, true)
+  if not ok then
+    self.layers[id] = nil
+    for i, lid in ipairs(self.layerOrder) do if lid == id then table.remove(self.layerOrder, i); break end end
+    error(err, 0)
+  end
   local view = layerView(layer)
   return view
 end

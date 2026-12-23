@@ -797,7 +797,7 @@ its `onSteal` runs. `vm:update(dt)` releases voices whose `duration` elapsed; `r
 `vm:setGroup(name, { maxVoices =, steal = })`, `vm:setMaxVoices(n)`, `vm:getTelemetry()`.
 
 Handles: `h:isAlive()`, `h:release()`, `h:bend(semitones)` or `h:bend{ semitones = }` / `h:bend{ hz = }`,
-`h:ctl(controller, value)` (a controller event on this voice's track only), `h:setPriority(p)`, `h:getInfo()`, `h:getTrack()`.
+`h:ctl(controller, value)` (a raw 0xCCEE controller event on this voice's track; a controller name is refused with `nil, err`, because SunVox applies the event to the whole module, so use `proj:ctl` for that), `h:setPriority(p)`, `h:getInfo()`, `h:getTrack()`.
 Once the voice has been released or stolen, `release`, `bend`, `ctl` and `setPriority` return `false, "stale voice"` and send
 nothing, so a late release cannot cut off the note that took the track (backlog s).
 

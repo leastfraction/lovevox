@@ -792,11 +792,18 @@ local function resolveTarget(sp, t, kind, fn)
   end
   r.toReal = toReal
   if kind == "gain" then
-    r.lo = t.min ~= nil and finiteArg(t.min, fn, "gain target min", 4) or (r.unit and nil or (r.scaled == "norm" and 0 or info.min))
-    r.hi = t.max ~= nil and finiteArg(t.max, fn, "gain target max", 4) or (r.unit and nil or (r.scaled == "norm" and 1 or info.max))
+    -- `x and nil or y` never yields nil, so a unit target used to take the real-unit defaults here.
+    if t.min ~= nil then r.lo = finiteArg(t.min, fn, "gain target min", 4)
+    elseif not r.unit then r.lo = r.scaled == "norm" and 0 or info.min end
+    if t.max ~= nil then r.hi = finiteArg(t.max, fn, "gain target max", 4)
+    elseif not r.unit then r.hi = r.scaled == "norm" and 1 or info.max end
     if r.unit then
       if r.lo == nil then r.lo = r.unit == "db" and -HUGE or r.units.fromReal(sp.proj, m, info.index, info.min, r.unit) end
-      if r.hi == nil then r.hi = r.units.fromReal(sp.proj, m, info.index, info.max, r.unit) end
+      if r.hi == nil then
+        -- LV42: full gain is unity (0 dB) unless an endpoint is given.
+        if r.unit == "db" then r.hi = 0
+        else r.hi = r.units.fromReal(sp.proj, m, info.index, info.max, r.unit) end
+      end
     end
   elseif kind == "pan" then
     r.lo = t.min ~= nil and finiteArg(t.min, fn, "pan target min", 4) or info.min
@@ -826,6 +833,8 @@ local function readTargets(sp, e, spec, fn)
     local src = (t and t[k]) or short[k]
     if src ~= nil then
       if src == false then e.targets[k] = nil else e.targets[k] = resolveTarget(sp, src, k, fn) end
+      e.written[k] = nil          -- LV36: a replacement target gets its first write
+      if e.dirty then e.dirty[k] = nil end
     end
   end
 end
@@ -1051,9 +1060,19 @@ local function writeTarget(sp, e, kind, value)
   local t = e.targets[kind]
   local real = math.floor(t.toReal(value) + 0.5)
   real = clamp(real, math.min(t.cmin, t.cmax), math.max(t.cmin, t.cmax))
-  if e.written[kind] == real then return end
+  e.dirty = e.dirty or {}
+  if e.written[kind] == real and not e.dirty[kind] then return end
+  local ok = sp.proj:setBase(t.module, t.ctl, real, { scaled = 0 })
+  if ok == nil then
+    e.tries = e.tries or {}
+    e.dirty[kind] = true
+    e.tries[kind] = (e.tries[kind] or 0) + 1
+    if e.tries[kind] >= 8 then e.dirty[kind] = nil end
+    return
+  end
   e.written[kind] = real
-  sp.proj:setBase(t.module, t.ctl, real, { scaled = 0 })
+  e.dirty[kind] = nil
+  if e.tries then e.tries[kind] = 0 end
 end
 
 local function driveTargets(sp, e)
