@@ -31,3 +31,50 @@ jobs:
 
       - name: Run the suite
         run: bash tools/run_tests.sh
+
+  realtime:
+    name: required real-time check (virtual sink)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install xvfb, PulseAudio and LÖVE 11.5
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb python3 ca-certificates wget libgl1 pulseaudio pulseaudio-utils libasound2-plugins
+          wget -q -O /tmp/love.AppImage \
+            https://github.com/love2d/love/releases/download/11.5/love-11.5-x86_64.AppImage
+          chmod +x /tmp/love.AppImage
+          ( cd /tmp && ./love.AppImage --appimage-extract )
+          test "$(/tmp/squashfs-root/AppRun --version)" = "LOVE 11.5 (Mysterious Mysteries)"
+          echo "LOVE=/tmp/squashfs-root/AppRun" >> "$GITHUB_ENV"
+
+      - name: Start a virtual audio sink
+        run: |
+          set -euo pipefail
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=lovevox
+          pactl set-default-sink lovevox
+          pactl info
+
+      - name: Require the real-time check
+        run: |
+          set -euo pipefail
+          SUNVOX_REQUIRE_RT=1 bash tools/run_tests.sh
+          if grep -q "SKIP real-time" test_output/test_log_realtime.txt; then
+            echo "real-time check was skipped; the required job needs it to run"
+            exit 1
+          fi
+          echo "folder: $(grep -E 'checks,' test_output/results_folder.txt | tail -1)"
+          echo "zip: $(grep -E 'checks,' test_output/results_zip.txt | tail -1)"
+          grep -E "real-time|SKIP" test_output/test_log_realtime.txt || true
+
+      - name: Smoke Adaptive Bench and Three Rooms with D0 output
+        run: |
+          set -euo pipefail
+          for ex in adaptive_bench three_rooms; do
+            timeout 60 xvfb-run -a "$LOVE" "examples/$ex" --smoke=40
+            timeout 60 xvfb-run -a "$LOVE" "examples/$ex" --offline --smoke=40
+          done
