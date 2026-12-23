@@ -4041,8 +4041,8 @@ function T.run(ctx)
     c0:at(0, { module = "Click", note = "C5", vel = 1, track = 5, duration = 0.5 })
     c0:at(0.5, { module = "Click", note = "E5", vel = 1, track = 5 })   -- 0.25 s: reuses track 5 while C5 is held
     runFrames(c0, { 0.02 }, 0.8)
+    local rec = p._tracks[5]   -- read before stop: stop now releases durationless notes this clock started (LV49)
     c0:stop()
-    local rec = p._tracks[5]
     check("voice reuse: the older note's off does not release the newer note on that track",
       rec ~= nil and rec.note == sunvox.noteNumber("E5"), rec and ("note " .. rec.note) or "track 5 released")
     p:close()
@@ -4138,8 +4138,8 @@ function T.run(ctx)
     c0:at(0, { module = "Click", note = "C5", vel = 1, track = 7, duration = 0.45 })
     c0:at(1, { module = "Click", note = "E5", vel = 1, track = 7 })   -- 0.5 s, queued at about 0.4 s
     runFrames(c0, { 0.02 }, 0.8)
+    local rec = p._tracks[7]   -- read before stop: stop now releases durationless notes this clock started (LV49)
     c0:stop()
-    local rec = p._tracks[7]
     check("a note queued on a track flushes the older note's earlier off first (stamped at 0.45 s)",
       stampAt(c0, 0.45) and rec ~= nil and rec.note == sunvox.noteNumber("E5"), rec and ("track 7 note " .. rec.note) or "track 7 free")
     p:close()
@@ -10835,6 +10835,212 @@ function T.r5Tests()
     check("last slot mute still applies", vol(p1) == 0)
     p1:close()
     mx:update(0.1)
+  end
+
+
+  section("R7: review fixes for PCM, signals, clock identity and pack rollback")
+  do
+    local sr = sunvox.getSampleRate()
+    local function proj()
+      local p = assert(sunvox.new())
+      assert(p:addModule("Generator", "G"))
+      assert(p:connect("G", 0))
+      return p
+    end
+    local function clk(p)
+      local c = assert(clockMod.new(p, { bpm = 60, lookahead = 0.10 }))
+      assert(c:start())
+      return c
+    end
+    local function peakOf(buf, n)
+      local m = 0
+      for i = 0, 2 * n - 1 do m = math.max(m, math.abs(buf[i])) end
+      return m
+    end
+    local function step(c, dt, frames)
+      local ok, err = c:update(dt)
+      sunvox.update(dt)
+      local buf = sunvox.render(frames)
+      return buf, ok, err
+    end
+
+    -- LV48: float32 stereo needs 8 bytes per frame. The short buffer is rejected before the engine sees it.
+    local short = ffi.new("float[?]", 480 * 2 - 1)
+    local okShort, errShort = pcall(sunvox.audioCallback, short, 480)
+    check("LV48: undersized float32 callback buffer is rejected", not okShort and tostring(errShort):find("bytes", 1, true) ~= nil, tostring(errShort))
+    local fit = ffi.new("float[?]", 480 * 2)
+    local okFit = pcall(sunvox.audioCallback, fit, 480)
+    check("LV48: exact-fit float32 callback buffer is accepted", okFit)
+
+    local Signals = require("sunvox.signals")
+    local sig = Signals.new{ sampleRate = 48000 }
+    sig:add("pcm", { source = "pcm", samples = 64, fft = false })
+    local tiny = ffi.new("int16_t[?]", 8)
+    local okTiny, errTiny = pcall(sig.push, sig, "pcm", tiny, 32, 2)
+    check("LV48: signals:push rejects a sized int16 buffer shorter than frames x channels", not okTiny, tostring(errTiny))
+    local unsigned = ffi.new("uint16_t[?]", 64)
+    local okU = pcall(sig.push, sig, "pcm", unsigned, 32, 2)
+    check("LV48: signals:push rejects an unsigned 16-bit array", not okU)
+    local luaShort = { 0.1, 0.2, 0.3 }
+    local okLua = pcall(sig.push, sig, "pcm", luaShort, 2, 2)
+    check("LV48: signals:push rejects an incomplete Lua stereo pair", not okLua)
+    local okZero = pcall(sig.push, sig, "pcm", {}, 0, 1)
+    check("LV48: signals:push accepts a zero-frame tap", okZero)
+    local raw = ffi.cast("float*", ffi.new("float[8]"))
+    local okRaw = pcall(sig.push, sig, "pcm", raw, 4, 2)
+    check("LV48: signals:push keeps a raw pointer caller-sized", okRaw)
+
+    -- LV41
+    local bands = Signals.new{ sampleRate = 48000 }
+    bands:add("sq", { source = "pcm", samples = 512, spectrumBins = 16, attack = 0 })
+    local square = {}
+    for i = 1, 512 do square[i] = ((i - 1) % 64 < 32) and 1 or -1 end
+    bands:push("sq", square, 512, 1)
+    bands:update(0.02)
+    local b = bands:getBands("sq")
+    local spec, sn = bands:getSpectrum("sq")
+    local sm = 0
+    for i = 1, sn do sm = math.max(sm, spec[i]) end
+    local rawMid = bands:getBandsRaw("sq").mid
+    check("LV41: normalized band and spectrum stay at or below 1", b.mid <= 1 and sm <= 1 and b.mid > 0.95, ("mid %.6f spectrum %.6f"):format(b.mid, sm))
+    check("LV41: raw band magnitude is not clamped", rawMid > 1, tostring(rawMid))
+
+    -- LV26 overlap
+    local function overlapLast(shorten)
+      local p = proj()
+      local c = clk(p)
+      c:at(0, { module = "G", track = 8, note = "A4", duration = shorten and 0.04 or 0.08, vel = 1 })
+      c:at(0.04, { module = "G", track = 8, note = "C5", duration = 0.16, vel = 1 })
+      local last = 0
+      for block = 1, 25 do
+        local x = step(c, 0.01, 480)
+        for i = 0, 479 do if math.abs(x[2 * i]) > 0.001 then last = (block - 1) * 480 + i + 1 end end
+      end
+      c:stop(); p:close()
+      return last / (sr / 1000)
+    end
+    local control, overlap = overlapLast(true), overlapLast(false)
+    check("LV26: an overlapping replacement still ends at 200 ms", math.abs(control - 200) < 1 and math.abs(overlap - 200) < 1,
+      ("control %.3f overlap %.3f"):format(control, overlap))
+
+    -- LV27
+    local p0 = proj()
+    local c0 = clk(p0)
+    c0:at(0, { module = "G", note = "A4", track = 8, duration = 0, vel = 1 })
+    local tail = 0
+    for block = 1, 25 do
+      local x = step(c0, 0.01, 480)
+      if block > 22 then tail = math.max(tail, peakOf(x, 480)) end
+    end
+    check("LV27: duration 0 stays silent and leaves no track", tail < 0.001 and p0._tracks[8] == nil,
+      ("tail %.5f track %s"):format(tail, tostring(p0._tracks[8] ~= nil)))
+    c0:stop(); p0:close()
+
+    local pb = proj()
+    local cb = clk(pb)
+    local ctlSeen = 0
+    pb:addModule("Amplifier", "Amp")
+    cb:at(0, { module = "G", note = "A4", track = 8, durationBeats = 0, vel = 1, fn = function() ctlSeen = ctlSeen + 1 end })
+    for _ = 1, 8 do step(cb, 0.01, 480) end
+    check("LV27: durationBeats 0 is silent and its callback runs once", p0 and pb._tracks[8] == nil and ctlSeen == 1,
+      ("calls %d track %s"):format(ctlSeen, tostring(pb._tracks[8] ~= nil)))
+    cb:stop(); pb:close()
+
+    -- LV49
+    local ps = proj()
+    local cs = clk(ps)
+    cs:at(0, { module = "G", note = "C5", track = 8 })
+    step(cs, 0.01, 480)
+    cs:stop()
+    for _ = 1, 10 do sunvox.update(0.01); sunvox.render(480) end
+    local tailStop = peakOf(sunvox.render(480), 480)
+    check("LV49: stop releases a durationless note this clock started", ps:activeTracks() == 0 and tailStop < 0.001,
+      ("tracks %d tail %.5f"):format(ps:activeTracks(), tailStop))
+    ps:close()
+
+    local pc = proj()
+    local cc = clk(pc)
+    local hc = cc:at(0.06, { module = "G", note = "C5", track = 8 })
+    step(cc, 0.01, 480)
+    cc:cancel(hc)
+    for _ = 1, 10 do step(cc, 0.01, 480) end
+    check("LV49: cancelling a planned durationless note frees its track reservation", pc:activeTracks() == 0,
+      "tracks " .. pc:activeTracks())
+    cc:stop(); pc:close()
+
+    local pp = proj()
+    local cp = clk(pp)
+    cp:at(0.06, { module = "G", note = "C5", track = 8 })
+    step(cp, 0.01, 441)
+    cp:stop()
+    for _ = 1, 30 do sunvox.update(0.01); sunvox.render(441) end
+    check("LV49: stop drops a recorded durationless attack that has not reached the engine", pp:activeTracks() == 0 and pp._sounding[8] == nil,
+      ("tracks %d sounding %s"):format(pp:activeTracks(), tostring(pp._sounding[8] ~= nil)))
+    pp:close()
+
+    -- LV52
+    local pf = proj()
+    local cf = clk(pf)
+    local calls = 0
+    cf:at(0, function() calls = calls + 1; error("simulated callback error") end)
+    pcall(cf.update, cf, 0.01)
+    sunvox.render(480)
+    pcall(cf.update, cf, 0.01)
+    check("LV52: a throwing one-shot function runs once", calls == 1, "calls " .. calls)
+    cf:stop(); pf:close()
+
+    local pr = proj()
+    local cr = clk(pr)
+    local reps = 0
+    cr:every("beat", function() reps = reps + 1; error("simulated repeat error") end)
+    pcall(cr.update, cr, 0.01)
+    sunvox.render(480)
+    pcall(cr.update, cr, 0.01)
+    check("LV52: a throwing repeating function does not replay the same step", reps == 1, "calls " .. reps)
+    cr:stop(); pr:close()
+
+    -- LV53
+    local pt = proj()
+    local ct = clk(pt)
+    local original = sunvox.raw()
+    local denied = 0
+    sunvox._swapNative(setmetatable({
+      sv_set_event_t = function(slot, mode, t)
+        if mode == 1 and denied == 0 then denied = 1; return -1 end
+        return original.sv_set_event_t(slot, mode, t)
+      end,
+    }, { __index = function(_, k) return original[k] end }))
+    ct:at(0, { module = "G", note = "C5", duration = 0.06, track = 8 })
+    local ok1, err1 = ct:update(0.01)
+    local first = peakOf(sunvox.render(480), 480)
+    local ok2, err2 = ct:update(0.01)
+    sunvox._swapNative(original)
+    check("LV53: a refused timestamp does not play the attack unstamped and is reported",
+      denied == 1 and first < 0.001 and (not ok1 or not ok2),
+      ("peak %.5f first %s %s second %s %s"):format(first, tostring(ok1), tostring(err1), tostring(ok2), tostring(err2)))
+    ct:stop(); pt:close()
+
+    -- LV47
+    local pmix = proj()
+    pmix:addModule("Amplifier", "FX")
+    pmix:addModule("Amplifier", "Bed")
+    local text = 'return {version=1,buses={fx={module="FX"},bed={module="Bed"}},ducks={{source="fx",target="bed",amount=-8}}}'
+    local pk, perr = packMod.load("in-memory.lua", { proj = pmix, read = function() return text end })
+    check("LV47: fixture pack loads", pk ~= nil, pk and "" or packMod.formatIssues(perr or {}))
+    if pk then
+      local buses = pk.buses
+      buses:setGain("bed", -18, 1)
+      buses:update(0.25)
+      text = text:gsub("amount=%-8", 'amount=-8,mode="level",knee=0')
+      local rok = pk:reload()
+      buses:update(0.8)
+      local d = buses:getDucks()[1] or {}
+      check("LV47: rejected reload keeps the old duck enabled and lets the fade finish",
+        not rok and d.enabled and math.abs(buses:getGain("bed") + 18) < 0.01,
+        ("reload %s enabled %s gain %.2f"):format(tostring(rok), tostring(d.enabled), buses:getGain("bed")))
+    end
+    pmix:close()
+    check("R7 sample rate noted", sr ~= nil)
   end
 
   sunvox.setAudioTimeSource(nil)

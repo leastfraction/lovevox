@@ -340,7 +340,11 @@ function Clock:_playAction(ev)
   if ev.kind == "off" then
     -- Only release the note instance this off belongs to. If a newer note has taken the track since
     -- (voice reuse), or the note was already released, the off is spent without touching the track.
-    if ev.rec and self.project._tracks[ev.track] ~= ev.rec then return true end
+    -- LV26: _tracks can already name a planned replacement, so an automatic off also checks the note
+    -- the engine last started. A newer sounding note means this off is spent.
+    local sounding = self.project._sounding and self.project._sounding[ev.track]
+    if ev.rec and sounding ~= nil and sounding ~= ev.rec then return true end
+    if ev.rec and self.project._tracks[ev.track] ~= ev.rec and sounding ~= ev.rec then return true end
     -- LV06: a refused off is not a side effect; it stays owed and is retried on a later update
     local ok, err
     if ev.prerecorded then
@@ -377,6 +381,7 @@ function Clock:_playAction(ev)
     return offModule ~= nil and o.rec ~= nil and o.rec.module == offModule
   end, ev.time)
   if not fok then ev.acted = true; return nil, ferr end
+  local silent = self:_zeroLength(ev, action)
   local function go()
     if action.fn then ev.acted = true; action.fn(ev.step, ev.time) end
     if action.off ~= nil then
@@ -385,7 +390,9 @@ function Clock:_playAction(ev)
       if n == nil then return nil, e end
       ev.acted = true
     end
-    if action.freq ~= nil then
+    if silent then
+      -- LV27: a zero-length occurrence sends neither its attack nor its release.
+    elseif action.freq ~= nil then
       local hz = action.freq
       local n = math.max(1, math.min(127, math.floor(sunvox.freqToNote(hz) + 0.5)))
       local used, err = self.project:note(action.module, n, action.vel, track)
@@ -394,6 +401,7 @@ function Clock:_playAction(ev)
       ev.firedRec = self.project._tracks[used]
       ev.firedTrack = used
       ev.firedNote = n
+      self:_rememberNote(ev, used)
       local bok, berr = self.project:bend(used, hz, action.module)
       if not bok then return nil, berr end
     elseif action.note ~= nil then
@@ -403,6 +411,7 @@ function Clock:_playAction(ev)
       ev.firedRec = self.project._tracks[used]
       ev.firedTrack = used
       ev.firedNote = sunvox.noteNumber(action.note)
+      self:_rememberNote(ev, used)
     end
     if action.ctl ~= nil then
       local value = action.to
@@ -454,6 +463,30 @@ function Clock:_durationSeconds(action)
     return clock.beatsToSeconds(subdivisionBeats(self, action.duration, "clock action"), self.bpm)
   end
   return action.duration
+end
+
+-- LV27: duration 0, or a positive duration that lands on the same sample or tick as the attack.
+function Clock:_zeroLength(ev, action)
+  if type(action) ~= "table" then return false end
+  if action.note == nil and action.freq == nil then return false end
+  if action.duration == nil and action.durationBeats == nil then return false end
+  local dur = self:_durationSeconds(action)
+  if dur == nil then return false end
+  if dur <= 0 then return true end
+  local endt = ev.time + dur
+  if self:_deferring() then return self:_posFor(endt) <= self:_posFor(ev.time) end
+  return self:_tickFor(endt) == self:_tickFor(ev.time)
+end
+
+function Clock:_rememberNote(ev, track)
+  local rec = ev.firedRec
+  if not rec then return end
+  rec.clock = self
+  local action = ev.action
+  rec.durationless = type(action) == "table" and action.duration == nil and action.durationBeats == nil
+  if ev.occToken then ev.occToken.rec = rec end
+  self._owned = self._owned or {}
+  self._owned[#self._owned + 1] = { track = track, rec = rec, ev = ev, token = ev.occToken }
 end
 
 function Clock:_armOff(ev)
@@ -540,10 +573,19 @@ function Clock:_fire(ev)
   ev.recorded = false
   if ev.kind == "ahead" then
     ev.acted = true
-    ev.action(ev.step, ev.time, ev.beat)
+    -- LV52: a throwing bare function is still consumed or advanced, so its side effects are not replayed.
+    local pok, perr = pcall(ev.action, ev.step, ev.time, ev.beat)
+    if not pok then
+      self:_complete(ev)
+      error(perr, 0)
+    end
   elseif type(ev.action) == "function" then
     ev.acted = true
-    ev.action(ev.step, ev.time)
+    local pok, perr = pcall(ev.action, ev.step, ev.time)
+    if not pok then
+      self:_complete(ev)
+      error(perr, 0)
+    end
   else
     ev.firedTrack, ev.firedNote, ev.firedRec = nil, nil, nil   -- a repeat's earlier occurrence must not arm this one
     ev.occToken = {}                      -- this occurrence's recorded/committed state (repeats reuse ev)
@@ -727,7 +769,36 @@ function Clock:cancel(handle)
   end
   if kept then return false end
   if mine or handle.sent then handle.cancelled = true end   -- a handle from another clock is left alone
+  if mine then self:_unwindCancelled(handle) end
   return true
+end
+
+-- LV26/LV49: cancelling an attack that is still only planned in Lua drops its paired release and frees
+-- the track reservation, so neither can touch a later note on that track.
+function Clock:_unwindCancelled(handle)
+  if type(handle.action) ~= "table" then return end
+  local token = handle.occToken
+  local committed = token and token.committed
+  if handle.sent and not handle.planned then committed = true end
+  if committed then return end
+  if not (handle.planned or (token and token.recorded)) then return end
+  for i = 1, #self.events do
+    local o = self.events[i]
+    if o.kind == "off" and o.parentEv == handle and (token == nil or o.token == token) and not o.sent then
+      o.cancelled = true
+      if sunvox._defer then sunvox._defer.drop(self, function(owner) return owner == o end) end
+    end
+  end
+  if sunvox._defer then
+    sunvox._defer.drop(self, function(owner) return owner == handle end)
+  end
+  local rec = handle.firedRec
+  local track = handle.firedTrack
+  local proj = self.project
+  if rec and track ~= nil and proj and not proj:isClosed() and proj._tracks[track] == rec then
+    local sounding = proj._sounding and proj._sounding[track]
+    if sounding ~= rec then proj._tracks[track] = nil end
+  end
 end
 
 -- Offline audio timeline shared by every running offline clock of this sunvox module. sunvox.setAudioTimeSource
@@ -880,6 +951,31 @@ function Clock:stop()
         end
       end
     end
+    -- LV49: durationless notes never create an automatic off, so release the ones this clock started
+    -- and that are still sounding. Planned notes that have not reached the engine are left queued.
+    local owned = self._owned or {}
+    local keepOwned = {}
+    for _, item in ipairs(owned) do
+      local rec = item.rec
+      local sounding = self.project._sounding and self.project._sounding[item.track]
+      if rec and rec.durationless and rec.clock == self and sounding == rec then
+        local n, e = self.project:noteOff(rec.module, nil, item.track)
+        if n == nil then
+          firstErr = firstErr or e
+          item.offTries = (item.offTries or 0) + 1
+          self._stopDebt = self._stopDebt or {}
+          self._stopDebt[#self._stopDebt + 1] = { track = item.track, rec = rec, module = rec.module, offTries = item.offTries }
+          keepOwned[#keepOwned + 1] = item
+        end
+      elseif rec and rec.durationless and item.token and item.token.recorded and not item.token.committed and not item.ev.cancelled then
+        -- LV49: like a planned note with a duration, a recorded durationless attack that has not reached
+        -- the engine is dropped, so it cannot start after stop and then hang with no release.
+        if sunvox._defer then sunvox._defer.drop(self, function(owner) return owner == item.ev end) end
+        item.ev.cancelled = true
+        if self.project._tracks[item.track] == rec and sounding ~= rec then self.project._tracks[item.track] = nil end
+      end
+    end
+    self._owned = keepOwned
     self:_purge()
   end
   if firstErr then return nil, firstErr end

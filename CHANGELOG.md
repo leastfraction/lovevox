@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- v1.4 review fixes, R7 core reliability:
+  - PCM (LV48): `sunvox.audioCallback` checks stereo capacity in the session's sample format, so float32 stereo needs 8 bytes per frame. `signals:push` bounds sized arrays and `SoundData` by their real size, matches float and int16 element types exactly, and rejects incomplete Lua stereo pairs. Raw pointers stay caller-sized.
+  - Signals (LV41): normalized band and spectrum readings are clamped to 0..1. Raw magnitudes, onset detection and dB levels are unchanged.
+  - Clock (LV26): each note occurrence has its own identity, and the project tracks the note the engine last started on each track separately from notes that are only planned. An automatic release or retry is sent only while it belongs to that sounding note. Cancelling a planned attack also drops its paired release.
+  - Clock (LV27): `duration = 0` stays accepted. A zero-length note, including one shorter than a sample, sends neither its attack nor its release, while its callback and controller write still run once.
+  - Clock (LV49): `clock:stop()` releases durationless notes this clock started, and drops a recorded durationless attack that has not reached the engine yet, so it cannot start after stop. Cancelling a planned durationless note frees its track reservation.
+  - Clock (LV52): a bare function action that throws is consumed, or a repeating one advances, so its side effects are not replayed. The error is still reported.
+  - Clock (LV53): a refused timestamp no longer sends the event unstamped. The clock reports the slot and operation and retries the event. An automatic note-off whose timestamp fails is sent immediately, and that fallback is reported.
+  - Packs (LV47): reload validates duck definitions before changing live ducks. A rejected reload leaves the existing duck enabled, and rollback restores an in-progress fade without calling `setGain`.
+
 - v1.4 E7 + P3 Slot mixer and Three rooms proof of concept:
   - New `sunvox/mixer.lua` (`require("sunvox.mixer")`): mixes several SunVox slots (`Project` instances) through SunVox's native per-slot `sv_volume` (`proj:volume`), with no double rendering in native playback or D0 `sunvox/output.lua`. `addSlot` (gain, dB, mute, solo, `maxVolume` ceiling; refuses duplicate ids or projects), `removeSlot`, `getSlot`, `listSlots`, `setGain` / `setDb` / `getGain` / `getEffectiveGain`, master gain, `setMute` / `setSolo` with `sunvox/buses.lua` semantics, `fadeTo` (linear default, `equal_power` option), `crossfade` (equal-power default, `linear` option, `target`), `update(dt)`, and `getTelemetry()`.
   - New optional read-only `mixer` section in `sunvox/overlay.lua`.
