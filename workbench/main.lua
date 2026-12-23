@@ -1,11 +1,12 @@
 -- workbench/main.lua : the lovevox workbench, v2.0 W1 + W2 (shell, palette and audition).
 -- A standalone LÖVE app for auditioning a data pack: browse its source, elements, cues and snapshots,
 -- audition elements and notes, fire cues, move macros live, and watch the scope, spectrum and event log.
--- This PR does not edit or save the pack; Save is shown but waits for W5.
+-- W3 + W5: macro, cue and scene editors, safe saving, and a command log written beside the pack.
 --
 -- Run from the repo root:  love workbench [pack.lua|pack.json] [--offline]
 -- Open another pack by dropping the file on the window. Add --smoke=N to run N frames and quit.
--- Keys: Space play/stop, R reload, F3 debug overlay, Esc clears the search.
+-- Keys: Space play/stop, R reload, Ctrl+S save, Ctrl+Z undo, Ctrl+Y or Ctrl+Shift+Z redo,
+-- F3 debug overlay, Esc clears the search.
 
 local function requireLib(name)
   local ok, m = pcall(require, name)
@@ -26,6 +27,7 @@ local snapshotMod = requireLib("sunvox.snapshot")
 local W = requireLib("workbench.widgets")
 W.noteName = sunvox.noteName
 local model = requireLib("workbench.model")
+local sourceMod = requireLib("workbench.source")
 model.noteNumber = sunvox.noteNumber
 
 local g = love.graphics
@@ -139,6 +141,19 @@ local function resolveProject(path, name)
   return rel
 end
 
+-- editing, saving and the command log --------------------------------------------------------------------
+local srcDoc = nil            -- parsed source of the open pack
+local savedSrc = nil          -- source as last saved or opened
+local diskSrc = nil           -- source on disk when opened or last saved
+local dirty = false
+local undoStack, redoStack = {}, {}
+local drafts = {}             -- text fields being typed, committed on Enter or when focus leaves
+local editStep = 1            -- selected cue step
+local captureName = ""
+local presetModule = nil
+
+local readDisk
+
 -- Load a pack file. On failure the previous pack keeps playing.
 local function openPack(path, isSample)
   local d, errs = readPackData(path)
@@ -173,11 +188,28 @@ local function openPack(path, isSample)
   data = pack:getData()
   issues, lastError = lerrs or {}, nil
   packPath, packIsSample = path, isSample and true or false
+  do
+    local text = readDisk(path)
+    local fmt = path:lower():match("%.json$") and "json" or "lua"
+    srcDoc = text and sourceMod.parse(text, fmt) or nil
+    diskSrc, savedSrc = text, text
+    dirty = false
+    undoStack, redoStack, drafts = {}, {}, {}
+    editStep = 1
+  end
   pack.cues:enableLog(64)
   cueLogSeen = 0
   if not packIsSample then pack:watch(0.4) end
   pack:onReload(function()
     data = pack:getData()
+    if srcDoc and not dirty then
+      local text = readDisk(path)
+      if text and text ~= srcDoc.src then
+        srcDoc = sourceMod.parse(text, srcDoc.format) or srcDoc
+        diskSrc, savedSrc = text, text
+        undoStack, redoStack = {}, {}
+      end
+    end
     issues = pack:getIssues() or {}
     lastError = nil
     addLog("reloaded " .. baseName(path) .. " (#" .. pack:getReloadCount() .. ")", "good")
@@ -233,6 +265,185 @@ function love.filedropped(file)
     return
   end
   openPack(name, false)
+end
+
+
+function readDisk(path)
+  local f = io.open(path, "rb")
+  if f then local t = f:read("*a"); f:close(); return t end
+  return love.filesystem.read(path)
+end
+
+local function writeDisk(path, text)
+  local f, err = io.open(path, "wb")
+  if not f then return nil, err end
+  f:write(text)
+  f:close()
+  return true
+end
+
+local function pathText(path)
+  local out = ""
+  for i, k in ipairs(path) do
+    if type(k) == "number" then out = out .. "[" .. k .. "]"
+    elseif i == 1 then out = k
+    else out = out .. "." .. k end
+  end
+  return out
+end
+
+local function showValue(v)
+  if v == nil then return "nil" end
+  if type(v) == "string" then return '"' .. v .. '"' end
+  if type(v) == "table" then return "{...}" end
+  return tostring(v)
+end
+
+local function commandLogPath()
+  if not packPath then return nil end
+  if packIsSample then return love.filesystem.getSaveDirectory() .. "/sample_pack.commands.log" end
+  return packPath .. ".commands.log"
+end
+
+local function writeCommand(entry)
+  local p = commandLogPath()
+  if not p then return end
+  local f = io.open(p, "ab")
+  if not f then return end
+  f:write(("%s  beat %.3f  %s  %s  %s -> %s\n"):format(os.date("%Y-%m-%d %H:%M:%S"), entry.beat or 0,
+    entry.action, entry.target, showValue(entry.old), showValue(entry.new)))
+  f:close()
+end
+
+local function currentBeat()
+  if clock then local ok, b = pcall(clock.getBeat, clock); if ok and b then return b end end
+  return 0
+end
+
+-- Parse and validate candidate source. Returns data or nil, message.
+local function checkSource(text)
+  local d, issues
+  if srcDoc and srcDoc.format == "json" then
+    d, issues = packMod.loadFile(packPath, { read = function() return text end })
+  else
+    d, issues = packMod.parseLua(text)
+  end
+  if not d then
+    local i = issues and issues[1]
+    return nil, i and i.message or "could not parse"
+  end
+  local _, vi = packMod.validate(d, { proj = proj })
+  for _, i in ipairs(vi or {}) do
+    if i.severity == "error" then return nil, (i.path ~= "" and i.path .. ": " or "") .. i.message end
+  end
+  return d
+end
+
+local function applySource()
+  if not pack then return false end
+  pack.opts.read = function()
+    if dirty or srcDoc.src ~= diskSrc then return srcDoc.src end
+    return readDisk(packPath) or srcDoc.src
+  end
+  local ok = pack:reload()
+  if ok then data = pack:getData() end
+  return ok
+end
+
+local function refreshDirty()
+  dirty = srcDoc ~= nil and srcDoc.src ~= savedSrc
+end
+
+--- Apply an edit to the source. change(doc) performs it. Returns true or false.
+local function edit(target, action, old, new, change)
+  if not srcDoc then return false end
+  local before = srcDoc.src
+  local ok, err = change(srcDoc)
+  if not ok then
+    srcDoc = sourceMod.parse(before, srcDoc.format)
+    addLog("edit refused: " .. tostring(err), "bad")
+    return false
+  end
+  local _, msg = checkSource(srcDoc.src)
+  if msg then
+    srcDoc = sourceMod.parse(before, srcDoc.format)
+    addLog("edit refused: " .. target .. ": " .. msg, "bad")
+    return false
+  end
+  undoStack[#undoStack + 1] = before
+  redoStack = {}
+  refreshDirty()
+  applySource()
+  local entry = { beat = currentBeat(), action = action, target = target, old = old, new = new }
+  writeCommand(entry)
+  addLog(action .. " " .. target .. ": " .. showValue(old) .. " -> " .. showValue(new), "good")
+  return true
+end
+
+local function setValue(path, value)
+  local e = sourceMod.entry(srcDoc, path)
+  local old = e and e.value.kind == "value" and e.value.value or (e and "{...}" or nil)
+  if e and e.value.kind == "value" and e.value.value == value then return true end
+  return edit(pathText(path), "set", old, value, function(doc)
+    if value == nil then return sourceMod.remove(doc, path) end
+    return sourceMod.set(doc, path, value)
+  end)
+end
+
+local function undo()
+  local before = table.remove(undoStack)
+  if not before then addLog("nothing to undo"); return end
+  redoStack[#redoStack + 1] = srcDoc.src
+  srcDoc = sourceMod.parse(before, srcDoc.format)
+  refreshDirty()
+  applySource()
+  writeCommand({ beat = currentBeat(), action = "undo", target = "", old = nil, new = nil })
+  addLog("undo", "good")
+end
+
+local function redo()
+  local after = table.remove(redoStack)
+  if not after then addLog("nothing to redo"); return end
+  undoStack[#undoStack + 1] = srcDoc.src
+  srcDoc = sourceMod.parse(after, srcDoc.format)
+  refreshDirty()
+  applySource()
+  writeCommand({ beat = currentBeat(), action = "redo", target = "", old = nil, new = nil })
+  addLog("redo", "good")
+end
+
+local function savePack()
+  if not srcDoc or not packPath then return false end
+  if packIsSample then
+    addLog("the bundled sample is read-only; open a copy of it to save", "warn")
+    return false
+  end
+  if not dirty then addLog("nothing to save"); return false end
+  local now = readDisk(packPath)
+  if now ~= diskSrc then
+    addLog("save refused: " .. baseName(packPath) .. " changed on disk; reload to see it", "bad")
+    return false
+  end
+  local _, msg = checkSource(srcDoc.src)
+  if msg then addLog("save refused: " .. msg, "bad"); return false end
+  if diskSrc then
+    local ok, err = writeDisk(packPath .. ".bak", diskSrc)
+    if not ok then addLog("save refused: could not write the backup: " .. tostring(err), "bad"); return false end
+  end
+  local tmp = packPath .. ".tmp"
+  local ok, err = writeDisk(tmp, srcDoc.src)
+  if not ok then addLog("save failed: " .. tostring(err), "bad"); return false end
+  os.remove(packPath)
+  local rok, rerr = os.rename(tmp, packPath)
+  if not rok then
+    if diskSrc then writeDisk(packPath, diskSrc) end
+    addLog("save failed: " .. tostring(rerr), "bad")
+    return false
+  end
+  diskSrc, savedSrc = srcDoc.src, srcDoc.src
+  refreshDirty()
+  addLog("saved " .. baseName(packPath) .. " (backup " .. baseName(packPath) .. ".bak)", "good")
+  return true
 end
 
 -- audition ------------------------------------------------------------------------------------------------
@@ -443,6 +654,14 @@ end
 
 function love.keypressed(key)
   if ov and key == "f3" and ov:keypressed(key) then return end
+  local ctrl = love.keyboard.isDown("lctrl") or love.keyboard.isDown("rctrl")
+  if ctrl and key == "s" then savePack(); return end
+  if ctrl and key == "z" then
+    if love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift") then redo() else undo() end
+    return
+  end
+  if ctrl and key == "y" then redo(); return end
+  if key == "return" or key == "kpenter" then input.keys["return"] = true end
   if W.focus() then
     if key == "backspace" then input.keys.backspace = true end
     if key == "escape" then input.keys.escape = true end
@@ -483,13 +702,13 @@ local function drawTop()
   W.text("lovevox", 12, 11, T.accent, 16)
   W.text("WORKBENCH", 74, 13, T.text, 14)
   local x = 180
-  W.text(packPath and baseName(packPath) or "no pack", x, 12, T.dim, 14, 170)
+  W.text((packPath and baseName(packPath) or "no pack") .. (dirty and " *" or ""), x, 12, dirty and T.warn or T.dim, 14, 170)
   x = x + 180
   if W.button("reload", x, 7, 70, 26, "Reload") and packPath then
     if pack then pack:reload() else openPack(packPath, packIsSample) end
   end
   x = x + 76
-  W.button("save", x, 7, 60, 26, "Save", { disabled = true })
+  if W.button("save", x, 7, 60, 26, dirty and "Save*" or "Save", { disabled = not dirty, active = dirty }) then savePack() end
   x = x + 76
   W.text("drop a pack here", x, 12, T.dim, 13)
 
@@ -706,40 +925,262 @@ local function drawSourceInspector(x, y, w, h)
   if not any then W.text("no patterns", px, py + 3, T.dim, 13) end
 end
 
+-- A text field that commits on Enter or when focus leaves. parse(text) -> value, or nil to refuse.
+local function editField(id, x, y, w, value, parse, h)
+  h = h or 22
+  local shown = drafts[id]
+  if shown == nil then shown = value == nil and "" or tostring(value) end
+  local text, changed = W.textfield(id, x, y, w, h, shown, "")
+  if changed then drafts[id] = text end
+  if drafts[id] ~= nil and (W.focus() ~= id or input.keys["return"]) then
+    local raw = drafts[id]
+    drafts[id] = nil
+    if input.keys["return"] then W.setFocus(nil) end
+    local v, err = parse(raw)
+    if err then addLog("edit refused: " .. err, "bad")
+    else return v, true end
+  end
+  return value, false
+end
+
+local function parseNumber(raw)
+  local n = tonumber(raw)
+  if not n then return nil, "'" .. raw .. "' is not a number" end
+  return n
+end
+
+local function parseText(raw)
+  if raw == "" then return nil, "empty text" end
+  return raw
+end
+
+local function parseOptionalNumber(raw)
+  if raw == "" then return false end
+  return parseNumber(raw)
+end
+
+-- label + field on one row. Returns next y.
+local function fieldRow(id, label, x, y, w, value, parse, commit)
+  W.text(label, x, y + 3, T.dim, 13, 110)
+  local v, done = editField(id, x + 112, y, w - 112, value, parse)
+  if done then commit(v) end
+  return y + 26
+end
+
+local function cueStepPath(name)
+  local c = data.cues and data.cues[name]
+  if type(c) == "table" and type(c.steps) == "table" then return { "cues", name, "steps" } end
+  return { "cues", name }
+end
+
 local function drawCueInspector(x, y, w, h)
   local name = selection.name
   local c = data.cues and data.cues[name]
   W.text(name, x + 14, y + 10, T.text, 22)
   W.text("cue", x + 16, y + 40, T.dim, 13)
   if W.button("firecue", x + w - 150, y + 12, 134, 40, ">  FIRE", { active = true, size = 16 }) then fireCue(name) end
+  local sy = y + 68
+  local colW = math.floor((w - 40) / 3)
+  local wrapped = type(c) == "table" and type(c.steps) == "table"
+  local function cueField(key, label, cx, parse)
+    W.text(label, cx, sy + 3, T.dim, 13, 64)
+    local cur = wrapped and c[key] or nil
+    local v, done = editField("cue_" .. name .. "_" .. key, cx + 64, sy, colW - 74, cur, parse)
+    if done then
+      if not wrapped then
+        addLog("edit refused: " .. name .. " is a plain step list; add a quant by editing the file", "warn")
+      elseif v == false then
+        setValue({ "cues", name, key }, nil)
+      else
+        setValue({ "cues", name, key }, v)
+      end
+    end
+  end
+  cueField("quant", "quant", x + 16, parseText)
+  cueField("chance", "chance", x + 16 + colW, parseOptionalNumber)
+  cueField("cooldown", "cooldown", x + 16 + 2 * colW, parseOptionalNumber)
+  sy = sy + 32
+
+  local sp = cueStepPath(name)
   local steps = model.cueSteps(c)
-  local sy = y + 76
-  if type(c) == "table" and c.quant then W.text("quant: " .. tostring(c.quant), x + 16, sy, T.dim, 13); sy = sy + 22 end
-  for i, s in ipairs(steps) do
-    if sy > y + h - 24 then W.text("...", x + 16, sy, T.dim, 13); break end
-    W.text(("%2d"):format(i), x + 16, sy, T.dim, 13)
-    W.text(model.describeStep(s), x + 44, sy, T.text, 14, w - 60)
-    sy = sy + 24
+  if editStep > #steps then editStep = math.max(1, #steps) end
+  W.text("STEPS", x + 16, sy, T.dim, 12)
+  local bx = x + w - 16 - 4 * 62
+  if W.button("step_add", bx, sy - 4, 58, 22, "+ add", { size = 12 }) then
+    local first = model.sortedKeys(data.elements)[1]
+    local n = #steps + 1
+    local path = { sp[1], sp[2], sp[3], n }
+    if #sp == 2 then path = { sp[1], sp[2], n } end
+    edit(pathText(path), "add", nil, first or "step", function(doc) return sourceMod.insert(doc, path, { element = first or "" }) end)
+    editStep = n
+  end
+  if W.button("step_del", bx + 62, sy - 4, 58, 22, "remove", { size = 12 }) and #steps > 0 then
+    local path = { sp[1], sp[2] }
+    if sp[3] then path[3] = sp[3] end
+    path[#path + 1] = editStep
+    local idx = editStep
+    edit(pathText(path), "remove", model.describeStep(steps[idx]), nil, function(doc) return sourceMod.remove(doc, path) end)
+  end
+  if W.button("step_up", bx + 124, sy - 4, 58, 22, "up", { size = 12 }) and editStep > 1 then
+    local i = editStep
+    edit(pathText(sp) .. "[" .. i .. "]", "move up", i, i - 1, function(doc) return sourceMod.swap(doc, sp, i, i - 1) end)
+    editStep = i - 1
+  end
+  if W.button("step_down", bx + 186, sy - 4, 58, 22, "down", { size = 12 }) and editStep < #steps then
+    local i = editStep
+    edit(pathText(sp) .. "[" .. i .. "]", "move down", i, i + 1, function(doc) return sourceMod.swap(doc, sp, i, i + 1) end)
+    editStep = i + 1
+  end
+  sy = sy + 24
+  local listTop = sy
+  local rowH = 24
+  for i, st in ipairs(steps) do
+    if sy > y + h - 150 then break end
+    if W.button("step_" .. i, x + 14, sy, w - 28, rowH - 2, ("%2d   %s"):format(i, model.describeStep(st)),
+        { align = "left", active = i == editStep, size = 13 }) then
+      editStep = i
+    end
+    sy = sy + rowH
+  end
+  sy = math.max(sy, listTop) + 6
+  local st = steps[editStep]
+  if type(st) ~= "table" then return end
+  W.rect(x + 10, sy, w - 20, 1, T.line)
+  sy = sy + 8
+  W.text("STEP " .. editStep, x + 16, sy, T.dim, 12)
+  sy = sy + 18
+  local base = { sp[1], sp[2] }
+  if sp[3] then base[3] = sp[3] end
+  base[#base + 1] = editStep
+  local fields = {
+    { "at", "at (s)", parseOptionalNumber }, { "atBeats", "at (beats)", parseOptionalNumber },
+    { "element", "element", parseText }, { "note", "note", function(raw) local n = tonumber(raw); return n or parseText(raw) end },
+    { "vel", "velocity", parseOptionalNumber }, { "duration", "duration", parseOptionalNumber },
+    { "macro", "macro", parseText }, { "to", "to", parseOptionalNumber }, { "seconds", "seconds", parseOptionalNumber },
+    { "emit", "emit", parseText },
+  }
+  local fw = math.floor((w - 44) / 2)
+  local col, fy = 0, sy
+  for _, f in ipairs(fields) do
+    local key = f[1]
+    if st[key] ~= nil or key == "at" or key == "vel" then
+      local fx = x + 16 + col * (fw + 12)
+      if fy < y + h - 24 then
+        local path = {}
+        for i, k in ipairs(base) do path[i] = k end
+        path[#path + 1] = key
+        fieldRow("step_" .. name .. "_" .. editStep .. "_" .. key, f[2], fx, fy, fw, st[key], f[3], function(v)
+          if v == false then setValue(path, nil) else setValue(path, v) end
+        end)
+      end
+      col = col + 1
+      if col == 2 then col = 0; fy = fy + 26 end
+    end
+  end
+end
+
+local function snapshotModules(name)
+  local s = data.snapshots and data.snapshots[name]
+  return s and s.modules or {}
+end
+
+local function isPreset(name)
+  local n = 0
+  for _ in pairs(snapshotModules(name)) do n = n + 1 end
+  return n == 1
+end
+
+local function captureSnapshot(name, modules, action)
+  name = name:gsub("^%s+", ""):gsub("%s+$", "")
+  if name == "" then addLog("give the " .. action .. " a name", "warn"); return end
+  if not name:match("^[%a_][%w_]*$") then addLog("a name uses letters, digits and _, and does not start with a digit", "warn"); return end
+  if data.snapshots and data.snapshots[name] then addLog("a snapshot named " .. name .. " already exists", "warn"); return end
+  local snap, err = snapshotMod.capture(proj, modules)
+  if not snap then addLog("capture failed: " .. tostring(err), "bad"); return end
+  if edit(pathText({ "snapshots", name }), "capture " .. action, nil, name, function(doc)
+    return sourceMod.insert(doc, { "snapshots", name }, snap)
+  end) then
+    selection = { kind = "scene", name = name }
+    tab = "scenes"
+    captureName = ""
   end
 end
 
 local function drawSceneInspector(x, y, w, h)
   local name = selection.name
+  local preset = isPreset(name)
   W.text(name, x + 14, y + 10, T.text, 22)
-  W.text("scene  -  controller snapshot", x + 16, y + 40, T.dim, 13)
+  W.text(preset and "preset  -  one module's controllers" or "scene  -  controller snapshot", x + 16, y + 40, T.dim, 13)
   if W.button("recall", x + w - 170, y + 12, 154, 40, "RECALL", { active = true, size = 16 }) then recallScene(name) end
-  local snaps = pack and pack:getSnapshots() or {}
-  local s = snaps[name]
-  local sy = y + 76
-  if s and s.modules then
-    for _, m in ipairs(model.sortedKeys(s.modules)) do
-      if sy > y + h - 24 then break end
-      W.text(m, x + 16, sy, T.text, 14, 160)
-      W.text(#s.modules[m] .. " controllers", x + 180, sy, T.dim, 13)
-      sy = sy + 22
+  local sy = y + 70
+  W.text("name", x + 16, sy + 3, T.dim, 13)
+  local newName, renamed = editField("scene_name_" .. name, x + 70, sy, 200, name, parseText)
+  if renamed and newName ~= name then
+    if data.snapshots[newName] then addLog("a snapshot named " .. newName .. " already exists", "warn")
+    elseif not newName:match("^[%a_][%w_]*$") then addLog("a name uses letters, digits and _", "warn")
+    elseif edit("snapshots." .. name, "rename", name, newName, function(doc) return sourceMod.rename(doc, { "snapshots", name }, newName) end) then
+      selection = { kind = "scene", name = newName }
     end
   end
-  W.text("Editing and capturing scenes come in the next PR.", x + 16, y + h - 28, T.dim, 13)
+  if W.button("scene_del", x + 282, sy, 80, 22, "delete", { size = 12 }) then
+    if edit("snapshots." .. name, "delete", name, nil, function(doc) return sourceMod.remove(doc, { "snapshots", name }) end) then
+      selection = nil
+    end
+    return
+  end
+  sy = sy + 34
+  local mods = snapshotModules(name)
+  for _, m in ipairs(model.sortedKeys(mods)) do
+    if sy > y + h - 24 then break end
+    W.text(m, x + 16, sy, T.text, 14, 150)
+    local list = mods[m]
+    local cx = x + 170
+    for i, ctl in ipairs(list) do
+      if cx + 150 > x + w - 10 then cx = x + 170; sy = sy + 26 end
+      if sy > y + h - 24 then break end
+      W.text(tostring(ctl.name or ctl.index), cx, sy + 3, T.dim, 12, 70)
+      local path = { "snapshots", name, "modules", m, i, "v" }
+      local v, done = editField("snap_" .. pathText(path), cx + 72, sy, 64, ctl.v, parseNumber)
+      if done then setValue(path, v) end
+      cx = cx + 146
+    end
+    sy = sy + 28
+  end
+end
+
+local function drawMacroInspector(x, y, w, h)
+  local name = selection.name
+  local m = data.macros and data.macros[name]
+  if not m then W.text("no macro " .. tostring(name), x + 16, y + 40, T.dim, 15); return end
+  W.text(name, x + 14, y + 10, T.text, 22)
+  W.text("macro", x + 16, y + 40, T.dim, 13)
+  local live = pack.macros and pack.macros:getTarget(name)
+  if W.button("keep_live", x + w - 230, y + 12, 214, 40, ("KEEP LIVE VALUE  %.2f"):format(live or 0), { size = 13 }) then
+    setValue({ "macros", name, "value" }, math.floor((live or 0) * 1000 + 0.5) / 1000)
+  end
+  local sy = y + 72
+  local fw = math.floor((w - 44) / 2)
+  fieldRow("macro_value_" .. name, "value", x + 16, sy, fw, m.value, parseNumber, function(v) setValue({ "macros", name, "value" }, v) end)
+  fieldRow("macro_smooth_" .. name, "smooth (s)", x + 28 + fw, sy, fw, m.smooth, parseOptionalNumber, function(v)
+    setValue({ "macros", name, "smooth" }, v ~= false and v or nil)
+  end)
+  sy = sy + 36
+  W.text("TARGETS", x + 16, sy, T.dim, 12)
+  sy = sy + 20
+  for i, t in ipairs(m.targets or {}) do
+    if sy > y + h - 50 then W.text("...", x + 16, sy, T.dim, 13); break end
+    W.text(("%s.%s  (%s)"):format(tostring(t.module), tostring(t.ctl), tostring(t.unit or "real")), x + 16, sy + 3, T.text, 13, 220)
+    local tx = x + 236
+    local tw = math.floor((w - 236 - 30) / 3)
+    for j, f in ipairs({ { "from", parseNumber }, { "to", parseNumber }, { "curve", parseText } }) do
+      local fx = tx + (j - 1) * (tw + 6)
+      W.text(f[1], fx, sy + 3, T.dim, 12, 40)
+      local path = { "macros", name, "targets", i, f[1] }
+      local v, done = editField("mt_" .. pathText(path), fx + 40, sy, tw - 44, t[f[1]], f[2])
+      if done then setValue(path, v) end
+    end
+    sy = sy + 28
+  end
 end
 
 local function drawInspector()
@@ -761,7 +1202,8 @@ local function drawInspector()
   if selection.kind == "element" then drawElementInspector(x, y, w, h)
   elseif selection.kind == "source" then drawSourceInspector(x, y, w, h)
   elseif selection.kind == "cue" then drawCueInspector(x, y, w, h)
-  elseif selection.kind == "scene" then drawSceneInspector(x, y, w, h) end
+  elseif selection.kind == "scene" then drawSceneInspector(x, y, w, h)
+  elseif selection.kind == "macro" then drawMacroInspector(x, y, w, h) end
 end
 
 -- right: macros and scenes
@@ -771,7 +1213,7 @@ local function drawRight()
   if not pack then return end
   local names = pack.macros and pack.macros:getNames() or {}
   local scenes = model.sortedKeys(pack:getSnapshots())
-  local scenesH = 40 + #scenes * 30 + 10
+  local scenesH = 40 + #scenes * 30 + 10 + 58
   local rowH = 46
   for i, name in ipairs(names) do
     local ry = y + 30 + (i - 1) * rowH
@@ -779,7 +1221,10 @@ local function drawRight()
     local lo, hi = pack.macros:getRange(name)
     local target = pack.macros:getTarget(name)
     local cur = pack.macros:get(name)
-    W.text(name, x + 12, ry, T.dim, 13, w - 80)
+    local picked = selection and selection.kind == "macro" and selection.name == name
+    if W.button("macro_name_" .. name, x + 8, ry - 3, w - 76, 20, name, { align = "left", size = 13, active = picked }) then
+      selection = { kind = "macro", name = name }
+    end
     W.text(("%.2f"):format(target), x + w - 64, ry, T.text, 13, 52, "right")
     local sx, sw, sy = x + 14, w - 28, ry + 26
     local id = "macro_" .. name
@@ -807,11 +1252,26 @@ local function drawRight()
   W.rect(x + 8, sy, w - 16, 1, T.line)
   W.text("SCENES", x + 12, sy + 8, T.dim, 12)
   for i, name in ipairs(scenes) do
-    if W.button("scene_" .. name, x + 12, sy + 28 + (i - 1) * 30, w - 24, 26, name, { align = "left" }) then
+    local label = name .. (isPreset(name) and "   preset" or "")
+    if W.button("scene_" .. name, x + 12, sy + 28 + (i - 1) * 30, w - 24, 26, label, { align = "left" }) then
       recallScene(name)
     end
   end
   if #scenes == 0 then W.text("no snapshots in this pack", x + 12, sy + 30, T.dim, 13) end
+  local cy = sy + 30 + #scenes * 30 + 4
+  local nm = W.textfield("capture_name", x + 12, cy, w - 24, 22, captureName, "new name")
+  captureName = nm
+  local bw = math.floor((w - 30) / 2)
+  if W.button("capture_scene", x + 12, cy + 26, bw, 24, "Capture scene", { size = 12 }) then
+    captureSnapshot(captureName, nil, "scene")
+  end
+  local mod = (selection and selection.kind == "source" and selection.module) or presetModule
+  if not mod and proj then
+    for _, m in ipairs(proj:getModules()) do if m.index ~= 0 then mod = m.name; break end end
+  end
+  if W.button("capture_preset", x + 18 + bw, cy + 26, bw, 24, "Preset " .. tostring(mod or ""), { size = 12 }) and mod then
+    captureSnapshot(captureName, { mod }, "preset")
+  end
 end
 
 -- bottom strip
@@ -923,5 +1383,11 @@ function love.getWorkbench()
     issues = issues, lastError = lastError, log = log, tab = function() return tab end,
     selection = function() return selection end, audition = audition, rows = function() return rows end,
     search = function() return search end, layout = L, browser = function() return browserRects end, openPack = openPack,
-    auditionElement = auditionElement, fireCue = fireCue, heldKey = function() return heldKey end }
+    auditionElement = auditionElement, fireCue = fireCue, heldKey = function() return heldKey end,
+    select = function(kind, name) selection = { kind = kind, name = name } end,
+    source = function() return srcDoc and srcDoc.src end, dirty = function() return dirty end,
+    data = function() return data end, setValue = function(...) return setValue(...) end,
+    undo = function() undo() end, redo = function() redo() end, savePack = function() return savePack() end,
+    editStep = function(i) if i then editStep = i end return editStep end,
+    commandLogPath = function() return commandLogPath() end }
 end
