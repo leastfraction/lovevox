@@ -1,6 +1,6 @@
 --[[
 sunvox.lua  -  SunVox bindings for LOVE 11.x (LuaJIT FFI), single file.
-Version 1.2.0 - targets the official SunVox Library 2.1.4d (headers/sunvox.h, all 96 sv_* functions declared).
+Version 1.3.0 - targets the official SunVox Library 2.1.4d (headers/sunvox.h, all 96 sv_* functions declared).
 NO MIDI, NO OSC: the SunVox engine runs inside your game's process; you talk to it by function calls.
 Adds a first-class graph builder (addModule/connect/buildGraph) so synth patches can live as plain Lua tables.
 

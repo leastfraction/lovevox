@@ -312,6 +312,9 @@ function Space:addEdge(from, to, spec)
   unknownKeys(spec, EDGE_KEYS, "spec", fn, 2)
   local bidir = spec.bidirectional ~= false
   boolArg(spec.bidirectional, "bidirectional", fn, 2)
+  if spec.reversePan ~= nil then rangeArg(spec.reversePan, fn, "edge reversePan", -1, 1, 2) end
+  -- LV37: validate the whole spec on a scratch edge before touching the live graph.
+  readEdge({}, spec, fn, false)
   local e = self.edges[from][to]
   if e then readEdge(e, spec, fn, false) else
     e = { from = from, to = to }
@@ -380,12 +383,17 @@ function Space:rewire(from, to, spec)
   tableArg(spec, "spec", fn, 2)
   local allowed = copyTable(EDGE_KEYS); allowed.replace = true
   unknownKeys(spec, allowed, "spec", fn, 2)
+  if from == to then error(fn .. ": an edge needs two different nodes", 2) end
+  if spec.replace ~= nil then nodeOf(self, spec.replace, fn) end
+  local clean = copyTable(spec); clean.replace = nil
+  -- LV37: check every field before the replaced corridor is removed.
+  unknownKeys(clean, EDGE_KEYS, "spec", fn, 2)
+  boolArg(clean.bidirectional, "bidirectional", fn, 2)
+  if clean.reversePan ~= nil then rangeArg(clean.reversePan, fn, "edge reversePan", -1, 1, 2) end
+  readEdge({}, clean, fn, true)
   if spec.replace ~= nil then
-    nodeOf(self, spec.replace, fn)
     self:removeEdge(from, spec.replace, spec.bidirectional)
   end
-  if from == to then error(fn .. ": an edge needs two different nodes", 2) end
-  local clean = copyTable(spec); clean.replace = nil
   if self.edges[from][to] then
     local e = self.edges[from][to]
     readEdge(e, clean, fn, true)
@@ -445,6 +453,37 @@ end
 
 local function smoothstep(t) return t * t * (3 - 2 * t) end
 
+-- Listener mixture over graph nodes. An ordinary crossfade is two weights; a smooth redirect
+-- starts from the mixture that was heard and fades that toward the new destination.
+local function currentWeights(sp)
+  local t = sp.trans
+  if not t then
+    if sp.location then return { [sp.location] = 1 } end
+    return {}
+  end
+  local p = t.p or 0
+  local w = {}
+  if t.mix then
+    for id, ww in pairs(t.mix) do w[id] = ww * (1 - p) end
+    w[t.to] = (w[t.to] or 0) + p
+  else
+    w[t.from] = 1 - p
+    w[t.to] = (w[t.to] or 0) + p
+  end
+  return w
+end
+
+local function dominantNode(sp, w)
+  local best, bw
+  local prefer = sp.trans and sp.trans.to
+  for id, ww in pairs(w) do
+    if bw == nil or ww > bw + 1e-12 or (math.abs(ww - bw) <= 1e-12 and (id == prefer or (best ~= prefer and id < best))) then
+      best, bw = id, ww
+    end
+  end
+  return best
+end
+
 --- sp:moveTo(nodeId [, opts]) -> nodeId. Crossfades from the current node to nodeId over opts.fade seconds,
 --- else the edge's fade, else defaultFade (0.6). opts.fade = 0 jumps. Moving to the current destination does
 --- nothing; moving elsewhere during a crossfade starts again from the node heard most.
@@ -454,7 +493,10 @@ function Space:moveTo(id, opts)
   nodeOf(self, id, fn)
   if opts == nil then opts = {} end
   tableArg(opts, "opts", fn, 2)
-  unknownKeys(opts, { fade = true }, "opts", fn, 2)
+  unknownKeys(opts, { fade = true, interrupt = true }, "opts", fn, 2)
+  if opts.interrupt ~= nil and opts.interrupt ~= "smooth" and opts.interrupt ~= "snap" then
+    error(fn .. ": interrupt must be \"smooth\" or \"snap\", got " .. show(opts.interrupt), 2)
+  end
   local from = self.location
   if self.trans then from = self.trans.p >= 0.5 and self.trans.to or self.trans.from end
   if id == from and not self.trans then return id end
@@ -465,13 +507,24 @@ function Space:moveTo(id, opts)
     local e = self.edges[from] and self.edges[from][id]
     fade = (e and e.fade) or self.defaultFade
   end
-  if fade <= 0 or from == id then
+  if fade <= 0 then
+    self.location = id
+    self.trans = nil
+    return id
+  end
+  -- LV44: a redirect during a crossfade continues from the mixture being heard, unless
+  -- interrupt = "snap" asks for the older jump back to the nearer endpoint.
+  local mix = nil
+  if self.trans and opts.interrupt ~= "snap" then
+    mix = currentWeights(self)
+    from = dominantNode(self, mix) or from
+  elseif from == id then
     self.location = id
     self.trans = nil
     return id
   end
   self.location = from
-  self.trans = { from = from, to = id, t = 0, dur = fade, p = 0 }
+  self.trans = { from = from, to = id, t = 0, dur = fade, p = 0, mix = mix }
   return id
 end
 
@@ -1002,13 +1055,30 @@ local function computeAcoustics(sp)
       return
     end
     if t then
-      local n2 = sp.nodes[t.to]
       local p = t.p
-      a.reverb = lerp(n1.reverb, n2.reverb, p)
-      a.damping = lerp(n1.damping, n2.damping, p)
-      a.reception = lerp(n1.reception, n2.reception, p)
-      a.key = p >= 0.5 and n2.key or n1.key
-      a.location = p >= 0.5 and t.to or t.from
+      local w = currentWeights(sp)
+      local reverb, damping, reception, wsum = 0, 0, 0, 0
+      for id, ww in pairs(w) do
+        local n = sp.nodes[id]
+        if n and ww > 0 then
+          reverb = reverb + n.reverb * ww
+          damping = damping + n.damping * ww
+          reception = reception + n.reception * ww
+          wsum = wsum + ww
+        end
+      end
+      if wsum > 0 then
+        a.reverb, a.damping, a.reception = reverb / wsum, damping / wsum, reception / wsum
+      else
+        local n2 = sp.nodes[t.to]
+        a.reverb = lerp(n1.reverb, n2.reverb, p)
+        a.damping = lerp(n1.damping, n2.damping, p)
+        a.reception = lerp(n1.reception, n2.reception, p)
+      end
+      local dom = dominantNode(sp, w) or (p >= 0.5 and t.to or t.from)
+      local dn = sp.nodes[dom]
+      a.key = dn and dn.key or nil
+      a.location = dom
       a.transitioning, a.blend, a.from, a.to = true, p, t.from, t.to
     else
       a.reverb, a.damping, a.reception, a.key = n1.reverb, n1.damping, n1.reception, n1.key
@@ -1143,10 +1213,13 @@ function Space:update(dt)
   if self.smoothing > 0 and dt > 0 then k = 1 - EXP(-dt / self.smoothing) end
   if self.updates == 1 then k = 1 end
 
-  local pathsA, pathsB
+  local weights, pathCache
   if self.mode == "graph" then
-    if self.location then pathsA = graphPaths(self, self.location) end
-    if t then pathsB = graphPaths(self, t.to) end
+    weights = currentWeights(self)
+    pathCache = {}
+    for node in pairs(weights) do
+      if self.nodes[node] then pathCache[node] = graphPaths(self, node) end
+    end
   end
   local L = self.listener
   local ranked = {}
@@ -1160,20 +1233,33 @@ function Space:update(dt)
     local atten, muffle, pan, hops, dist = 0, 0, 0, nil, nil
     if e.enabled then
       if self.mode == "graph" then
-        if pathsA then
-          local g1, m1, p1, h1 = hearGraph(pathsA, e.node)
-          if t and pathsB then
-            local g2, m2, p2, h2 = hearGraph(pathsB, e.node)
-            atten = lerp(g1, g2, t.p)
-            muffle = lerp(m1, m2, t.p)
-            pan = lerp(p1, p2, t.p)
-            hops = t.p >= 0.5 and h2 or h1
-          else
-            atten, muffle, pan, hops = g1, m1, p1, h1
+        if e.carried then
+          -- LV38: a carried emitter is at the listener, so the room blend does not attenuate it.
+          atten, muffle, pan, hops = 1, 0, 0, 0
+        elseif weights then
+          local attenS, muffleS, panS, wsum = 0, 0, 0, 0
+          local hopsA, hopsB
+          for node, ww in pairs(weights) do
+            local paths = pathCache[node]
+            if paths and ww > 0 then
+              local g, m, pn, h = hearGraph(paths, e.node)
+              attenS = attenS + ww * g
+              muffleS = muffleS + ww * m
+              panS = panS + ww * pn
+              wsum = wsum + ww
+              if node == (t and t.from or self.location) then hopsA = h end
+              if t and node == t.to then hopsB = h end
+            end
           end
+          if wsum > 0 then
+            atten, muffle, pan = attenS / wsum, muffleS / wsum, panS / wsum
+          end
+          if t then hops = t.p >= 0.5 and hopsB or hopsA else hops = hopsA end
         end
       else
-        local dx, dy = e.x - L.x, e.y - L.y
+        local ex, ey = e.x, e.y
+        if e.carried then ex, ey = L.x, L.y end
+        local dx, dy = ex - L.x, ey - L.y
         dist = SQRT(dx * dx + dy * dy)
         local ref = e.refDist or self.plane.refDist
         local maxd = e.maxDist or self.plane.maxDist

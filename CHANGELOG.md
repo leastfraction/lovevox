@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- v1.4 review fixes, R9 radio/key, space, mixer, docs and CI:
+  - Radio (LV32): a station supplies a key only while the radio is on, the tuning is inside that station's band, and the settled clarity belongs to that station. Tuning into static no longer publishes the unheard station's key.
+  - Key following (LV33): each update chooses one key. A clear station wins, then the room, then the radio fallback, then the current key holds.
+  - Key following (LV45): a scheduled key remembers who scheduled it. Detaching or replacing that follower cancels its unplayed change. A key the game scheduled itself stays.
+  - Key following (LV46): `am:getKeyAt(beat)` and `am:getScaleAt(beat, octave)` report the key planned for a future beat. `am:getKey()` stays the key sounding now.
+  - Space (LV37): graph edits are validated before the old edge is removed.
+  - Space (LV38): a carried emitter is heard relative to the listener inside the space model.
+  - Space (LV44): redirecting a room transition continues from the heard mixture. `interrupt = "snap"` keeps the old snap back to the nearer endpoint.
+  - Mixer (LV39): a closed slot is ignored for solo, and `addSlot` refuses a project that is already closed.
+  - Mixer (LV40): the equal-power rule is documented as holding when the incoming side starts silent. The fade law is unchanged.
+  - Docs (D04, D05): the `sunvox.lua` header matches `sunvox.VERSION` (1.3.0), the in-repo roadmap lists the v1.4 milestones, and the README has a controller and timing table.
+  - CI (C05, C06, C07): a required real-time job runs against a virtual audio sink, Adaptive Bench and Three Rooms are smoked in both modes, and Three Rooms releases the projects and clocks it created.
+  - Example: `examples/r9_world/`.
+
+
 - v1.4 review fixes, R8 voices and controller semantics:
   - Voices (LV28): a release retires a voice only after its note-off is accepted. A refused manual `release` returns `nil, err` and keeps the handle and slot. A refused timed or bulk release keeps the voice and retries on later updates, up to 8 times. A steal whose victim cannot be released plays nothing.
   - Voices (LV29): a slot stays reserved while a steal or release is in progress. A play nested in `onSteal` or `onRelease` takes another free slot and fails with `nil, "voice budget full"` if none is free. Callbacks run after the slot state is settled, and a callback error is reported after the bookkeeping is consistent.

@@ -740,6 +740,8 @@ If rendering stops (for example `output:pause()`), SunVox's `proj:scope` buffer 
 
 `examples/signal_bench` plays a kick, bass and arpeggio pattern on the clock through the D0 LÖVE output. It shows the master oscilloscope (a PCM tap fed by the output tap), peak, RMS and envelope meters with peak hold, low/mid/high bands, a 16-bin log spectrum, an onset ring and counter, and module taps on the kick, bass and arpeggio (`proj:scope`; the arpeggio tap has `fft = false`). Space pauses, 1, 2 and 3 hit the kick, bass and a chime, F3 toggles the debug overlay with its signals section, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/signal_bench`.
 
+A graph edit such as `rewire` is validated before the old edge is removed, so a rejected edit leaves the working corridor in place. A carried emitter is heard relative to the listener, so its gain stays up while the listener moves between rooms. Redirecting a room transition continues from the mixture being heard. `moveTo(id, { interrupt = "snap" })` keeps the older behaviour, which snaps back to the nearer endpoint before moving on.
+
 ### Space model, zones and emitters (v1.4 E2 + E3)
 
 `sunvox/space.lua` places sounds in a game world and works out how each is heard. `require("sunvox.space")`, then
@@ -831,6 +833,8 @@ power; the Basement smothers reception and the Rooftop clears it. 1, 2, 3 walk b
 second voice manager, B cycles its polyphony cap (4, 2, 8) to hear stealing, F3 toggles the debug overlay with its space, voices
 and roaming sections, Esc quits. Add `--offline` without an audio device. From the repo root: `love examples/roaming_bench`.
 
+Key following picks one key per update: a clear station first, then the room, then the radio fallback, then the current key is held. A station supplies a key only while the radio is on, the tuning is inside that station's band, and the clarity that has settled belongs to that station. `followRadio(nil)` cancels a key change that radio had scheduled and not yet played; a key the game scheduled itself stays. When the radio is still followed but loses its signal, the committed key holds unless a room key or the fallback takes over. `am:getKey()` is the key sounding now. `am:getKeyAt(beat)` is the key that will be in force at that absolute beat, including a change already scheduled for a beat at or before it. `am:getScaleAt(beat, octave)` is the scale of that key.
+
 ### Adaptive music (v1.4 E5)
 
 `sunvox/adaptive.lua` manages named musical states, crossfaded layers, quantized or immediate switching, stingers, and key/radio following. `require("sunvox.adaptive")`, then `adaptive.new(proj, { clock =, macros =, cues =, music =, defaultFade = 0.6, defaultQuantize =, onKeyChange =, onStateChange = })`.
@@ -844,7 +848,7 @@ and roaming sections, Esc quits. Add `--offline` without an audio device. From t
 
 `sunvox/mutate.lua` handles crossfaded sub-graph swaps and deterministic, bounded parameter mutation. `require("sunvox.mutate")`, then `mutate.new(proj, { rng =, seed = 1, macros =, driftMacro = "drift", drift = 0, defaultFade = 0.8, defaultCurve = "equal_power" })`.
 
-- **Sub-graph swaps.** `mut:addSwap(id, { variants = { name = targetSpec }, initial =, fade =, curve = "equal_power" | "linear", onComplete = })` and `mut:swapTo(id, variantName, { fade =, curve = })` crossfade cleanly between pre-wired legs (equal-power `cos`/`sin` by default) with smooth mid-fade retargeting.
+- **Sub-graph swaps.** `mut:addSwap(id, { variants = { name = targetSpec }, initial =, fade =, curve = "equal_power" | "linear", onComplete = })` and `mut:swapTo(id, variantName, { fade =, curve = })` crossfade cleanly between pre-wired legs (equal-power `cos`/`sin` by default) with smooth mid-fade retargeting. Equal power here follows the same narrower rule as the mixer: the sum of squared gains stays constant when the incoming leg starts silent, not across a reversal.
 - **Seeded bounded mutation & `drift`.** `mut:addParam(id, { module =, ctl =, macro =, onUpdate =, base =, min =, max =, span =, rate = 0.25, mode = "walk" | "step", tag = })`. `mut:mutate(amount, { ids =, tag =, mode = "replace" | "add" })` applies a deterministic seeded burst strictly clamped to `[min, max]`; `mut:resetParams()` restores base values. `mut:setDrift(0..1)` syncs two-way with the `drift` macro in `sunvox/macros`, scales continuous seeded walks, and notifies `mut:addDriftTarget(fn)` so audio and visuals drift in lockstep.
 - `mut:getTelemetry()` feeds the debug overlay.
 
@@ -858,6 +862,8 @@ and roaming sections, Esc quits. Add `--offline` without an audio device. From t
 - **Gain and master.** `mx:setGain(id, 0..1)`, `mx:setDb(id, db)`, `mx:getGain(id)`, `mx:getEffectiveGain(id)`, `mx:setMaster(0..1)`, `mx:setMasterDb(db)`, `mx:getMaster()`. Setting a gain cancels that slot's fade.
 - **Mute and solo** follow `sunvox/buses.lua`: `mx:setMute(id, on)`, `mx:setSolo(id, on)`. While any slot is soloed, slots that are not soloed are silent; a muted slot stays silent even when soloed.
 - **Fades.** `mx:fadeTo(id, targetGain, secs, { curve = "linear" | "equal_power" })`, `mx:crossfade(fromId, toId, secs, { curve = "equal_power" | "linear", target = 1 })`, `mx:isFading([id])`, and `mx:update(dt)` to advance fades.
+- **Equal power, narrowly.** The equal-power curve keeps the sum of the squared gains constant when the incoming side starts silent, which is the ordinary A/B crossfade from one slot at full gain to another at silence. Reversing or retargeting a fade partway does not keep that sum constant: the incoming side adds a sine-scaled remainder to the level it already has. The endpoints are still exact and the gains stay continuous. The fade law is unchanged.
+- **Closed slots.** A slot whose project has been closed is ignored when deciding whether any slot is soloed, so closing the soloed project lets the other slots sound again. `addSlot` refuses a project that is already closed. The closed slot stays in the mixer and its `getSlot` entry reports `closed = true`.
 - `mx:getTelemetry()` returns `{ master, curve, slotCount, anySolo, slots = {...} }` and feeds the optional read-only `mixer` section of the debug overlay (`overlay.new{ mixer = mx }`).
 
 ### Three rooms (v1.4 P3 proof of concept)
@@ -882,6 +888,19 @@ Four small games built on lovevox live under `examples/`, each with its own READ
 The demo games, including `examples/skipjack_v13/`, are licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/); each game folder has its own `LICENSE`. The lovevox library itself and the small API examples stay MIT (see [Licence](#licence)).
 
 Skipjack, Upbeat and Phasewing keep their own vendored v1.2 `sunvox.lua` and `sunvox/`. Bellhop keeps its vendored v1.3 copy. Upbeat, Phasewing and Bellhop do not vendor the native SunVox libraries: their `sunvox.lua` also looks in the repository's `libs/`, and their `build.py` stages those libraries into the `.love` it builds. Skipjack's packaged `.love`, source zip and gameplay video are attached to the [v1.2.0 release](https://github.com/leastfraction/lovevox/releases/tag/v1.2.0). Bellhop is the demo game for v1.3.0.
+
+## Controllers and timing
+
+| Topic | What lovevox does |
+| --- | --- |
+| Controller numbers | Controller indices are 0-based. The SunVox app shows index + 1. A name is resolved exact, then case-insensitive, then a unique case-insensitive prefix. |
+| `scaled = "norm"` | A fraction from 0 to 1 across the controller's range. `scaled = 1` (the default) is the same span as 0..32768. `scaled = 0` is the controller's own units. `scaled = 2` is the value the SunVox app displays. |
+| Pattern event values | `setPatternEvent` stores `ctl` and `ctlVal` as the pattern's raw fields, integers from 0 to 65535. They are not converted through `scaled`. |
+| dB | A target declared in dB treats gain 0 as silence and full gain as unity (0 dB), unless an endpoint is given. |
+| `unit` and `units` | Space and roaming targets take `unit`. Adaptive layers take `units`. Both name the same human units from `sunvox/units.lua`. |
+| Per module | A controller belongs to a module. A controller event sent on a track changes that module for every note on it, so a named `voice:ctl` is refused. Use `proj:ctl` for a module-wide change. |
+| Default tracks | Automatic notes use tracks 8..31. A voice manager with no `tracks` uses tracks 0 upward, one per voice. Give the clock and the voice manager separate track lists when they share a project. |
+| Render block and game frame | With D0 output, `onBlock(blockSeconds, blockIndex)` runs once per rendered block, and clocks and `sunvox.update` belong there so they follow the audio. Without D0, the game calls them from `love.update`, once per frame. Space, roaming, adaptive, mutate and mixer `update(dt)` run once per game frame. |
 
 ## Gotchas
 
@@ -937,7 +956,7 @@ From the repository root:
 bash tools/run_tests.sh
 ```
 
-Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` with `0 failed` for both the game folder and the zipped `.love` (using an isolated temporary `XDG_DATA_HOME`). The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device (set `SUNVOX_REQUIRE_RT=1` to require it). [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
+Needs LÖVE 11.5, `xvfb-run`, and python3 (the zip step). SunVox runs offline, so the checks are deterministic. A passing run prints `ALL TESTS PASSED` with `0 failed` for both the game folder and the zipped `.love` (using an isolated temporary `XDG_DATA_HOME`). The real-time smoke test prints `SKIP` and exits 0 when `sv_init` has no audio device (set `SUNVOX_REQUIRE_RT=1` to require it). The CI job `required real-time check (virtual sink)` starts a PulseAudio null sink and runs the suite with `SUNVOX_REQUIRE_RT=1`, so a skipped device check fails that job. It then smokes Adaptive Bench and Three Rooms with D0 output and offline. [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs the same script on Ubuntu.
 
 1. from a game folder: notes produce sound, notes release, pitch measured in Hz, controllers read back in all three
    scaled modes, controller changes change the audio, ramps/pulses reach their targets, name lookup and its errors,

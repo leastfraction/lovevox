@@ -101,10 +101,23 @@ local function libPath()
 end
 
 -- Both slots' sequencers advance with the rendered audio blocks.
+local runtimeErrors = {}
+local function noteError(what, err)
+  if #runtimeErrors < 20 then runtimeErrors[#runtimeErrors + 1] = what .. ": " .. tostring(err) end
+end
+
+-- Both slots' sequencers advance with the rendered audio blocks.
 local function stepAudio(dt)
-  if clock then clock:update(dt) end
-  if worldClock then worldClock:update(dt) end
-  sunvox.update(dt)
+  if clock then
+    local ok, err = clock:update(dt)
+    if not ok and err then noteError("clock", err) end
+  end
+  if worldClock then
+    local ok, err = worldClock:update(dt)
+    if not ok and err then noteError("world clock", err) end
+  end
+  local ok, err = sunvox.update(dt)
+  if ok == nil and err then noteError("sunvox.update", err) end
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -311,11 +324,31 @@ local function startClocks()
   world:note("Static", "C4", 0.75)
 end
 
+local ownsEngine = false
+
+local function shutdown()
+  if out then out:close(); out = nil end
+  if clock then pcall(clock.stop, clock) end
+  if worldClock then pcall(worldClock.stop, worldClock) end
+  if bed then pcall(bed.close, bed) end
+  if world then pcall(world.close, world) end
+  clock, worldClock, bed, world = nil, nil, nil, nil
+  if ownsEngine and sunvox.isInitialized() then
+    pcall(sunvox.deinit)
+  end
+  ownsEngine = false
+end
+
 function love.load(args)
   offline, smokeFrames = parseArgs(args)
   if not sunvox.isInitialized() then
     local ok, err = sunvox.init{ offline = true, freq = 48000, libpath = libPath() }
-    if not ok then status = tostring(err); return end
+    if not ok then
+      status = tostring(err)
+      if smokeFrames then love.event.quit(1) end
+      return
+    end
+    ownsEngine = true
   end
   buildBed()
   buildWorld()
@@ -326,7 +359,13 @@ function love.load(args)
       sampleRate = 48000, block = 480, buffers = 7, limiter = true,
       onBlock = function(bs) stepAudio(bs) end,
     }
-    if o then out = o else offline = true; status = "Audio output unavailable; running offline: " .. tostring(err) end
+    if o then
+      out = o
+    else
+      offline = true
+      status = "Audio output unavailable; running offline: " .. tostring(err)
+      if smokeFrames then love.event.quit(1); return end
+    end
   end
   space:update(0)
   roam:update(0)
@@ -350,7 +389,8 @@ function love.update(dt)
   macros:update(dt)
   mx:update(dt)
   if out then
-    out:update()
+    local ok, err = out:update()
+    if ok == nil and err then noteError("output", err) end
   else
     stepAudio(dt)
     sunvox.render(math.max(1, math.floor(48000 * dt + 0.5)))
@@ -368,7 +408,14 @@ function love.update(dt)
     if smokeFrames == 3 then love.keypressed("6") end
     if smokeFrames == 2 then love.keypressed("x") end
     if smokeFrames == 1 then love.keypressed("4") end
-    if smokeFrames <= 0 then love.event.quit(0) end
+    if smokeFrames <= 0 then
+      local rendered = out and out:getRenderTime() or 0
+      -- an --offline smoke run has no D0 output to check; a live run must have rendered blocks
+      local bad = #runtimeErrors > 0 or (not offline and (out == nil or rendered <= 0))
+      if #runtimeErrors > 0 then print("three rooms smoke errors: " .. table.concat(runtimeErrors, " | ")) end
+      if out and rendered <= 0 then print("three rooms smoke: D0 produced no blocks") end
+      love.event.quit(bad and 1 or 0)
+    end
   end
 end
 
@@ -575,12 +622,18 @@ function love.draw()
 end
 
 function love.quit()
-  if out then out:close(); out = nil end
+  shutdown()
+end
+
+-- for the re-entry check: release what this run created, as quit does
+function love.shutdownThreeRooms()
+  shutdown()
 end
 
 -- for probes and the headless smoke test
 function love.getThreeRooms()
   return { bed = bed, world = world, clock = clock, worldClock = worldClock, output = out, overlay = ov,
     space = space, roaming = roam, radio = radio, adaptive = am, mutate = mut, mixer = mx,
+    errors = runtimeErrors, offline = offline,
     signalsBed = sigBed, signalsWorld = sigWorld, dreamOpen = dreamOpen, status = status }
 end
