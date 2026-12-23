@@ -373,8 +373,9 @@ function Signals:push(name, samples, frames, channels)
     kind = "lua"
   elseif st == "cdata" then
     local ct = tostring(ffi.typeof(samples))
-    if ct:find("float", 1, true) then kind = "float"
-    elseif ct:find("short", 1, true) then kind = "int16"
+    -- LV48: match the element type exactly. A substring also accepts unsigned or wider types.
+    if ct:match("^ctype<float [*]") or ct:match("^ctype<float %[") then kind = "float"
+    elseif ct:match("^ctype<short [*]") or ct:match("^ctype<short %[") then kind = "int16"
     else error(fn .. ": samples must be a float or int16_t buffer, got " .. ct, 2) end
     ptr = samples
   elseif st == "userdata" or (st == "table" and samples.getFFIPointer ~= nil) then
@@ -397,6 +398,39 @@ function Signals:push(name, samples, frames, channels)
     if kind == "lua" then frames = math.floor(#samples / channels) else error(fn .. ": frames is required for a buffer", 2) end
   end
   intArg(frames, fn, "frames", 0)
+  -- LV48: bound reads by the real size of sized arrays, SoundData and Lua tables.
+  -- A raw pointer has no size, so it stays caller-sized.
+  if kind == "lua" then
+    if #samples < frames * channels then
+      error(("%s: samples holds %d values, less than %d frames x %d channels"):format(fn, #samples, frames, channels), 2)
+    end
+    if channels == 2 then
+      for i = 0, frames - 1 do
+        if samples[i * 2 + 1] == nil or samples[i * 2 + 2] == nil then
+          error(fn .. ": incomplete stereo pair at frame " .. i, 2)
+        end
+      end
+    end
+  elseif kind == "sd" then
+    local haveCh = sd:getChannelCount()
+    local haveFr = sd:getSampleCount()
+    if channels ~= haveCh then
+      error(("%s: channels %d does not match the SoundData channel count %d"):format(fn, channels, haveCh), 2)
+    end
+    if frames > haveFr then
+      error(("%s: frames %d exceeds the SoundData frame count %d"):format(fn, frames, haveFr), 2)
+    end
+  else
+    local ct = tostring(ffi.typeof(samples))
+    if ct:find("%[") then
+      local bytes = ffi.sizeof(samples)
+      local sampleBytes = kind == "float" and 4 or 2
+      local need = frames * channels * sampleBytes
+      if bytes < need then
+        error(("%s: buffer holds %d bytes, less than %d frames x %d channels x %d bytes"):format(fn, bytes, frames, channels, sampleBytes), 2)
+      end
+    end
+  end
   local ch = t.channel
   for i = 0, frames - 1 do
     local l, r
@@ -536,6 +570,7 @@ local function analyseTap(self, t, dt)
       local raw = math.sqrt(s)
       t.bandsRaw[b.name] = raw
       local target = (dbOf(raw, t.floorDb) - t.floorDb) / -t.floorDb
+      if target > 1 then target = 1 elseif target < 0 then target = 0 end   -- LV41: normalized bands stay in 0..1
       local cur = t.bandLevel[b.name]
       cur = cur + (target - cur) * (target > cur and up or down)
       t.bandLevel[b.name] = cur
@@ -559,7 +594,9 @@ local function analyseTap(self, t, dt)
         else
           for k = k0, k1 do if mag[k] > m then m = mag[k] end end
         end
-        t.spectrum[i + 1] = (dbOf(m, t.floorDb) - t.floorDb) / -t.floorDb
+        local norm = (dbOf(m, t.floorDb) - t.floorDb) / -t.floorDb
+        if norm > 1 then norm = 1 elseif norm < 0 then norm = 0 end       -- LV41
+        t.spectrum[i + 1] = norm
       end
     end
     -- reference level: slow average of total magnitude

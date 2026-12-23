@@ -604,6 +604,7 @@ function lib.isOffline() return (S.initialized and S.offline) and true or false 
 local deferred = {}          -- [slot] = array of recorded commands not yet handed to the engine
 local deferredN = 0
 local capturing = nil        -- { slot = , tick = , pos = , owner = , clock = } while a clock records
+local lastRecorded = false   -- true when the last sendEvent/setCtlValue call was recorded instead of sent
 local deferSeq = 0
 local deferHook = nil        -- clock module: function() -> render position in samples, or nil without a timeline
 local deferIdle = nil        -- clock module: called when the last recorded command has been handed over
@@ -620,7 +621,12 @@ local function record(slot, kind, ...)
 end
 
 local function sendEvent(slot, track, note, vel, module, ctl, val)
-  if capturing and capturing.slot == slot then record(slot, "event", track, note, vel, module, ctl, val); return 0 end
+  if capturing and capturing.slot == slot then
+    lastRecorded = true
+    record(slot, "event", track, note, vel, module, ctl, val)
+    return 0
+  end
+  lastRecorded = false
   return sv.sv_send_event(slot, track, note, vel, module, ctl, val)
 end
 
@@ -654,6 +660,21 @@ end
 function D.clear() deferred, deferredN, capturing = {}, 0, nil end
 lib._defer = D
 
+local function noteOnArgs(a)
+  local n = a[2]
+  return type(n) == "number" and n >= 1 and n < lib.NOTE_OFF
+end
+
+local function reportCommit(clock, msg)
+  if not clock then return end
+  clock._commitErrs = clock._commitErrs or {}
+  clock._commitErrs[#clock._commitErrs + 1] = msg
+end
+
+local function soundingOf(proj, track)
+  return proj and proj._sounding and proj._sounding[track] or nil
+end
+
 local function commitDeferred(frames)
   if deferredN == 0 then return end
   local pos = deferHook and deferHook() or nil
@@ -667,6 +688,15 @@ local function commitDeferred(frames)
         deferredN = deferredN - 1
       elseif it.owner and it.owner.cancelled and it.owner.kind ~= "off" then
         deferredN = deferredN - 1                       -- cancelled before it reached the engine
+        -- LV49: a cancelled planned attack must not leave its track reservation behind
+        local rec = it.occ and it.occ.rec
+        local proj = it.clock and it.clock.project
+        if rec and proj and not proj:isClosed() and it.kind == "event" and noteOnArgs(it.args)
+            and proj._tracks[it.args[1]] == rec and soundingOf(proj, it.args[1]) ~= rec then
+          proj._tracks[it.args[1]] = nil
+        end
+      elseif it.owner and it.owner.cancelled and it.owner.kind == "off" then
+        deferredN = deferredN - 1                       -- LV26: a cancelled attack takes its paired release with it
       elseif it.refusedAt ~= nil and it.clock and it.clock._updSeq == it.refusedAt then
         keep[#keep + 1] = it                             -- LV06: a refused note-off is retried once per later update
       elseif limit == nil or it.pos < limit then
@@ -688,56 +718,119 @@ local function commitDeferred(frames)
     return a.seq < b.seq
   end)
   local retry = {}
+  local function queueRetry(it)
+    retry[#retry + 1] = it
+    deferredN = deferredN + 1
+  end
   for _, it in ipairs(due) do
     local slot, a = it.slot, it.args
-    local stamped = sv.sv_set_event_t(slot, 1, it.tick) == 0
-    local rc
-    if it.kind == "event" then rc = sendEvent(slot, a[1], a[2], a[3], a[4], a[5], a[6])
-    else rc = sv.sv_set_module_ctl_value(slot, a[1], a[2], a[3], a[4]) end
-    if stamped then sv.sv_set_event_t(slot, 0, 0) end
     local o = it.owner
-    -- LV06: a refused recorded note-off stays owed: it is tried again once per later clock update, 8 attempts in all
-    if rc ~= 0 and o and o.kind == "off" then
-      it.tries = (it.tries or 0) + 1
-      it.refusedAt = it.clock and it.clock._updSeq or nil
-      o.commitRefused = true
-      -- the Lua record was released when the off came due: hold it again while the release is owed
-      local ck = it.clock
-      local proj = ck and ck.project
-      if proj and not proj:isClosed() and proj._tracks[o.track] == nil and o.rec then proj._tracks[o.track] = o.rec end
-      if it.tries < 8 then
-        retry[#retry + 1] = it
-        deferredN = deferredN + 1
-      else
-        o.commitGaveUp = true
-        if it.clock then
-          local c = it.clock
-          c._commitErrs = c._commitErrs or {}
-          c._commitErrs[#c._commitErrs + 1] = ("recorded note-off on slot %d gave up after %d refused attempts (%s); the note may still sound")
-            :format(slot, it.tries, tostring(rc))
-        end
-      end
-    elseif rc == 0 or not (o and o.kind == "off") then
-    -- a refusal found at commit time is reported by the owning clock's next update
-    if rc ~= 0 and it.clock then
-      local c = it.clock
-      c._commitErrs = c._commitErrs or {}
-      c._commitErrs[#c._commitErrs + 1] = ("recorded %s on slot %d was refused by the engine (%s)"):format(
-        it.kind == "event" and "event" or "controller write", slot, tostring(rc))
-    end
-    if o then
-      o.committed = true
-      if o.planned then o.planned, o.sent = false, true end
-      -- LV06: a prerecorded off that came due while its release was refused releases the Lua record now
-      if o.kind == "off" and o.prerecorded and o.commitRefused and (o.sent or o.planned) then
-        local proj = it.clock and it.clock.project
-        if proj and not proj:isClosed() and proj._tracks[o.track] ~= nil
-            and (o.rec == nil or proj._tracks[o.track] == o.rec) then
-          proj._tracks[o.track] = nil
+    local proj = it.clock and it.clock.project
+    local isAutoOff = o and o.kind == "off"
+    -- LV26: an automatic release belongs to one occurrence. Send it only while that occurrence is the
+    -- note the engine last started on this track. A planned replacement is not sounding yet, so a real
+    -- gap before it still ends the earlier note.
+    if isAutoOff and proj and not proj:isClosed() then
+      local sounding = soundingOf(proj, o.track)
+      if o.rec ~= nil and sounding ~= o.rec then
+        local ownAttackPending = sounding == nil and o.token and o.token.recorded and not o.token.committed
+        if ownAttackPending then
+          -- its own attack has not reached the engine yet (for example its timestamp was refused): wait
+          o.waitForAttack = true
+        else
+          if o.prerecorded then o.committed = true end
+          o.stale = true
         end
       end
     end
-    if it.occ then it.occ.committed = true end
+    if isAutoOff and o.waitForAttack then
+      o.waitForAttack = nil
+      it.attackWaits = (it.attackWaits or 0) + 1
+      if it.attackWaits < 64 then queueRetry(it) end
+    elseif not (isAutoOff and o.stale) then
+      local setrc = sv.sv_set_event_t(slot, 1, it.tick)
+      local stamped = setrc == 0
+      local fallback = false
+      local skip = false
+      if not stamped then
+        -- LV53: a refused timestamp must not fall through to an unstamped send.
+        if isAutoOff then
+          -- A release still has to happen, or the note hangs. Send it now and say so.
+          fallback = true
+          reportCommit(it.clock, ("recorded note-off on slot %d could not set its timestamp (%s); sent the release immediately")
+            :format(slot, tostring(setrc)))
+        else
+          skip = true
+          it.stampTries = (it.stampTries or 0) + 1
+          reportCommit(it.clock, ("recorded %s on slot %d was not sent: sv_set_event_t failed (%s)")
+            :format(it.kind == "event" and "event" or "controller write", slot, tostring(setrc)))
+          if it.stampTries < 8 then
+            it.refusedAt = it.clock and it.clock._updSeq or nil
+            queueRetry(it)
+          end
+        end
+      end
+      if not skip then
+        local rc
+        if it.kind == "event" then rc = sendEvent(slot, a[1], a[2], a[3], a[4], a[5], a[6])
+        else rc = sv.sv_set_module_ctl_value(slot, a[1], a[2], a[3], a[4]) end
+        if stamped then
+          local rrc = sv.sv_set_event_t(slot, 0, 0)
+          if rrc ~= 0 then
+            reportCommit(it.clock, ("recorded %s on slot %d: clearing the timestamp failed (%s)")
+              :format(isAutoOff and "note-off" or (it.kind == "event" and "event" or "controller write"), slot, tostring(rrc)))
+          end
+        end
+        -- LV06: a refused recorded note-off stays owed: it is tried again once per later clock update, 8 attempts in all
+        if rc ~= 0 and isAutoOff then
+          it.tries = (it.tries or 0) + 1
+          it.refusedAt = it.clock and it.clock._updSeq or nil
+          o.commitRefused = true
+          local ck = it.clock
+          local p = ck and ck.project
+          if p and not p:isClosed() and p._tracks[o.track] == nil and o.rec then p._tracks[o.track] = o.rec end
+          if it.tries < 8 then
+            queueRetry(it)
+          else
+            o.commitGaveUp = true
+            reportCommit(it.clock, ("recorded note-off on slot %d gave up after %d refused attempts (%s); the note may still sound")
+              :format(slot, it.tries, tostring(rc)))
+          end
+        elseif rc == 0 or not isAutoOff then
+          if rc ~= 0 and it.clock then
+            reportCommit(it.clock, ("recorded %s on slot %d was refused by the engine (%s)"):format(
+              it.kind == "event" and "event" or "controller write", slot, tostring(rc)))
+          end
+          if rc ~= 0 and not isAutoOff then
+            -- refused attack: leave it uncommitted so a retry can still carry its identity
+          end
+          if rc == 0 and it.kind == "event" and proj and not proj:isClosed() then
+            local track = a[1]
+            if noteOnArgs(a) then
+              local rec = (it.occ and it.occ.rec) or (o and o.firedRec)
+              if rec then
+                rec.planned = false
+                proj._sounding[track] = rec
+              end
+            elseif a[2] == lib.NOTE_OFF or a[2] == lib.ALL_NOTES_OFF or a[2] == lib.CLEAN_SYNTHS then
+              if a[2] == lib.NOTE_OFF then proj._sounding[track] = nil
+              else proj._sounding = {} end
+            end
+          end
+          if o then
+            o.committed = true
+            if o.planned then o.planned, o.sent = false, true end
+            if o.kind == "off" and o.prerecorded and o.commitRefused and (o.sent or o.planned) then
+              local p = it.clock and it.clock.project
+              if p and not p:isClosed() and p._tracks[o.track] ~= nil
+                  and (o.rec == nil or p._tracks[o.track] == o.rec) then
+                p._tracks[o.track] = nil
+              end
+            end
+          end
+          if it.occ then it.occ.committed = true end
+        end
+      end
     end
   end
   for _, it in ipairs(retry) do
@@ -753,6 +846,7 @@ local function audioCallback(buf, frames, latency, ticks, internal)
   if not S.initialized then return nil, "sunvox is not initialised: call sunvox.init() first" end
   if type(buf) ~= "cdata" then badArg("sunvox.audioCallback", "buf", "an ffi buffer (cdata)", buf) end
   if not internal then
+    intArg(frames, "sunvox.audioCallback", "frames", 1, lib.MAX_RENDER_FRAMES)
     -- C02: a pointer's size says nothing about the allocation behind it; require a sized array of the
     -- session's sample type that holds frames * 2 samples
     local ct = tostring(ffi.typeof(buf))
@@ -761,12 +855,17 @@ local function audioCallback(buf, frames, latency, ticks, internal)
       error(("sunvox.audioCallback: buf must be a sized %s array (ffi.new('%s[?]', frames * 2)) for this %s session, got %s")
         :format(S.int16 and "int16_t" or "float", S.int16 and "int16_t" or "float", S.int16 and "int16" or "float", ct), 3)
     end
-    if type(frames) == "number" and frames == math.floor(frames) and ffi.sizeof(buf) < frames * 4 then
-      error(("sunvox.audioCallback: buf holds %d bytes, less than %d frames x 2 channels x %d bytes")
-        :format(ffi.sizeof(buf), frames, S.int16 and 2 or 4), 3)
+    -- LV48: stereo capacity depends on the session format. Float32 stereo is 8 bytes a frame, int16 stereo 4.
+    if type(frames) == "number" and frames == math.floor(frames) then
+      local sampleBytes = S.int16 and 2 or 4
+      local need = frames * 2 * sampleBytes
+      if ffi.sizeof(buf) < need then
+        error(("sunvox.audioCallback: buf holds %d bytes, less than %d frames x 2 channels x %d bytes")
+          :format(ffi.sizeof(buf), frames, sampleBytes), 3)
+      end
     end
   end
-  intArg(frames, "sunvox.audioCallback", "frames", 1, lib.MAX_RENDER_FRAMES)
+  if internal then intArg(frames, "sunvox.audioCallback", "frames", 1, lib.MAX_RENDER_FRAMES) end
   if latency ~= nil then intArg(latency, "sunvox.audioCallback", "latency", 0) end
   if ticks == nil and S.audioTime then ticks = S.audioTime(frames) end
   if ticks ~= nil then finiteArg(ticks, "sunvox.audioCallback", "ticks") end
@@ -920,7 +1019,7 @@ local function newProject()
     slot = slot, clock = 0,
     trackFirst = 8, trackLast = lib.MAX_TRACKS - 1,   -- auto-allocated note tracks (patterns normally use the low ones)
     _h = ffi.gc(ffi.new("int[2]", slot, S.generation), slotFinalizer),
-    _mods = nil, _ctls = {}, _ramps = {}, _pulse = {}, _timers = {}, _tracks = {}, _nextTrack = nil,
+    _mods = nil, _ctls = {}, _ramps = {}, _pulse = {}, _timers = {}, _tracks = {}, _sounding = {}, _nextTrack = nil,
     _handlers = {}, _defs = {}, _last = {}, _pulseId = 0, _timerId = 0, _lockDepth = 0,
   }, Project)
   slotUsed[slot] = true; projects[slot] = p
@@ -1723,6 +1822,8 @@ function Project:_off(track, m)
   local rc = sendEvent(slot, track, lib.NOTE_OFF, 0, m and (m + 1) or 0, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event (note-off, track " .. track .. ") failed (" .. rc .. ")" end
   self._tracks[track] = nil
+  -- LV26: an immediate release ends whatever was sounding. A recorded release clears it only when it commits.
+  if not lastRecorded then self._sounding[track] = nil end
   return true
 end
 
@@ -1742,6 +1843,8 @@ function Project:note(module, note, vel, track, duration)
   self._allocSeq = (self._allocSeq or 0) + 1
   local rec = { module = m, note = n, t = self.clock, seq = self._allocSeq }
   self._tracks[track] = rec
+  -- LV26: _tracks may already name a note that is only planned. _sounding names the note the engine last started.
+  if lastRecorded then rec.planned = true else rec.planned = false; self._sounding[track] = rec end
   if duration then
     afterFor(self, m, duration, function()
       if self._tracks[track] ~= rec then return end
@@ -1788,6 +1891,7 @@ function Project:allNotesOff()
   local rc = sendEvent(live(self), 0, lib.ALL_NOTES_OFF, 0, 0, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event (all notes off) failed (" .. rc .. ")" end
   self._tracks = {}
+  self._sounding = {}
   return true
 end
 --- Put every module into standby and clear its buffers (NOTECMD_CLEAN_SYNTHS): cuts reverb/echo tails dead.
@@ -1796,6 +1900,7 @@ function Project:silence()
   local rc = sendEvent(live(self), 0, lib.CLEAN_SYNTHS, 0, 0, 0, 0)
   if rc ~= 0 then return nil, "sv_send_event (clean synths) failed (" .. rc .. ")" end
   self._tracks = {}
+  self._sounding = {}
   return true
 end
 

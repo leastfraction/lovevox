@@ -1267,13 +1267,22 @@ local function applyBuses(self, data, reload, issues)
     if side then
       issue(issues, "ducks", "side-chain ducks can own a Compressor in the graph; restart to apply duck changes", "warn")
     else
-      for _, d in ipairs(self.packDucks or {}) do pcall(b.removeDuck, b, d) end
-      self.packDucks = {}
+      -- LV47: validate every new duck before touching the live ones. defineDuck is the full check,
+      -- so stage the candidates, then remove only the staged copies if any of them is rejected.
+      local staged, bad = {}, nil
       for i, d in ipairs(newList) do
         local ok, h = pcall(b.defineDuck, b, copy(d))
-        if ok then self.packDucks[#self.packDucks + 1] = h else applyError(issues, "ducks[" .. i .. "]", h) end
+        if ok then staged[#staged + 1] = h
+        else bad = { i, h }; break end
       end
-      self.appliedDucks = copy(data.ducks)
+      if bad then
+        for _, h in ipairs(staged) do pcall(b.removeDuck, b, h) end
+        applyError(issues, "ducks[" .. bad[1] .. "]", bad[2])
+      else
+        for _, d in ipairs(self.packDucks or {}) do pcall(b.removeDuck, b, d) end
+        self.packDucks = staged
+        self.appliedDucks = copy(data.ducks)
+      end
     end
   end
 end
@@ -1697,15 +1706,22 @@ function Pack:reload()
     local savedModHandles = self.modHandles
     local savedOwnedMacros = copy(self.ownedMacros or {})
     local savedAppliedMacros = copy(self.appliedMacros or {})
-    local savedBusStates, savedPackDucks, savedAppliedBuses, savedAppliedDucks
+    local savedBusStates, savedPackDucks, savedAppliedBuses, savedAppliedDucks, savedDuckEnabled
     if self.buses then
       savedBusStates = {}
       for _, name in ipairs(self.buses:getBusNames()) do
         local b = self.buses.buses[name]
-        savedBusStates[name] = { gain = b.gain, mute = b.mute, solo = b.solo, budget = b.budget, priority = b.priority }
+        savedBusStates[name] = { gain = b.gain, gainNow = b.gainNow, fade = b.fade, mute = b.mute, solo = b.solo, budget = b.budget, priority = b.priority }
       end
       savedPackDucks = {}
-      for i, d in ipairs(self.packDucks or {}) do savedPackDucks[i] = d end
+      savedDuckEnabled = {}
+      for i, d in ipairs(self.packDucks or {}) do
+        savedPackDucks[i] = d
+        savedDuckEnabled[d] = {
+          enabled = d.enabled, cur = d.cur, engaged = d.engaged, holdLeft = d.holdLeft,
+          pulses = d.pulses, holds = d.holds,
+        }
+      end
       savedAppliedBuses = copy(self.appliedBuses or {})
       savedAppliedDucks = copy(self.appliedDucks)
     end
@@ -1736,7 +1752,11 @@ function Pack:reload()
       if self.buses and savedBusStates then
         for name, st in pairs(savedBusStates) do
           if self.buses.buses[name] then
-            pcall(self.buses.setGain, self.buses, name, st.gain)
+            -- LV47: setGain cancels a fade in progress. Put the saved gain and fade back directly.
+            local live = self.buses.buses[name]
+            live.gain = st.gain
+            live.gainNow = st.gainNow
+            live.fade = st.fade
             pcall(self.buses.mute, self.buses, name, st.mute)
             pcall(self.buses.solo, self.buses, name, st.solo)
             local bud = st.budget; if bud == nil then bud = false end
@@ -1748,6 +1768,15 @@ function Pack:reload()
           local found = false
           for _, cur in ipairs(self.buses.ducks) do if cur == d then found = true; break end end
           if not found then self.buses.ducks[#self.buses.ducks + 1] = d end
+          local snap = savedDuckEnabled and savedDuckEnabled[d]
+          if snap then
+            d.enabled = snap.enabled
+            d.cur = snap.cur
+            d.engaged = snap.engaged
+            d.holdLeft = snap.holdLeft
+            d.pulses = snap.pulses
+            d.holds = snap.holds
+          end
         end
         self.packDucks = savedPackDucks
         self.appliedBuses = savedAppliedBuses
