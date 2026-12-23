@@ -9600,6 +9600,87 @@ function T.workbenchSmoke()
   check("the previous pack stays after a refused open", wb.pack == kept and wb.lastError ~= nil and #wb.lastError > 0)
   os.remove(broken)
 
+  -- v2.0 W3 + W5: editors, safe saving and the command log
+  section("Workbench source editor (workbench/source.lua)")
+  do
+    local S = require("workbench.source")
+    local src = love.filesystem.read("workbench/sample_pack.lua")
+    local doc = S.parse(src, "lua")
+    check("source: the sample pack parses", doc ~= nil)
+    local function loads(text)
+      local c = loadstring(text)
+      if not c then return false end
+      setfenv(c, {})
+      local ok, d = pcall(c)
+      return ok and d or false
+    end
+    S.set(doc, { "macros", "brightness", "value" }, 0.3)
+    local d = loads(doc.src)
+    check("source: set changes the value", d and d.macros.brightness.value == 0.3)
+    check("source: comments survive an edit", doc.src:find("radio speaks", 1, true) ~= nil)
+    S.set(doc, { "cues", "thunder", 2, "note" }, "E2")
+    S.insert(doc, { "cues", "thunder", 5 }, { element = "blip" })
+    S.swap(doc, { "cues", "thunder" }, 1, 2)
+    S.remove(doc, { "cues", "radio_burst", 2 })
+    S.rename(doc, { "snapshots", "full_pad" }, "loud_pad")
+    d = loads(doc.src)
+    check("source: insert, swap, remove and rename keep valid Lua", d ~= false)
+    if d then
+      check("source: a step was added", #d.cues.thunder == 5, #d.cues.thunder)
+      check("source: steps were swapped", d.cues.thunder[1].emit == "flash", d.cues.thunder[1].emit)
+      check("source: a step was removed", #d.cues.radio_burst == 4, #d.cues.radio_burst)
+      check("source: a snapshot was renamed", d.snapshots.loud_pad ~= nil and d.snapshots.full_pad == nil)
+      check("source: a field of a step was set", d.cues.thunder[1].note == "E2", d.cues.thunder[1].note)
+    end
+    local snap = { version = 1, modules = { Pad = { { index = 1, name = "Volume", type = "normal", v = 30, scaled = 0, min = 0, max = 256, offset = 0 } } } }
+    local text = S.luaValue(snap, "    ")
+    check("source: a captured controller is written on one line", text:find('{ index = 1,[^\n]*v = 30[^\n]* }', 1) ~= nil and not text:find(", }", 1, true), text)
+  end
+
+  section("Workbench editing and saving (W3 + W5)")
+  do
+    local dir = love.filesystem.getSaveDirectory()
+    local function rd(pth) local f = io.open(pth, "rb"); if not f then return nil end local t = f:read("*a"); f:close(); return t end
+    local function wr(pth, t) local f = io.open(pth, "wb"); f:write(t); f:close() end
+    local sample = love.filesystem.read("workbench/sample_pack.lua")
+    local pth = dir .. "/wb_edit_pack.lua"
+    for _, ext in ipairs({ "", ".bak", ".tmp", ".commands.log" }) do os.remove(pth .. ext) end
+    wr(pth, sample)
+    wr(dir .. "/wb_sample_copy.lua", sample)
+    wb = envLove.getWorkbench()
+    check("editing: a copy of the sample opens", wb.openPack(pth, false))
+    frame()
+    wb = envLove.getWorkbench()
+    check("editing: a fresh pack is not dirty", wb.dirty() == false)
+    check("editing: setting a macro value works", wb.setValue({ "macros", "brightness", "value" }, 0.3) and wb.data().macros.brightness.value == 0.3)
+    check("editing: the pack is dirty after an edit", wb.dirty() == true)
+    frame()
+    wb.undo()
+    check("editing: undo restores the value", wb.data().macros.brightness.value == 0.55 and wb.dirty() == false, wb.data().macros.brightness.value)
+    wb.redo()
+    check("editing: redo applies it again", wb.data().macros.brightness.value == 0.3)
+    check("editing: an invalid value is refused", wb.setValue({ "macros", "brightness", "value" }, "loud") == false and wb.data().macros.brightness.value == 0.3)
+    check("editing: the sample still saves comments", wb.source():find("radio speaks", 1, true) ~= nil)
+    check("editing: save writes the pack", wb.savePack() == true and wb.dirty() == false)
+    check("editing: the saved file has the new value", (rd(pth) or ""):find("value = 0.3", 1, true) ~= nil)
+    check("editing: one backup holds the previous file", rd(pth .. ".bak") == sample)
+    check("editing: no temporary file is left", rd(pth .. ".tmp") == nil)
+    local clog = rd(pth .. ".commands.log") or ""
+    check("editing: the command log is written beside the pack", clog:find("macros.brightness.value", 1, true) ~= nil and clog:find("undo", 1, true) ~= nil, clog)
+    wb.setValue({ "macros", "space", "value" }, 0.5)
+    local changed = rd(pth) .. "\n-- changed elsewhere\n"
+    wr(pth, changed)
+    check("editing: save refuses when the file changed on disk", wb.savePack() == false and rd(pth) == changed)
+    wr(pth, rd(pth .. ".bak") and sample or sample)
+
+    -- the bundled sample is read-only
+    wb.openPack(dir .. "/wb_sample_copy.lua", true)
+    wb = envLove.getWorkbench()
+    wb.setValue({ "macros", "tone", "value" }, 0.1)
+    check("editing: the bundled sample refuses to save", wb.savePack() == false and rd(dir .. "/wb_sample_copy.lua") == sample)
+    for _, ext in ipairs({ "", ".bak", ".commands.log" }) do os.remove(pth .. ext); os.remove(dir .. "/wb_sample_copy.lua" .. ext) end
+  end
+
   -- opening another pack by path
   if love.filesystem.getInfo("examples/pack_bench/pack.lua") then
     local okOther = wb.openPack("examples/pack_bench/pack.lua", false)
