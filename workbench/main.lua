@@ -247,6 +247,29 @@ local function elementModule(def)
   return nil
 end
 
+-- Pack data writes a scale as { root =, kind = }; the cue engine wants the scale object the pack builds from it.
+local musicMod = requireLib("sunvox.music")
+local function resolveScales(def)
+  local function one(s)
+    if type(s) == "table" and type(s.getNote) ~= "function" and s.root ~= nil then
+      local ok, sc = pcall(musicMod.newScale, s.root, s.kind)
+      if ok then return sc end
+    end
+    return s
+  end
+  def.scale = one(def.scale)
+  if type(def.variants) == "table" then
+    local vs = {}
+    for i, v in ipairs(def.variants) do
+      local vc = {}
+      for k, x in pairs(v) do vc[k] = x end
+      vc.scale = one(vc.scale)
+      vs[i] = vc
+    end
+    def.variants = vs
+  end
+end
+
 -- Play an element through the cue engine, so its voices, bus and variants behave as in the game.
 -- Audition-only overrides: note, velocity, duration, pitch bend, and jitter off unless Test jitter is on.
 local function auditionElement(name, opts)
@@ -258,6 +281,7 @@ local function auditionElement(name, opts)
   local copy = {}
   for k, v in pairs(def) do copy[k] = v end
   copy.chance, copy.cooldown = nil, nil
+  resolveScales(copy)
   if not audition.testJitter then
     copy.jitter = nil
     if type(copy.variants) == "table" then

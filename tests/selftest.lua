@@ -9519,6 +9519,24 @@ function T.workbenchSmoke()
   check("transport plays the song or graph without error", okRun, runErr)
   wb.proj:stop()
 
+  -- an element pitched by degree and a scale table, such as chime, auditions without error
+  do
+    wb = envLove.getWorkbench()
+    local before = {}
+    for i, e in ipairs(wb.log) do before[e] = true end
+    local okChime, chimeErr = pcall(wb.auditionElement, "chime")
+    listen(5)
+    wb = envLove.getWorkbench()
+    local bad, played = nil, false
+    for i = 1, #wb.log do
+      local e = wb.log[i]
+      if before[e] then break end
+      if e.kind == "bad" and tostring(e.line):find("audition", 1, true) then bad = e.line end
+      if e.kind == "audition" and tostring(e.line):find("chime", 1, true) then played = true end
+    end
+    check("auditioning chime, a degree and scale element, plays", okChime and played and bad == nil, bad or chimeErr)
+  end
+
   -- hovering a slider must not crash (a hover flag was once passed as a colour)
   do
     local L = wb.layout

@@ -4,6 +4,7 @@
 
 - Workbench (v2.0, W1 + W2): a new `workbench/` app, run with `love workbench`. It opens a pack by drag-and-drop, a command-line path, or its bundled `sample_pack.lua`, and browses the source, elements, cues and scenes. Elements can be auditioned with note, velocity, duration, bend, rapid-fire and test jitter, and the audition pad plays single notes. Cues can be fired, macros move live, scenes recall snapshots, and sources list their modules and pattern mutes. The bottom strip shows transport, the scope and spectrum, and the event log. Editing and saving come in later PRs.
 - Workbench fixes: hovering a slider no longer crashes, buttons such as the octave controls now respond when clicked, and the audition pad lets go of its key when the mouse is released.
+- Workbench fix: auditioning an element pitched by a degree and a scale, such as the sample pack's chime, no longer fails with "scale must be a sunvox.music scale".
 - Docs: the README is now an overview with the title screens of the four demo games, and the detailed function descriptions, example descriptions, controller and timing table, gotchas and test details moved to [GUIDE.md](GUIDE.md). The README keeps a short list of gotchas.
 
 ## 1.4.0
