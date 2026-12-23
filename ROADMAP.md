@@ -2,7 +2,7 @@
 
 The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83b328feca1/afa3b90e-75a6-4503-a627-667723d5d34c>.
 
-`sunvox.VERSION` is `1.3.0`.
+`sunvox.VERSION` is `1.4.0`.
 
 ## v1.2 Foundations (released)
 
@@ -32,7 +32,7 @@ The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83
 
 Where the code for these modules lives is described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## v1.4 (unreleased)
+## v1.4 (released as 1.4.0)
 
 - E1 Scope and signals
 - E2 Space model and zones
