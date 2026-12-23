@@ -775,11 +775,15 @@ function Adaptive:_cancelPendingKey()
   end
   self._pendingKeyHandle = nil
   self._pendingKey = nil
+  self._pendingKeyOwner = nil
+  self._pendingKeyBeat = nil
 end
 
 function Adaptive:_applyKey(parsed)
   self._pendingKey = nil
   self._pendingKeyHandle = nil
+  self._pendingKeyOwner = nil
+  self._pendingKeyBeat = nil
   if sameKey(self.key, parsed) then return false end
   local prev = cloneKey(self.key)
   self.key = parsed
@@ -809,6 +813,8 @@ function Adaptive:setKey(key, opts)
   local q = checkQuantize(opts.quantize, fn, "quantize", 3) or "immediate"
 
   self:_cancelPendingKey()
+  local owner = self._nextKeyOwner or "user"
+  self._nextKeyOwner = nil
 
   if sameKey(self.key, parsed) then
     local cur = cloneKey(self.key)
@@ -823,10 +829,12 @@ function Adaptive:setKey(key, opts)
 
   local gen = self._pendingKeyGen
   self._pendingKey = parsed
+  self._pendingKeyOwner = owner
   self._pendingKeyHandle = self.clock:quantize(q, function()
     if self._pendingKeyGen ~= gen then return end
     self:_applyKey(parsed)
   end)
+  self._pendingKeyBeat = self._pendingKeyHandle and self._pendingKeyHandle.beat or nil
   local cur = cloneKey(parsed)
   return cur
 end
@@ -835,6 +843,30 @@ end
 function Adaptive:getKey()
   local cur = cloneKey(self.key)
   return cur
+end
+
+--- am:getKeyAt(beat) -> keyInfo copy or nil.
+--- The key that will be in force at absolute beat `beat`, counting a key change already scheduled
+--- for a beat at or before it. getKey stays the key sounding now. Without a clock nothing is scheduled.
+function Adaptive:getKeyAt(beat)
+  local fn = "adaptive:getKeyAt"
+  if type(beat) ~= "number" or beat ~= beat or beat == math.huge or beat == -math.huge then
+    error(fn .. ": beat must be a finite number, got " .. tostring(beat), 2)
+  end
+  local k = self.key
+  if self._pendingKey and self._pendingKeyBeat and beat + 1e-9 >= self._pendingKeyBeat then
+    k = self._pendingKey
+  end
+  return cloneKey(k)
+end
+
+--- am:getScaleAt(beat, octave) -> sunvox.music Scale for the key at absolute beat, or nil if none.
+function Adaptive:getScaleAt(beat, octave)
+  local fn = "adaptive:getScaleAt"
+  local key = self:getKeyAt(beat)
+  if not key then return nil end
+  local oct = octave == nil and 4 or rangeArg(octave, fn, "octave", 0, 9, 3)
+  return self.music.newScale(key.root .. tostring(math.floor(oct)), key.scale)
 end
 
 --- am:getScale(octave) -> sunvox.music Scale for current key, or nil if no key is set.
@@ -856,6 +888,7 @@ function Adaptive:followRadio(radio, opts)
     self.radioOpts = nil
     self.radioClarity = 0
     self.radioStation = nil
+    if self._pendingKeyOwner == "radio" then self:_cancelPendingKey() end
     for _, lid in ipairs(self.layerOrder) do
       applyLayer(self, self.layers[lid], false)
     end
@@ -876,6 +909,9 @@ function Adaptive:followRadio(radio, opts)
     end
     fallback = parsed
   end
+  if self.radio ~= nil and self.radio ~= radio and self._pendingKeyOwner == "radio" then
+    self:_cancelPendingKey()
+  end
   self.radio = radio
   self.radioOpts = { keyThreshold = thresh, quantize = q, fallbackKey = fallback }
   return self
@@ -889,6 +925,7 @@ function Adaptive:followSpace(space, opts)
   if space == nil then
     self.space = nil
     self.spaceOpts = nil
+    if self._pendingKeyOwner == "space" then self:_cancelPendingKey() end
     return self
   end
   if not hasFn(space, "getAcoustics") then
@@ -897,6 +934,9 @@ function Adaptive:followSpace(space, opts)
   if opts == nil then opts = {} end
   checkKeys(opts, FOLLOW_SPACE_KEYS, fn, "opts", 3)
   local q = checkQuantize(opts.quantize, fn, "quantize", 3) or "immediate"
+  if self.space ~= nil and self.space ~= space and self._pendingKeyOwner == "space" then
+    self:_cancelPendingKey()
+  end
   self.space = space
   self.spaceOpts = { quantize = q }
   return self
@@ -920,33 +960,43 @@ function Adaptive:update(dt)
   self.time = self.time + dt
   self.updates = self.updates + 1
 
-  local radioLockedKey = false
+  -- LV33: choose one key per update. Priority: a clear station, then the room, then the
+  -- explicit fallback, then hold the current key.
+  local desired, quantize, owner = nil, nil, nil
   if self.radio then
     local st = self.radio:getState()
     local clarity = (type(st) == "table" and st.on and type(st.signal_clarity) == "number")
       and clamp(st.signal_clarity, 0, 1) or 0
     self.radioClarity = clarity
     self.radioStation = (type(st) == "table" and st.on) and st.station or nil
-
-    if type(st) == "table" and st.on and st.key ~= nil and clarity >= self.radioOpts.keyThreshold then
+    -- LV32: trust a station key only when the radio names that station as in band.
+    if type(st) == "table" and st.on and st.station ~= nil and st.key ~= nil
+        and clarity >= self.radioOpts.keyThreshold then
       local ok, parsed = pcall(adaptive.parseKey, st.key, self.music)
       if ok then
-        radioLockedKey = true
-        maybeSwitchKey(self, parsed, self.radioOpts.quantize)
+        desired, quantize, owner = parsed, self.radioOpts.quantize, "radio"
       end
-    elseif self.radioOpts.fallbackKey then
-      maybeSwitchKey(self, self.radioOpts.fallbackKey, self.radioOpts.quantize)
     end
   end
 
-  if self.space and not radioLockedKey then
+  if not desired and self.space then
     local ac = self.space:getAcoustics()
     if type(ac) == "table" and ac.key ~= nil then
       local ok, parsed = pcall(adaptive.parseKey, ac.key, self.music)
       if ok then
-        maybeSwitchKey(self, parsed, self.spaceOpts.quantize)
+        desired, quantize, owner = parsed, self.spaceOpts.quantize, "space"
       end
     end
+  end
+
+  if not desired and self.radio and self.radioOpts.fallbackKey then
+    desired, quantize, owner = self.radioOpts.fallbackKey, self.radioOpts.quantize, "radio"
+  end
+
+  if desired then
+    self._nextKeyOwner = owner
+    maybeSwitchKey(self, desired, quantize)
+    self._nextKeyOwner = nil
   end
 
   for _, lid in ipairs(self.layerOrder) do

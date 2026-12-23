@@ -613,9 +613,15 @@ end
 local CARRIED_KEYS = { gain = true, priority = true, enabled = true, targets = true, onUpdate = true,
   emitter = true, emitterId = true, data = true }
 
+local function markCarried(sp, id)
+  local e = sp.emitters and sp.emitters[id]
+  if e then e.carried = true end
+end
+
 local function syncCarried(rm, it)
   local sp = rm.space
   if not sp:hasEmitter(it.emitter) then return end
+  markCarried(sp, it.emitter)
   if rm.mode == "graph" then
     local loc = sp:getLocation()
     if loc ~= nil then
@@ -647,6 +653,7 @@ local function addCarriedEmitter(rm, base, spec, fn)
     espec.x, espec.y = l.x, l.y
   end
   local id = addSpaceEmitter(rm, base, espec, fn, 3)
+  markCarried(sp, id)
   return id
 end
 
@@ -770,6 +777,7 @@ function Roaming:addRadio(id, spec)
     smoothing = spec.smoothing == nil and 0.08 or rangeArg(spec.smoothing, fn, "smoothing", 0, nil, 3),
     keyThreshold = spec.keyThreshold == nil and 0.5 or rangeArg(spec.keyThreshold, fn, "keyThreshold", 0, 1, 3),
     clarity = 0, static = 0, reception = 0, tuningMatch = 0, primed = false, data = spec.data,
+    lockId = nil, lockClarity = 0,
   }, Radio)
   r.stations = readStations(spec.stations, bw, fn)
   if spec.station ~= nil then
@@ -867,9 +875,14 @@ end
 
 local function radioState(r)
   local s = r.matched
-  local clear = s ~= nil and r.clarity > r.keyThreshold
-  return { on = r.on, freq = r.freq, station = (s and r.tuningMatch > 0) and s.id or nil,
-    nearest = s and s.id or nil, key = clear and s.key or nil, reception = r.reception,
+  -- LV32: the key belongs to the station that is actually in band, and only once that station's own
+  -- lock clarity (reset when the in-band station changes) is above the threshold. The smoothed
+  -- signal_clarity can still carry the previous station's level for a moment.
+  local band = r.on and s ~= nil and r.tuningMatch > 0
+  local locked = band and r.lockId == s.id and (r.lockClarity or 0) > r.keyThreshold
+  return { on = r.on, freq = r.freq, station = band and s.id or nil,
+    nearest = s and s.id or nil, key = locked and s.key or nil, reception = r.reception,
+    keyClarity = r.lockClarity or 0,
     tuningMatch = r.tuningMatch, signal_clarity = r.clarity, static = r.static,
     target_clarity = r.targetClarity or 0 }
 end
@@ -894,6 +907,17 @@ local function updateRadio(rm, r, dt, first)
   local k = smoothK(r.smoothing, dt, first or not r.primed)
   r.clarity = r.clarity + (tc - r.clarity) * k
   if math.abs(tc - r.clarity) < 1e-6 then r.clarity = tc end
+  local bandId = (r.on and s and tm > 0) and s.id or nil
+  if bandId ~= r.lockId then
+    r.lockId = bandId
+    r.lockClarity = 0
+  end
+  if bandId ~= nil then
+    r.lockClarity = (r.lockClarity or 0) + (tc - (r.lockClarity or 0)) * k
+    if math.abs(tc - r.lockClarity) < 1e-6 then r.lockClarity = tc end
+  else
+    r.lockClarity = 0
+  end
   r.primed = true
   r.static = r.on and (1 - r.clarity) or 0
   if rm.macros then

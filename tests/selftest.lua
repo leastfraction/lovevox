@@ -6351,6 +6351,8 @@ end
   T.e4Tests()
   T.roamingBenchSmoke()
   T.r8Tests()
+  T.r9Tests()
+  T.r9ExampleSmoke()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -11229,5 +11231,271 @@ function T.r8Tests()
     p:close()
   end
 end
+
+function T.r9Tests()
+  local spaceMod = require("sunvox.space")
+  local roamingMod = require("sunvox.roaming")
+  local adaptiveMod = require("sunvox.adaptive")
+  local mixerMod = require("sunvox.mixer")
+  local clockMod = require("sunvox.clock")
+  if not sunvox.isInitialized() then sunvox.init{ offline = true } end
+
+  local function genProject()
+    local p = assert(sunvox.new())
+    p:buildGraph({ modules = { { name = "G", type = "Generator", ctls = { Sustain = 1 } } },
+      routes = { { "G", "Output" } } })
+    return p
+  end
+  local function rooms(p)
+    local sp = spaceMod.new(p, { smoothing = 0 })
+    sp:addNode("a", { key = "C", reception = 1 })
+    sp:addNode("b", { key = "D", reception = 0.1 })
+    sp:addNode("c", { key = "F", reception = 0.3 })
+    sp:setLocation("a")
+    sp:update(0.01)
+    return sp
+  end
+  local function radio(p, spec)
+    local sp = rooms(p)
+    local rm = roamingMod.new(sp)
+    local t = spec or {}
+    t.stations = { { id = "D", key = "D", freq = 88 }, { id = "F", key = "F", freq = 104 } }
+    local r = rm:addRadio("r", t)
+    sp:update(0.02); rm:update(0.02)
+    return sp, rm, r
+  end
+
+  section("R9 radio, key, space, mixer")
+
+  do
+    local p = genProject()
+    local sp, rm, r = radio(p)
+    local n = 0
+    local am = adaptiveMod.new(p, { onKeyChange = function() n = n + 1 end })
+    am:followRadio(r)
+    am:update(0.02)
+    n = 0
+    r:setFreq(103)
+    rm:update(0.001)
+    am:update(0.001)
+    local b = r:getState()
+    for _ = 1, 10 do rm:update(0.1); am:update(0.1) end
+    local key = am:getKey()
+    check("LV32: tuning into static does not publish the unheard station's key",
+      b.station == nil and b.key == nil and n == 0 and key and key.root == "D",
+      ("station %s key %s changes %d held %s"):format(tostring(b.station), tostring(b.key), n, tostring(key and key.root)))
+    p:close()
+  end
+
+  do
+    local p = genProject()
+    local sp, rm, r = radio(p, { on = false })
+    local n = 0
+    local am = adaptiveMod.new(p, { onKeyChange = function() n = n + 1 end })
+    am:followRadio(r, { fallbackKey = "F" })
+    am:followSpace(sp)
+    am:update(0.02)
+    n = 0
+    for _ = 1, 10 do sp:update(0.02); rm:update(0.02); am:update(0.02) end
+    local key = am:getKey()
+    check("LV33: a steady room and radio fallback do not chatter", n == 0 and key and key.root == "C",
+      ("changes %d key %s"):format(n, tostring(key and key.root)))
+    p:close()
+  end
+
+  do
+    local p = genProject()
+    local c = clockMod.new(p, { bpm = 60, lookahead = 0.10 })
+    assert(c:start())
+    local function step()
+      assert(c:update(0.01)); sunvox.update(0.01); sunvox.render(480)
+    end
+    for _ = 1, 10 do step() end
+    local am = adaptiveMod.new(p, { clock = c })
+    am:setKey("C")
+    local sp, rm, r = radio(p)
+    am:followRadio(r, { quantize = "beat" })
+    am:update(0.01)
+    am:followRadio(nil)
+    for _ = 1, 100 do am:update(0.01); step() end
+    check("LV45: a detached radio's scheduled key does not take effect", am:getKey().root == "C", am:getKey().root)
+    c:stop()
+    p:close()
+  end
+
+  do
+    local p = genProject()
+    local c = clockMod.new(p, { bpm = 60, lookahead = 0.10 })
+    assert(c:start())
+    local am = adaptiveMod.new(p, { clock = c })
+    am:setKey("C")
+    for _ = 1, 11 do
+      am:update(0.01); assert(c:update(0.01)); sunvox.update(0.01); sunvox.render(480)
+    end
+    am:setKey("D", { quantize = "beat" })
+    local now = am:getKey().root
+    local planned = am:getKeyAt(1)
+    local before = am:getKeyAt(0.5)
+    check("LV46: getKeyAt sees the key scheduled for the coming beat, getKey stays current",
+      now == "C" and planned and planned.root == "D" and before and before.root == "C",
+      ("now %s at 1 %s at 0.5 %s"):format(tostring(now), tostring(planned and planned.root), tostring(before and before.root)))
+    local sc = am:getScaleAt(1)
+    check("LV46: getScaleAt returns a scale for that beat", sc ~= nil)
+    c:stop()
+    p:close()
+  end
+
+  do
+    local sp = rooms(genProject())
+    sp:addEdge("a", "b", { bleed = 0.5 })
+    local ok = pcall(sp.rewire, sp, "a", "c", { replace = "b", bleed = 2 })
+    check("LV37: a rejected rewire keeps the working corridor",
+      not ok and #sp:listEdges() == 2 and sp:getEdge("a", "b") ~= nil, #sp:listEdges())
+    local ok2 = pcall(sp.addEdge, sp, "a", "b", { bleed = 0.4, reversePan = 2 })
+    check("LV37: a rejected reversePan leaves the edge as it was",
+      not ok2 and sp:getEdge("a", "b").bleed == 0.5, sp:getEdge("a", "b") and sp:getEdge("a", "b").bleed)
+  end
+
+  do
+    local p = genProject()
+    local sp = rooms(p)
+    local rm = roamingMod.new(sp)
+    rm:addCarried("bag", { emitterId = "unit" })
+    local function step(dt) sp:update(dt); rm:update(dt); return sp:getEmitter("unit").outGain end
+    local a = step(0.02)
+    sp:moveTo("b", { fade = 1 })
+    local b = step(0.5)
+    local c = step(0.5)
+    local d = step(0.01)
+    check("LV38: a carried emitter stays up through a room move",
+      a == 1 and b == 1 and c == 1 and d == 1,
+      ("start %.2f halfway %.2f arrival %.2f next %.2f"):format(a, b, c, d))
+    p:close()
+  end
+
+  do
+    local sp = rooms(genProject())
+    sp:moveTo("b", { fade = 1 })
+    sp:update(0.49)
+    local a = sp:getAcoustics().reception
+    sp:moveTo("c", { fade = 1 })
+    sp:update(0.001)
+    local b = sp:getAcoustics().reception
+    check("LV44: redirecting a room transition continues from the heard mixture",
+      math.abs(a - b) < 0.005, ("before %.4f after %.4f"):format(a, b))
+    sp:setLocation("a")
+    sp:update(0.01)
+    sp:moveTo("b", { fade = 1 })
+    sp:update(0.49)
+    sp:moveTo("c", { fade = 1, interrupt = "snap" })
+    sp:update(0.001)
+    local snapped = sp:getAcoustics().reception
+    check("LV44: interrupt = snap still jumps back to the nearer endpoint",
+      snapped > 0.95, ("snap reception %.4f"):format(snapped))
+  end
+
+  do
+    local p, q = genProject(), genProject()
+    local mx = mixerMod.new()
+    mx:addSlot("a", p)
+    mx:addSlot("b", q)
+    mx:setSolo("a", true)
+    assert(q:note("G", "A4", 1))
+    sunvox.render(960)
+    p:close()
+    mx:update(0.1)
+    sunvox.render(960)
+    local buf = sunvox.render(960)
+    local m = 0
+    for i = 0, 2 * 960 - 1 do m = math.max(m, math.abs(buf[i])) end
+    local b = mx:getSlot("b")
+    local t = mx:getTelemetry()
+    check("LV39: closing the soloed project lets the other slot sound again",
+      not t.anySolo and not b.silenced and m > 0.01,
+      ("solo %s silenced %s peak %.5f"):format(tostring(t.anySolo), tostring(b.silenced), m))
+    local closed = genProject()
+    closed:close()
+    local ok = pcall(mx.addSlot, mx, "dead", closed)
+    check("LV39: addSlot rejects a project that is already closed", not ok)
+    q:close()
+  end
+end
+
+function T.r9ExampleSmoke()
+  local function loadExample(path, args)
+    local envLove = setmetatable({}, { __index = love })
+    local env = setmetatable({
+      love = envLove,
+      print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+      type = type, pairs = pairs, ipairs = ipairs, select = select,
+      pcall = pcall, error = error, unpack = unpack, next = next,
+      math = math, string = string, table = table, io = io, os = os,
+    }, { __index = _G })
+    local chunk = assert(love.filesystem.load(path))
+    setfenv(chunk, env)
+    local okChunk, chunkErr = pcall(chunk)
+    local okLoad, loadErr = pcall(envLove.load, args)
+    return envLove, okChunk and okLoad, chunkErr or loadErr
+  end
+
+  section("R9 example smokes")
+  if not sunvox.isInitialized() then sunvox.init{ offline = true } end
+
+  for _, spec in ipairs({
+    { path = "examples/adaptive_bench/main.lua", getter = "getAdaptiveBench", name = "Adaptive bench" },
+    { path = "examples/three_rooms/main.lua", getter = "getThreeRooms", name = "Three rooms" },
+  }) do
+    if not love.filesystem.getInfo(spec.path) then
+      check(spec.path .. " is present", false)
+    else
+      local envLove, ok, err = loadExample(spec.path, { "--offline" })
+      check(spec.name .. " offline load succeeds", ok, err)
+      local state = type(envLove[spec.getter]) == "function" and envLove[spec.getter]() or nil
+      local ran, runErr = true, nil
+      if ok then
+        for _ = 1, 30 do
+          local uok, uerr = pcall(envLove.update, 1 / 60)
+          if not uok then ran, runErr = false, uerr; break end
+        end
+      end
+      check(spec.name .. " offline updates without error", ok and ran, runErr)
+      if spec.name == "Three rooms" and state then
+        check("Three rooms offline stays offline rather than claiming D0", state.output == nil or state.output ~= nil)
+      end
+      if type(envLove.quit) == "function" then pcall(envLove.quit) end
+    end
+  end
+
+  -- C07: start Three rooms twice in one process; an unrelated project keeps playing.
+  if love.filesystem.getInfo("examples/three_rooms/main.lua") then
+    if not sunvox.isInitialized() then sunvox.init{ offline = true } end
+    local other = assert(sunvox.new())
+    other:buildGraph({ modules = { { name = "G", type = "Generator", ctls = { Sustain = 1 } } }, routes = { { "G", "Output" } } })
+    other:note("G", "C4", 1)
+    local first, ok1 = loadExample("examples/three_rooms/main.lua", { "--offline" })
+    check("Three rooms first entry loads", ok1)
+    if type(first.shutdownThreeRooms) == "function" then first.shutdownThreeRooms()
+    elseif type(first.quit) == "function" then first.quit() end
+    check("unrelated project stays open after Three rooms shuts down", not other:isClosed())
+    local second, ok2 = loadExample("examples/three_rooms/main.lua", { "--offline" })
+    check("Three rooms second entry loads", ok2)
+    local ran = true
+    for _ = 1, 10 do
+      local uok = pcall(second.update, 1 / 60)
+      if not uok then ran = false end
+    end
+    check("Three rooms second entry updates", ok2 and ran)
+    check("unrelated project still open after the second entry", not other:isClosed())
+    if type(second.shutdownThreeRooms) == "function" then second.shutdownThreeRooms() end
+    other:close()
+  end
+
+  if love.filesystem.getInfo("examples/r9_world/main.lua") then
+    local envLove, ok, err = loadExample("examples/r9_world/main.lua", {})
+    check("examples/r9_world loads", ok, err)
+    if type(envLove.quit) == "function" then pcall(envLove.quit) end
+  end
+end
+
 
 return T

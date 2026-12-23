@@ -94,8 +94,18 @@ local function gainToDb(g) return g > 0 and 20 * math.log(g) / math.log(10) or -
 -- ---------------------------------------------------------------------------------------------------------
 -- Applying levels
 -- ---------------------------------------------------------------------------------------------------------
+local function refreshClosed(mx)
+  for _, id in ipairs(mx.order) do
+    local s = mx.slots[id]
+    if not projOpen(s.proj) then s.closed = true end
+  end
+end
+
 local function anySolo(mx)
-  for _, id in ipairs(mx.order) do if mx.slots[id].solo then return true end end
+  for _, id in ipairs(mx.order) do
+    local s = mx.slots[id]
+    if s.solo and not s.closed then return true end
+  end
   return false
 end
 
@@ -121,6 +131,7 @@ local function applySlot(mx, s, solo)
 end
 
 local function applyAll(mx)
+  refreshClosed(mx)
   local solo = anySolo(mx)
   mx.anySolo = solo
   for _, id in ipairs(mx.order) do applySlot(mx, mx.slots[id], solo) end
@@ -167,6 +178,7 @@ function Mixer:addSlot(id, proj, opts)
   idArg(id, "slot id", fn, 3)
   if self.slots[id] then error(fn .. ": slot " .. show(id) .. " already exists", 2) end
   if not isProj(proj) then error(fn .. ": proj must be a sunvox Project, got " .. show(proj), 2) end
+  if not projOpen(proj) then error(fn .. ": project is closed", 2) end
   for _, other in ipairs(self.order) do
     if self.slots[other].proj == proj then
       error(fn .. ": this project is already slot " .. show(other), 2)

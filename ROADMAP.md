@@ -31,3 +31,15 @@ The live roadmap is <https://cursor.com/canvas/store-f5f9aecd-aae3-400b-b9fd-d83
 - Demo games: `examples/upbeat/`, `examples/phasewing/` and `examples/bellhop/` join `examples/Skipjack src/`
 
 Where the code for these modules lives is described in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## v1.4 (unreleased)
+
+- E1 Scope and signals
+- E2 Space model and zones
+- E3 Emitters
+- E4 Voice manager, roaming and radio
+- E5 Adaptive music
+- E6 Swaps and bounded mutation
+- E7 Slot mixer
+- P3 proof of concept: `examples/three_rooms/`
+- Review repairs: R7 core reliability, R8 voices and controller semantics, R9 radio/key, space, mixer, docs and CI
