@@ -882,6 +882,7 @@ function love.draw()
   drawBottom()
   if ov then ov:draw() end
   sunvox.drawCredit(L.w - 150, L.h - 16)
+  W.endFrame()
   input.pressed, input.released, input.wheel, input.typed = false, false, 0, ""
   input.keys = {}
 end

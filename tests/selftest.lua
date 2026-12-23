@@ -9519,6 +9519,58 @@ function T.workbenchSmoke()
   check("transport plays the song or graph without error", okRun, runErr)
   wb.proj:stop()
 
+  -- hovering a slider must not crash (a hover flag was once passed as a colour)
+  do
+    local L = wb.layout
+    local ry = L.bodyY + 70
+    local sx = L.centerX + 20 + 2
+    local sy = ry + 8 + 24
+    love.mouse.setPosition(sx + 20, sy + 6)
+    local okHover, hoverErr = pcall(frame)
+    check("hovering an audition slider draws without error", okHover and okRun, hoverErr or runErr)
+  end
+
+  -- a button acts on release: press the octave + button, then release it
+  do
+    wb = envLove.getWorkbench()
+    if wb.selection().kind ~= "element" then
+      click(6 + 4 + (wb.layout.leftW - 8) * 0.75, wb.layout.bodyY + 24 + 12)
+      click(wb.browser().x + 30, wb.browser().y + 12)
+    end
+    local before = wb.audition.octave
+    local L = wb.layout
+    local kw = math.floor(L.w * 0.34)
+    local bx, by = 6 + kw - 32 + 12, L.bottomY + 4 + 10
+    love.mouse.setPosition(bx, by)
+    envLove.mousepressed(bx, by, 1); frame()
+    envLove.mousereleased(bx, by, 1); frame()
+    wb = envLove.getWorkbench()
+    local after = wb.audition.octave
+    check("releasing a button click applies it", after == math.min(8, before + 1), before .. " -> " .. after)
+    if after ~= before then
+      love.mouse.setPosition(6 + kw - 110 + 12, by)
+      envLove.mousepressed(6 + kw - 110 + 12, by, 1); frame()
+      envLove.mousereleased(6 + kw - 110 + 12, by, 1); frame()
+    end
+    wb = envLove.getWorkbench()
+  end
+
+  -- the audition pad lets go of its key on release, so later clicks elsewhere do not light it
+  do
+    local L = wb.layout
+    local kw = math.floor(L.w * 0.34)
+    local kx, ky = 6 + 8 + 10, L.bottomY + 30 + 40
+    love.mouse.setPosition(kx, ky)
+    envLove.mousepressed(kx, ky, 1); frame()
+    wb = envLove.getWorkbench()
+    check("pressing the audition pad holds a key", wb.heldKey() ~= nil, wb.heldKey())
+    envLove.mousereleased(kx, ky, 1); frame()
+    wb = envLove.getWorkbench()
+    check("releasing the audition pad lets the key go", wb.heldKey() == nil, wb.heldKey())
+    love.mouse.setPosition(L.w - 40, 20)
+    frame()
+  end
+
   -- opening a broken pack keeps the previous one
   local broken = love.filesystem.getSaveDirectory() .. "/broken_pack.lua"
   local f = io.open(broken, "w")

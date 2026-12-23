@@ -38,6 +38,10 @@ function W.beginFrame(input)
   st.wheel = input.wheel or 0
   st.typed = input.typed or ""
   st.keys = input.keys or {}
+end
+
+--- Call after drawing. A release clears the active widget only once every widget has seen it.
+function W.endFrame()
   if st.released then st.active = nil end
 end
 
@@ -211,7 +215,7 @@ function W.slider(id, x, y, w, h, value)
   W.rect(x, cy - 2, w, 4, W.theme.line, 2)
   W.rect(x, cy - 2, w * value, 4, W.theme.accent, 2)
   local kx = x + w * value
-  set(hov or st.active == id and W.theme.text or W.theme.text)
+  set(W.theme.text)
   love.graphics.circle("fill", kx, cy, 6)
   set(W.theme.accent)
   love.graphics.circle("fill", kx, cy, 4)
@@ -291,7 +295,7 @@ function W.keyboard(id, x, y, w, h, white, black, heldNote)
   end
   for _, k in ipairs(white) do
     local kx = x + (k.index - 1) * ww
-    local on = heldNote == k.note and st.down
+    local on = heldNote == k.note and st.down and st.active == id
     W.rect(kx + 1, y, ww - 2, h, on and W.theme.accent or { 0.86, 0.85, 0.82 }, 2)
     if (k.note - 1) % 12 == 0 then
       W.text(W.noteName and W.noteName(k.note) or "", kx, y + h - 18, { 0.3, 0.3, 0.3 }, 11, ww, "center")
@@ -299,7 +303,7 @@ function W.keyboard(id, x, y, w, h, white, black, heldNote)
   end
   for _, b in ipairs(black) do
     local bx = x + b.after * ww - bw / 2
-    local on = heldNote == b.note and st.down
+    local on = heldNote == b.note and st.down and st.active == id
     W.rect(bx, y, bw, bh, on and W.theme.accent or { 0.08, 0.08, 0.09 }, 2)
   end
   local released = st.released and st.active == id
