@@ -1,6 +1,6 @@
 <img width="621" height="574" alt="Neon Pixel Lovevox Badge_export" src="https://github.com/user-attachments/assets/632cb595-6b3e-425f-ae57-088284c5a945" />
 
-A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current version is **1.3.0** (`sunvox.VERSION`), which adds the v1.3 design layer (D0–D5, P2) and the reliability passes (R5, R6). lovevox is an independent project for LÖVE 11.5.
+A Lua library of SunVox bindings for LÖVE 11.5 (LuaJIT FFI). The core bindings live in `sunvox.lua`, with optional helper modules under `sunvox/`. The current version is **1.4.0** (`sunvox.VERSION`), which adds the v1.4 modules (E1–E7, P3) and the review repairs (R7, R8, R9). lovevox is an independent project for LÖVE 11.5.
 
 `sunvox.lua` binds the official **SunVox Library 2.1.4d** (all 96 `sv_*` functions) and adds a small, game-oriented
 layer on top: projects as objects, modules and controllers **by name**, notes with automatic track allocation,

@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
+
+- `sunvox.VERSION` is now `1.4.0`.
+- Demo game: Aurelia, attached to the v1.4.0 release. It was made before the R7–R9 reliability repairs and vendors its own copy of the library from before those repairs.
+- Deferred: LV51.
 
 - v1.4 review fixes, R9 radio/key, space, mixer, docs and CI:
   - Radio (LV32): a station supplies a key only while the radio is on, the tuning is inside that station's band, and the settled clarity belongs to that station. Tuning into static no longer publishes the unheard station's key.
