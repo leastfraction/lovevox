@@ -4566,6 +4566,7 @@ function T.run(ctx)
   T.dataPackSmoke()
   T.d5Tests()
   T.packBenchSmoke()
+  T.workbenchSmoke()
   T.skipjackSmoke()
 -- v1.4 E1: sunvox/signals.lua and the overlay signals section, in their own function.
 function T.e1Tests()
@@ -9362,6 +9363,260 @@ function T.packBenchSmoke()
   for _, pr in ipairs(created) do pcall(function() pr:silence(); pr:close() end) end
   sunvox.new = origNew
   sunvox.setAudioTimeSource(nil)
+  collectgarbage(); collectgarbage()
+end
+
+-- v2.0 W1 + W2: workbench shell, palette and audition, in their own function.
+function T.workbenchSmoke()
+  section("Workbench model (workbench/model.lua)")
+  local model = require("workbench.model")
+  model.noteNumber = sunvox.noteNumber
+  local data = {
+    graph = {},
+    elements = { step = { module = "Step", note = "C3" }, chime = { module = "Bell" }, blip = { module = "Blip" } },
+    cues = { footstep = { { element = "step" } }, mood = { quant = "bar", steps = { { macro = "x", to = 1 }, { emit = "m" } } } },
+    snapshots = { calm = {}, storm = {} },
+  }
+  local info = { graph = true, modules = 3 }
+  local function names(rows) local t = {} for _, r in ipairs(rows) do t[#t + 1] = r.name end return table.concat(t, ",") end
+  check("browser lists the code graph as the one source", names(model.browser(data, info, "sources")) == "graph")
+  check("browser lists a project file as the source", names(model.browser({ project = "song.sunvox" }, { project = "song.sunvox" }, "sources")) == "song.sunvox")
+  check("browser lists elements sorted", names(model.browser(data, info, "elements")) == "blip,chime,step")
+  check("browser search is case-insensitive", names(model.browser(data, info, "elements", "ST")) == "step")
+  check("browser search with no match is empty", #model.browser(data, info, "cues", "zzz") == 0)
+  check("browser lists cues and scenes", names(model.browser(data, info, "cues")) == "footstep,mood" and names(model.browser(data, info, "scenes")) == "calm,storm")
+  check("cue steps read both cue forms", #model.cueSteps(data.cues.footstep) == 1 and #model.cueSteps(data.cues.mood) == 2)
+  check("cue step description", model.describeStep({ element = "step", at = 0.18 }) == "element step @0.18s", model.describeStep({ element = "step", at = 0.18 }))
+  local a = model.newAudition({ note = "C6", vel = 0.6, duration = 0.08 })
+  check("audition starts from the element's note, velocity and duration", sunvox.noteName(a.note) == "C6" and a.vel == 0.6 and a.duration == 0.08,
+    sunvox.noteName(a.note) .. " " .. a.vel .. " " .. a.duration)
+  model.setAudition(a, "vel", 4); model.setAudition(a, "bend", -30); model.setAudition(a, "duration", 0)
+  check("audition parameters are clamped", a.vel == 1 and a.bend == -12 and a.duration == 0.02, a.vel .. " " .. a.bend .. " " .. a.duration)
+  check("unknown audition parameter is refused", model.setAudition(a, "colour", 1) == nil)
+  local white, black = model.keyboard(1 + 4 * 12, 2)
+  check("keyboard has 15 white and 10 black keys over two octaves", #white == 15 and #black == 10, #white .. "/" .. #black)
+  check("keyboard starts on C4", sunvox.noteName(white[1].note) == "C4", sunvox.noteName(white[1].note))
+  local quiet = model.spectrum(nil, 0, 8)
+  check("spectrum of silence is zero", #quiet == 8 and quiet[1] == 0)
+
+  section("Workbench smoke (workbench/main.lua, offline)")
+  local path = "workbench/main.lua"
+  if not love.filesystem.getInfo(path) then check("workbench/main.lua is present", false); return end
+  local envLove = setmetatable({}, { __index = love })
+  local env = setmetatable({
+    love = envLove,
+    print = print, assert = assert, tostring = tostring, tonumber = tonumber,
+    type = type, pairs = pairs, ipairs = ipairs, select = select,
+    pcall = pcall, error = error, unpack = unpack, next = next,
+    math = math, string = string, table = table, io = io, os = os,
+  }, { __index = _G })
+  local chunk = assert(love.filesystem.load(path))
+  setfenv(chunk, env)
+  local okChunk, chunkErr = pcall(chunk)
+  local okLoad, loadErr = pcall(envLove.load, { "--offline" })
+  check("Workbench love.load succeeds offline", okChunk and okLoad, chunkErr or loadErr)
+  local wb = type(envLove.getWorkbench) == "function" and envLove.getWorkbench() or nil
+  check("Workbench opens its bundled sample pack", wb ~= nil and wb.pack ~= nil and wb.sample == true,
+    wb and tostring(wb.path) or "no state")
+  if not (okLoad and wb and wb.pack) then
+    if type(envLove.quit) == "function" then pcall(envLove.quit) end
+    return
+  end
+  local okRun, runErr = true, nil
+  local function listen(n)
+    for _ = 1, n do
+      local ok, e = pcall(envLove.update, 1 / 60)
+      if not ok then okRun, runErr = false, e; return end
+    end
+  end
+  local function frame()
+    local ok, e = pcall(envLove.draw)
+    if not ok then okRun, runErr = false, e end
+  end
+  local function click(x, y)
+    love.mouse.setPosition(x, y)
+    local ok, e = pcall(function()
+      envLove.mousepressed(x, y, 1)
+      frame()
+      envLove.mousereleased(x, y, 1)
+      frame()
+    end)
+    if not ok then okRun, runErr = false, e end
+  end
+  local function drag(x1, y1, x2, y2)
+    love.mouse.setPosition(x1, y1)
+    envLove.mousepressed(x1, y1, 1); frame()
+    love.mouse.setPosition(x2, y2)
+    envLove.mousemoved(x2, y2)
+    frame()
+    envLove.mousereleased(x2, y2, 1); frame()
+  end
+  listen(10); frame()
+  check("Workbench draws its first frame", okRun, runErr)
+  local pk = wb.pack
+  check("sample pack is the workbench sample", pk:getMeta().name == "Workbench sample", pk:getMeta().name)
+  local sel = wb.selection()
+  check("first element is selected at start", sel and sel.kind == "element" and sel.name == "blip", sel and sel.name)
+  check("audition note starts at the element's note C6", sunvox.noteName(wb.audition.note) == "C6", sunvox.noteName(wb.audition.note))
+
+  -- audition
+  local heard0 = #wb.log
+  wb.auditionElement("blip")
+  listen(5)
+  local heard = false
+  for i = 1, #wb.log - heard0 do if wb.log[i].kind == "audition" then heard = true end end
+  check("auditioning an element logs it", heard)
+  local names = {}
+  for _, c in ipairs(pk.cues:getCueNames()) do names[#names + 1] = c end
+  local listed = false
+  for _, r in ipairs(model.browser(pk:getData(), nil, "cues")) do if r.name == "__workbench_audition" then listed = true end end
+  check("the hidden audition cue is not listed in the browser", not listed, table.concat(names, ","))
+
+  -- layout: click the Cues tab (second row, left half of the browser)
+  local L = wb.layout
+  click(6 + 4 + (L.leftW - 8) * 0.25, L.bodyY + 48 + 12)
+  frame()
+  check("clicking the Cues tab switches the browser", wb.tab() == "cues", wb.tab())
+  local b = wb.browser()
+  click(b.x + 30, b.y + 12)
+  frame()
+  sel = wb.selection()
+  check("clicking a cue row selects that cue", sel and sel.kind == "cue", sel and (sel.kind .. " " .. sel.name))
+  if sel and sel.kind == "cue" then
+    local before = #pk.cues:getLog()
+    wb.fireCue(sel.name)
+    listen(10)
+    check("firing the selected cue logs a fire", #pk.cues:getLog() > before)
+  end
+
+  -- macros move live
+  local t0 = pk.macros:getTarget("brightness")
+  pk.macros:set("brightness", t0 < 0.5 and 0.9 or 0.1)
+  listen(30)
+  check("a macro moves when set", pk.macros:getTarget("brightness") ~= t0)
+
+  -- scenes
+  click(6 + 4 + (L.leftW - 8) * 0.75, L.bodyY + 48 + 12)
+  frame()
+  check("clicking the Scenes tab switches the browser", wb.tab() == "scenes", wb.tab())
+  click(b.x + 30, b.y + 12)
+  frame()
+  sel = wb.selection()
+  check("clicking a scene row selects that scene", sel and sel.kind == "scene", sel and (sel.kind .. " " .. sel.name))
+
+  -- sources
+  click(6 + 4 + (L.leftW - 8) * 0.25, L.bodyY + 24 + 12)
+  frame()
+  check("clicking the Sources tab switches the browser", wb.tab() == "sources", wb.tab())
+  click(b.x + 30, b.y + 12)
+  frame()
+  sel = wb.selection()
+  check("clicking the source row selects the graph", sel and sel.kind == "source", sel and (sel.kind .. " " .. sel.name))
+
+  -- transport
+  wb.proj:playFromBeginning()
+  listen(10)
+  check("transport plays the song or graph without error", okRun, runErr)
+  wb.proj:stop()
+
+  -- an element pitched by degree and a scale table, such as chime, auditions without error
+  do
+    wb = envLove.getWorkbench()
+    local before = {}
+    for i, e in ipairs(wb.log) do before[e] = true end
+    local okChime, chimeErr = pcall(wb.auditionElement, "chime")
+    listen(5)
+    wb = envLove.getWorkbench()
+    local bad, played = nil, false
+    for i = 1, #wb.log do
+      local e = wb.log[i]
+      if before[e] then break end
+      if e.kind == "bad" and tostring(e.line):find("audition", 1, true) then bad = e.line end
+      if e.kind == "audition" and tostring(e.line):find("chime", 1, true) then played = true end
+    end
+    check("auditioning chime, a degree and scale element, plays", okChime and played and bad == nil, bad or chimeErr)
+  end
+
+  -- hovering a slider must not crash (a hover flag was once passed as a colour)
+  do
+    local L = wb.layout
+    local ry = L.bodyY + 70
+    local sx = L.centerX + 20 + 2
+    local sy = ry + 8 + 24
+    love.mouse.setPosition(sx + 20, sy + 6)
+    local okHover, hoverErr = pcall(frame)
+    check("hovering an audition slider draws without error", okHover and okRun, hoverErr or runErr)
+  end
+
+  -- a button acts on release: press the octave + button, then release it
+  do
+    wb = envLove.getWorkbench()
+    if wb.selection().kind ~= "element" then
+      click(6 + 4 + (wb.layout.leftW - 8) * 0.75, wb.layout.bodyY + 24 + 12)
+      click(wb.browser().x + 30, wb.browser().y + 12)
+    end
+    local before = wb.audition.octave
+    local L = wb.layout
+    local kw = math.floor(L.w * 0.34)
+    local bx, by = 6 + kw - 32 + 12, L.bottomY + 4 + 10
+    love.mouse.setPosition(bx, by)
+    envLove.mousepressed(bx, by, 1); frame()
+    envLove.mousereleased(bx, by, 1); frame()
+    wb = envLove.getWorkbench()
+    local after = wb.audition.octave
+    check("releasing a button click applies it", after == math.min(8, before + 1), before .. " -> " .. after)
+    if after ~= before then
+      love.mouse.setPosition(6 + kw - 110 + 12, by)
+      envLove.mousepressed(6 + kw - 110 + 12, by, 1); frame()
+      envLove.mousereleased(6 + kw - 110 + 12, by, 1); frame()
+    end
+    wb = envLove.getWorkbench()
+  end
+
+  -- the audition pad lets go of its key on release, so later clicks elsewhere do not light it
+  do
+    local L = wb.layout
+    local kw = math.floor(L.w * 0.34)
+    local kx, ky = 6 + 8 + 10, L.bottomY + 30 + 40
+    love.mouse.setPosition(kx, ky)
+    envLove.mousepressed(kx, ky, 1); frame()
+    wb = envLove.getWorkbench()
+    check("pressing the audition pad holds a key", wb.heldKey() ~= nil, wb.heldKey())
+    envLove.mousereleased(kx, ky, 1); frame()
+    wb = envLove.getWorkbench()
+    check("releasing the audition pad lets the key go", wb.heldKey() == nil, wb.heldKey())
+    love.mouse.setPosition(L.w - 40, 20)
+    frame()
+  end
+
+  -- opening a broken pack keeps the previous one
+  local broken = love.filesystem.getSaveDirectory() .. "/broken_pack.lua"
+  local f = io.open(broken, "w")
+  if f then f:write("return { version = 1, elements = { x = { module = 'Nope' } } }\n"); f:close() end
+  local kept = wb.pack
+  local okOpen = wb.openPack(broken, false)
+  check("a broken pack is refused", okOpen == false)
+  wb = envLove.getWorkbench()   -- lastError is read fresh
+  check("the previous pack stays after a refused open", wb.pack == kept and wb.lastError ~= nil and #wb.lastError > 0)
+  os.remove(broken)
+
+  -- opening another pack by path
+  if love.filesystem.getInfo("examples/pack_bench/pack.lua") then
+    local okOther = wb.openPack("examples/pack_bench/pack.lua", false)
+    wb = envLove.getWorkbench()
+    check("opening another pack by path works", okOther and wb.pack ~= nil and wb.pack:getMeta().name == "Pack bench",
+      wb.pack and wb.pack:getMeta().name)
+  end
+
+  -- resize keeps drawing
+  local okResize = pcall(function()
+    if envLove.resize then envLove.resize(1600, 900) end
+    frame()
+  end)
+  check("Workbench draws after a resize", okResize and okRun, runErr)
+  check("Workbench ran without error", okRun, runErr)
+  if wb.clock then pcall(wb.clock.stop, wb.clock) end
+  pcall(envLove.quit)
   collectgarbage(); collectgarbage()
 end
 

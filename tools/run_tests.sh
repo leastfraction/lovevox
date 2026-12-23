@@ -27,7 +27,7 @@ cp "$OUT/results.txt" "$OUT/results_folder.txt" 2>/dev/null; [ "$s" -eq 0 ] || f
 
 echo; echo "== (2) zipped .love: the binary must be copied into an isolated save directory first"
 SAVE=$TMP_XDG/love/lovevox
-(cd "$ROOT" && python3 -m zipfile -c "$T_ZIP/game.love" main.lua conf.lua sunvox.lua sunvox assets libs tests examples)
+(cd "$ROOT" && python3 -m zipfile -c "$T_ZIP/game.love" main.lua conf.lua sunvox.lua sunvox assets libs tests examples workbench)
 XDG_DATA_HOME=$TMP_XDG SUNVOX_EXPECT_COPY=1 SUNVOX_TEST_OUT=$OUT run "$LOVE" "$T_ZIP/game.love" --test 2>&1 | filter | tee "$OUT/test_log_zip.txt" | grep -E "FAIL|checks,|Error|error:|zipped" ; s=${PIPESTATUS[0]}
 cp "$OUT/results.txt" "$OUT/results_zip.txt" 2>/dev/null; [ "$s" -eq 0 ] || fail=1
 echo "copied binary: $(ls -la "$SAVE"/sunvox_lib/*/ 2>/dev/null | grep sunvox.so)"
