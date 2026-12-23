@@ -107,7 +107,7 @@ A passing run prints `ALL TESTS PASSED` and exits 0. It runs (1) the game folder
 
 The Fail Better proof of concept has its own runner, and its README reports 59/59 autoplay checks. That suite is not part of this repository.
 
-**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 815 checks green, and document new API in the README.
+**Every item ships with tests** (a new `section(...)` in `tests/selftest.lua`, or a new test file that the runner calls) **and a small example** (under `examples/`, or a few lines in the README). Keep the existing 815 checks green, and document new API in [GUIDE.md](GUIDE.md), and add a line for a new module to the README's module list.
 
 ## 6. Workflow
 

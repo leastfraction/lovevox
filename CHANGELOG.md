@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: the README is now an overview with the title screens of the four demo games, and the detailed function descriptions, example descriptions, controller and timing table, gotchas and test details moved to [GUIDE.md](GUIDE.md). The README keeps a short list of gotchas.
+
 ## 1.4.0
 
 - `sunvox.VERSION` is now `1.4.0`.
