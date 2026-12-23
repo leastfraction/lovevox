@@ -155,15 +155,31 @@ local function resolveValueTarget(rm, t, what, fn)
   end
   local lo = t.min ~= nil and finiteArg(t.min, fn, what .. " min", 4) or (t.scaled == "norm" and 0 or info.min)
   local hi = t.max ~= nil and finiteArg(t.max, fn, what .. " max", 4) or (t.scaled == "norm" and 1 or info.max)
-  return { module = m, ctl = info.index, lo = lo, hi = hi, cmin = info.min, cmax = info.max, written = nil }
+  return { module = m, ctl = info.index, lo = lo, hi = hi, cmin = info.min, cmax = info.max,
+    scaled = t.scaled, written = nil }
 end
 
+local WRITE_RETRY_CAP = 8
+
 local function writeValueTarget(rm, t, x)
-  local v = math.floor(t.lo + (t.hi - t.lo) * clamp(x, 0, 1) + 0.5)
+  local raw = t.lo + (t.hi - t.lo) * clamp(x, 0, 1)
+  local v
+  if t.scaled == "norm" then
+    -- LV34: lo/hi are in the normalized domain; convert once, after interpolating.
+    v = math.floor(t.cmin + clamp(raw, 0, 1) * (t.cmax - t.cmin) + 0.5)
+  else
+    v = math.floor(raw + 0.5)
+  end
   v = clamp(v, math.min(t.cmin, t.cmax), math.max(t.cmin, t.cmax))
-  if t.written == v then return end
-  t.written = v
-  rm.proj:setBase(t.module, t.ctl, v, { scaled = 0 })
+  if t.written == v and not t.dirty then return end
+  local ok = rm.proj:setBase(t.module, t.ctl, v, { scaled = 0 })
+  if ok == nil then
+    t.dirty = true
+    t.tries = (t.tries or 0) + 1
+    if t.tries >= WRITE_RETRY_CAP then t.dirty = nil; t.giveUp = v end
+    return
+  end
+  t.written, t.dirty, t.tries = v, nil, 0
 end
 
 local function macroArg(rm, v, what, fn, level)

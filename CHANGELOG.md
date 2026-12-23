@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- v1.4 review fixes, R8 voices and controller semantics:
+  - Voices (LV28): a release retires a voice only after its note-off is accepted. A refused manual `release` returns `nil, err` and keeps the handle and slot. A refused timed or bulk release keeps the voice and retries on later updates, up to 8 times. A steal whose victim cannot be released plays nothing.
+  - Voices (LV29): a slot stays reserved while a steal or release is in progress. A play nested in `onSteal` or `onRelease` takes another free slot and fails with `nil, "voice budget full"` if none is free. Callbacks run after the slot state is settled, and a callback error is reported after the bookkeeping is consistent.
+  - Voices (LV30): handles are bound to the note occurrence they started. After `allNotesOff`, `silence`, `close`, or an accepted replacement on the same track, the handle is stale and does not send a note-off that could cut the replacement.
+  - Voices (LV31): a controller name passed to `voice:ctl` is refused with `nil, err` and sends nothing, because a controller event on a track changes the module for every note on it. A raw 0xCCEE number remains available. Use `proj:ctl` for a module-wide change.
+  - Controllers (LV34): roaming clarity and static targets keep `scaled = "norm"`, interpolate in that domain, and convert to real units once.
+  - Controllers (LV35): adaptive, mutate, space and roaming remember a controller value only after the write is accepted, and retry a refused write on later updates, including after a swap has finished, up to 8 times.
+  - Space (LV36): replacing an emitter target clears the cached write, so the new destination gets its first write even when the value is unchanged.
+  - Controllers (LV42): ranges are compiled in the declared unit. A dB gain treats 0 as silence and full gain as unity (0 dB) unless an endpoint is given. Space no longer applies real-unit defaults to unit targets.
+  - Controllers (LV43): an unknown unit is rejected before a layer, swap or param name is stored, and a failed first write rolls the registration back so the id can be retried.
+  - Controllers (LV50): an omitted `ctl` on an adaptive layer or mutate swap selects the controller named Volume, and registration fails if the module has none. An explicit `ctl = 1` still means controller 1.
+  - Example: `examples/r8_voices/`.
+
 - v1.4 review fixes, R7 core reliability:
   - PCM (LV48): `sunvox.audioCallback` checks stereo capacity in the session's sample format, so float32 stereo needs 8 bytes per frame. `signals:push` bounds sized arrays and `SoundData` by their real size, matches float and int16 element types exactly, and rejects incomplete Lua stereo pairs. Raw pointers stay caller-sized.
   - Signals (LV41): normalized band and spectrum readings are clamped to 0..1. Raw magnitudes, onset detection and dB levels are unchanged.

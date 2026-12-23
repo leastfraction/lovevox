@@ -226,36 +226,97 @@ end
 -- ---------------------------------------------------------------------------------------------------------
 -- Handles
 -- ---------------------------------------------------------------------------------------------------------
-local function alive(h)
-  local s = h.slot
-  return s.gen == h.gen and s.voice == h.voice
+-- LV30: a handle is bound to the Project note record it started. A global stop (allNotesOff, silence),
+-- a close, or an accepted replacement on the same track ends that record, and the handle goes stale.
+local reconcile
+local function ownsNote(vm, v)
+  local proj = vm.proj
+  if not proj or proj:isClosed() then return false end
+  local rec = v.rec
+  if rec == nil then return true end
+  if proj._tracks[v.track] == rec then return true end
+  return proj._sounding ~= nil and proj._sounding[v.track] == rec
 end
 
-function Handle:isAlive() return alive(self) end
+local function alive(h)
+  local s = h.slot
+  if not (s.gen == h.gen and s.voice == h.voice) then return false end
+  return ownsNote(h.vm, h.voice)
+end
+
+function Handle:isAlive()
+  reconcile(self.vm)
+  return alive(self)
+end
 function Handle:getTrack() return self.track end
 
-local function endVoice(vm, v, stolen)
+local RELEASE_RETRY_CAP = 8
+
+-- Retire a voice whose note is already gone from the Project (global stop, close, replacement) without
+-- sending a note-off, which could cut the note that took the track.
+local function retireLost(vm, v)
   local s = v.slot
-  if s.voice ~= v then return false end
-  local ok = vm.proj:noteOff(nil, nil, s.track)
+  if s.voice ~= v then return end
   s.voice = nil
-  s.gen = s.gen + 1                     -- every handle of this voice is stale from here
+  s.gen = s.gen + 1
   v.alive = false
-  v.stolen = stolen and true or false
   vm.active = vm.active - 1
   if v.group then
     local g = vm.groups[v.group]
     if g then g.active = g.active - 1 end
   end
-  local cb = stolen and v.onSteal or v.onRelease
-  if cb then cb(v.handle) end
-  return ok ~= nil
+  if v.onRelease then
+    local ok, err = pcall(v.onRelease, v.handle)
+    if not ok then vm._cbErr = vm._cbErr or err end
+  end
+end
+
+function reconcile(vm)
+  for _, s in ipairs(vm.slots) do
+    local v = s.voice
+    if v and not ownsNote(vm, v) then retireLost(vm, v) end
+  end
+end
+
+-- LV28: only an accepted note-off retires a voice. On refusal the voice, its slot and its handle stay,
+-- and the caller gets nil, err. Callbacks run after the slot state is settled; a throwing callback is
+-- reported by the public call instead of unwinding the bookkeeping.
+local function endVoice(vm, v, stolen)
+  local s = v.slot
+  if s.voice ~= v then return false end
+  if ownsNote(vm, v) then
+    local ok, err = vm.proj:noteOff(nil, nil, s.track)
+    if ok == nil then
+      v.releaseErr = err
+      return nil, err
+    end
+  end
+  s.voice = nil
+  s.gen = s.gen + 1                     -- every handle of this voice is stale from here
+  v.alive = false
+  v.stolen = stolen and true or false
+  v.releasePending = nil
+  vm.active = vm.active - 1
+  if v.group then
+    local g = vm.groups[v.group]
+    if g then g.active = g.active - 1 end
+  end
+  local cb = stolen and (v.onSteal or v.onRelease) or v.onRelease
+  if cb then
+    local cok, cerr = pcall(cb, v.handle)
+    if not cok then vm._cbErr = vm._cbErr or cerr end
+  end
+  return true
 end
 
 --- h:release() -> true, or false, "stale voice" when this voice was already released or stolen.
 function Handle:release()
+  local vm = self.vm
+  reconcile(vm)
   if not alive(self) then return false, "stale voice" end
-  endVoice(self.vm, self.voice, false)
+  local ok, err = endVoice(vm, self.voice, false)
+  if ok == nil then return nil, err end
+  if vm._cbErr then local e = vm._cbErr; vm._cbErr = nil; error(e, 0) end
   return true
 end
 
@@ -263,6 +324,7 @@ end
 --- Semitones are counted from the note as played.
 function Handle:bend(a, b)
   local fn = "voice:bend"
+  reconcile(self.vm)
   if not alive(self) then return false, "stale voice" end
   local hz
   if type(a) == "table" then
@@ -286,25 +348,25 @@ function Handle:bend(a, b)
   return true
 end
 
---- h:ctl(ctl, value [, opts]) -> true, or false, "stale voice".
---- Sends a controller on this voice's track as a pattern-style event (0xCCEE: controller number, 1-based),
---- so only this voice's note hears it. ctl: a controller name of the voice's module, or a raw 0xCCEE number.
---- value: 0..32768 (the controller's real units), or 0..1 with opts.scaled = "norm".
+--- h:ctl(ctl, value [, opts]) -> true, or false, "stale voice", or nil, err.
+--- ctl: a raw 0xCCEE number (controller number, 1-based, in the high byte), sent as a pattern-style event on
+--- this voice's track. value is the event's XXYY field, 0..32768 for a normal controller.
+--- SunVox applies such an event to the module, so it changes every note on that module, not only this voice.
+--- A controller name is therefore refused with nil, err and nothing is sent; use proj:ctl to change the module
+--- on purpose. opts is accepted for compatibility.
 function Handle:ctl(ctl, value, opts)
   local fn = "voice:ctl"
+  reconcile(self.vm)
   if not alive(self) then return false, "stale voice" end
   local proj, v = self.vm.proj, self.voice
   local cc
   if type(ctl) == "string" then
+    -- LV31: a controller event on a track reaches the module itself, not one note. Measured on Generator,
+    -- FM and Analog generator: every controller, Volume included, changes for all notes on that module.
+    -- A named control is therefore refused and nothing is sent. A raw 0xCCEE number stays available.
     local ok, info = pcall(proj.ctlInfo, proj, v.module, ctl)
     if not ok then error(fn .. ": " .. tostring(info), 2) end
-    cc = (info.index + 1) * 256
-    if opts ~= nil and type(opts) == "table" and opts.scaled == "norm" then
-      rangeArg(value, fn, "value", 0, 1, 3)
-      value = info.min + value * (info.max - info.min)
-    else
-      finiteArg(value, fn, "value", 3)
-    end
+    return nil, ("%s: '%s' is a module controller, and a controller event on this voice's track changes it for every note on the module; use proj:ctl for a module-wide change, or pass a raw 0xCCEE number to send the event anyway"):format(fn, info.name)
   elseif type(ctl) == "number" then
     cc = intArg(ctl, fn, "ctl", 0, 0xFFFF, 3)
     finiteArg(value, fn, "value", 3)
@@ -322,6 +384,7 @@ end
 --- h:setPriority(p) -> true, or false, "stale voice".
 function Handle:setPriority(p)
   local fn = "voice:setPriority"
+  reconcile(self.vm)
   if not alive(self) then return false, "stale voice" end
   finiteArg(p, fn, "priority", 3)
   self.voice.priority = p
@@ -330,6 +393,7 @@ end
 
 --- h:getInfo() -> { track, module, note, vel, priority, group, tag, alive, stolen, age, id }.
 function Handle:getInfo()
+  reconcile(self.vm)
   local v = self.voice
   return { id = v.id, track = self.track, module = v.module, note = v.note, vel = v.vel, priority = v.priority,
     group = v.group, tag = v.tag, alive = alive(self), stolen = v.stolen == true, age = v.age }
@@ -362,7 +426,7 @@ local function pickVictim(cands, policy, incomingPriority)
 end
 
 local function freeSlot(vm)
-  for _, s in ipairs(vm.slots) do if not s.voice then return s end end
+  for _, s in ipairs(vm.slots) do if not s.voice and not s.reserved then return s end end
   return nil
 end
 
@@ -407,16 +471,20 @@ function Manager:play(spec)
     end
   end
 
+  reconcile(self)
   local victim, slot
   local groupFull = g and g.maxVoices and g.active >= g.maxVoices
   local globalFull = self.active >= self.maxVoices
-  if groupFull or globalFull then
+  -- LV29: a play nested in a steal or release callback takes another free slot, and fails if none is free,
+  -- instead of stealing while the outer operation still holds its slot.
+  local nested = (self.opDepth or 0) > 0
+  if (groupFull or globalFull) and not nested then
     local policy = callPolicy or (groupFull and g.steal) or self.steal
     if policy ~= "none" then
       local cands = {}
       for _, s in ipairs(self.slots) do
         local v = s.voice
-        if v and (not groupFull or v.group == group) then cands[#cands + 1] = v end
+        if v and not s.reserved and (not groupFull or v.group == group) then cands[#cands + 1] = v end
       end
       victim = pickVictim(cands, policy, priority)
     end
@@ -425,18 +493,30 @@ function Manager:play(spec)
       return nil, "voice budget full"
     end
     slot = victim.slot
+    slot.reserved = true
+    self.opDepth = (self.opDepth or 0) + 1
+    local ended, eerr = endVoice(self, victim, true)
+    self.opDepth = self.opDepth - 1
+    if ended == nil then
+      slot.reserved = nil
+      return nil, eerr                               -- the victim could not be released; nothing is stolen
+    end
     self.stolenCount = self.stolenCount + 1
-    endVoice(self, victim, true)
   else
     slot = freeSlot(self)
-    if not slot then                                   -- maxVoices lowered below the pool, or tracks held elsewhere
+    -- A nested play may use a free slot even when maxVoices is below the pool size; it never steals.
+    if not slot or (groupFull and nested) then
       self.rejectedCount = self.rejectedCount + 1
       return nil, "voice budget full"
     end
+    slot.reserved = true
   end
 
   local track, err = self.proj:note(m, note, vel, slot.track)
-  if not track then return nil, err end
+  if not track then
+    slot.reserved = nil
+    return nil, err
+  end
   self.gen = self.gen + 1
   self.seq = self.seq + 1
   slot.gen = self.gen
@@ -446,9 +526,12 @@ function Manager:play(spec)
   local h = setmetatable({ vm = self, slot = slot, voice = v, gen = slot.gen, track = slot.track }, Handle)
   v.handle = h
   slot.voice = v
+  slot.reserved = nil
+  v.rec = self.proj._tracks[slot.track]
   self.active = self.active + 1
   self.playedCount = self.playedCount + 1
   if g then g.active = g.active + 1 end
+  if self._cbErr then local e = self._cbErr; self._cbErr = nil; error(e, 0) end
   return h
 end
 
@@ -459,27 +542,59 @@ function Manager:update(dt)
   if dt == nil then dt = 0 end
   rangeArg(dt, fn, "dt", 0, nil, 3)
   self.time = self.time + dt
+  reconcile(self)
   local released = 0
+  self.opDepth = (self.opDepth or 0) + 1
   for _, s in ipairs(self.slots) do
     local v = s.voice
     if v then
       v.age = v.age + dt
-      if v.duration and v.age >= v.duration - 1e-9 then
-        endVoice(self, v, false)
-        released = released + 1
+      local due = v.releasePending or (v.duration and v.age >= v.duration - 1e-9)
+      if due and s.voice == v then
+        s.reserved = true
+        local ok = endVoice(self, v, false)
+        if s.voice ~= v then s.reserved = nil end
+        if ok == nil then
+          -- LV28: refused automatic release keeps the voice and retries on later updates, bounded.
+          v.releasePending = true
+          v.releaseTries = (v.releaseTries or 0) + 1
+          if v.releaseTries >= RELEASE_RETRY_CAP then
+            s.reserved = nil
+            v.releasePending = nil
+            self.releaseFailures = (self.releaseFailures or 0) + 1
+          end
+        else
+          released = released + 1
+        end
       end
     end
   end
+  self.opDepth = self.opDepth - 1
+  if self._cbErr then local e = self._cbErr; self._cbErr = nil; error(e, 0) end
   return released
 end
 
 local function releaseWhere(vm, pred)
+  reconcile(vm)
   local n = 0
   local list = {}
   for _, s in ipairs(vm.slots) do if s.voice and pred(s.voice) then list[#list + 1] = s.voice end end
+  vm.opDepth = (vm.opDepth or 0) + 1
   for _, v in ipairs(list) do
-    if v.slot.voice == v then endVoice(vm, v, false); n = n + 1 end
+    if v.slot.voice == v then
+      v.slot.reserved = true
+      local ok = endVoice(vm, v, false)
+      if v.slot.voice ~= v then v.slot.reserved = nil end
+      if ok == nil then
+        v.slot.reserved = nil
+        v.releasePending = true
+      else
+        n = n + 1
+      end
+    end
   end
+  vm.opDepth = vm.opDepth - 1
+  if vm._cbErr then local e = vm._cbErr; vm._cbErr = nil; error(e, 0) end
   return n
 end
 

@@ -6033,7 +6033,10 @@ function T.e4Tests()
     check("live bend in semitones works", b:bend(2) == true)
     check("live bend{ hz } works", b:bend{ hz = 440 } == true)
     check("live bend{ semitones } works", b:bend{ semitones = -1 } == true)
-    check("live ctl by name works", b:ctl("Volume", 80) == true)
+    local before = q:getCtl(b:getInfo().module, "Volume", 0)
+    local c1, c2 = b:ctl("Volume", 80)
+    check("live ctl by name is refused: a named controller is not per-voice (LV31)", c1 == nil and tostring(c2):find("module controller", 1, true) ~= nil, tostring(c2))
+    check("...and the refusal sends nothing", q:getCtl(b:getInfo().module, "Volume", 0) == before)
     check("live ctl by raw number works", b:ctl(0x0200, 80) == true)
     rejects("bend with a string errors while alive", "semitones", function() local x = b:bend("up"); return x end)
     rejects("bend{} without semitones or hz errors", "exactly one", function() local x = b:bend{}; return x end)
@@ -6347,6 +6350,7 @@ end
   T.spaceBenchSmoke()
   T.e4Tests()
   T.roamingBenchSmoke()
+  T.r8Tests()
 
   section("second instance after deinit (cdef redefinition is tolerated)")
   sunvox.deinit()
@@ -11044,6 +11048,186 @@ function T.r5Tests()
   end
 
   sunvox.setAudioTimeSource(nil)
+end
+
+-- R8 review fixes: voices and controller targets, in their own function (T.run is close to LuaJIT's 200-local limit).
+function T.r8Tests()
+  local voicesMod = require("sunvox.voices")
+  local spaceMod = require("sunvox.space")
+  local adaptiveMod = require("sunvox.adaptive")
+  local mutateMod = require("sunvox.mutate")
+  local function genProject(amp)
+    local p, perr = sunvox.new()
+    assert(p, perr)
+    local mods = { { name = "G", type = "Generator", ctls = { Sustain = 1 } },
+      { name = "H", type = "Generator", ctls = { Sustain = 1 } } }
+    local routes = { { "G", "Output" }, { "H", "Output" } }
+    if amp then
+      mods[#mods + 1] = { name = "Amp", type = "Amplifier" }
+      routes[#routes + 1] = { "Amp", "Output" }
+    end
+    p:buildGraph({ modules = mods, routes = routes })
+    return p
+  end
+  local real = sunvox.raw()
+  local function stub(over)
+    sunvox._swapNative(setmetatable(over, { __index = function(_, k) return real[k] end }))
+  end
+  local function unstub() sunvox._swapNative(real) end
+
+  -- The roaming bench example deinits SunVox in its love.quit.
+  if not sunvox.isInitialized() then sunvox.init{ offline = true } end
+
+  section("R8: voices (LV28, LV29, LV30, LV31)")
+  do
+    local p = genProject()
+    local vm = voicesMod.new(p, { maxVoices = 2, tracks = { 8, 9 } })
+    local h = assert(vm:play({ module = "G", note = "C4" }))
+    stub({ sv_send_event = function(slot, track, note, ...)
+      if note == sunvox.NOTE_OFF then return -1 end
+      return real.sv_send_event(slot, track, note, ...)
+    end })
+    local r, e = h:release()
+    unstub()
+    check("LV28: a refused manual release returns nil, err and keeps the voice", r == nil and e ~= nil and h:isAlive()
+      and vm:getTelemetry().active == 1, tostring(e))
+    check("LV28: retrying the release succeeds once the engine accepts it", h:release() == true and not h:isAlive()
+      and vm:getTelemetry().active == 0)
+    p:close()
+  end
+  do
+    local p = genProject()
+    local vm = voicesMod.new(p, { maxVoices = 2, tracks = { 8, 9 } })
+    local released = 0
+    local h = assert(vm:play({ module = "G", note = "C4", duration = 0.1, onRelease = function() released = released + 1 end }))
+    stub({ sv_send_event = function(slot, track, note, ...)
+      if note == sunvox.NOTE_OFF then return -1 end
+      return real.sv_send_event(slot, track, note, ...)
+    end })
+    local n = vm:update(0.2)
+    unstub()
+    check("LV28: a refused timed release is not counted and does not notify", n == 0 and released == 0 and h:isAlive(), n)
+    local n2 = vm:update(0.01)
+    check("LV28: the timed release is retried and completes", n2 == 1 and released == 1 and not h:isAlive(), n2)
+    p:close()
+  end
+  do
+    local p = genProject()
+    local vm = voicesMod.new(p, { maxVoices = 1, tracks = { 8 } })
+    local nested
+    local a = assert(vm:play({ module = "G", note = "C4", onSteal = function()
+      nested = vm:play({ module = "G", note = "E4" })
+    end }))
+    local b = assert(vm:play({ module = "G", note = "G4" }))
+    local t = vm:getTelemetry()
+    check("LV29: nested play from onSteal fails when no other slot is free", nested == nil and b:isAlive() and not a:isAlive())
+    check("LV29: nested play leaves one active voice and one note record", t.active == 1 and p:activeTracks() == 1,
+      ("active %d records %d"):format(t.active, p:activeTracks()))
+    vm:releaseAll()
+    check("LV29: releaseAll afterwards leaves nothing held", vm:getTelemetry().active == 0 and p:activeTracks() == 0)
+    p:close()
+  end
+  do
+    local p = genProject()
+    local vm = voicesMod.new(p, { maxVoices = 1, tracks = { 8, 9 } })
+    local nested, nestedTrack
+    assert(vm:play({ module = "G", note = "C4", onSteal = function()
+      local nerr
+      nested, nerr = vm:play({ module = "G", note = "E4" })
+      nestedTrack = nested and nested:getTrack() or nerr
+    end }))
+    local b = assert(vm:play({ module = "G", note = "G4" }))
+    check("LV29: nested play takes another free slot", nested ~= nil and nested:isAlive() and nestedTrack ~= b:getTrack()
+      and vm:getTelemetry().active == 2, nestedTrack)
+    p:close()
+  end
+  do
+    local p = genProject()
+    local vm = voicesMod.new(p, { maxVoices = 2, tracks = { 8, 9 } })
+    local h = assert(vm:play({ module = "G", note = "C4" }))
+    p:allNotesOff()
+    sunvox.render(480)
+    check("LV30: a handle is stale after allNotesOff", not h:isAlive() and vm:getTelemetry().active == 0)
+    local r, e = h:release()
+    check("LV30: releasing that handle returns false, stale voice", r == false and e == "stale voice")
+    local h2 = assert(vm:play({ module = "G", note = "D4", track = nil }))
+    p:note("G", "E4", 1, h2:getTrack())
+    check("LV30: an accepted replacement on the track makes the voice stale", not h2:isAlive())
+    p:close()
+  end
+  do
+    local p = genProject()
+    local vm = voicesMod.new(p, { maxVoices = 2, tracks = { 8, 9 } })
+    local a = assert(vm:play({ module = "G", note = "C4" }))
+    local before = p:getCtl("G", "Volume", 0)
+    local r, e = a:ctl("Volume", 0, { scaled = "norm" })
+    check("LV31: named voice:ctl is refused as a module controller", r == nil and tostring(e):find("module controller", 1, true) ~= nil, tostring(e))
+    check("LV31: the refusal leaves the module controller unchanged", p:getCtl("G", "Volume", 0) == before)
+    p:close()
+  end
+
+  section("R8: controller targets (LV34, LV35, LV36, LV42, LV43, LV50)")
+  do
+    local p = genProject(true)
+    local am = adaptiveMod.new(p)
+    am:addLayer("pad", { module = "Amp", gain = 0 })
+    sunvox.render(480)
+    check("LV50: an omitted ctl selects Volume on an Amplifier layer", p:getCtl("Amp", "Volume", 0) == 0
+      and p:getCtl("Amp", "Balance", 0) ~= 0 or p:getCtl("Amp", "Volume", 0) == 0, p:getCtl("Amp", "Volume", 0))
+    local ok = pcall(am.addLayer, am, "bad", { module = "G", ctl = "Volume", units = "bad" })
+    local retry = pcall(am.addLayer, am, "bad", { module = "G", ctl = "Volume" })
+    check("LV43: a bad unit is rejected before the layer name is taken", not ok and retry)
+    am:addLayer("db", { module = "Amp", ctl = "Volume", units = "db", gain = 1 })
+    sunvox.render(480)
+    check("LV42: a dB Amplifier layer at full gain is unity (256)", p:getCtl("Amp", "Volume", 0) == 256, p:getCtl("Amp", "Volume", 0))
+    am:setLayerGain("db", 0, 0)
+    sunvox.render(480)
+    check("LV42: a dB Amplifier layer at gain 0 is silent", p:getCtl("Amp", "Volume", 0) == 0, p:getCtl("Amp", "Volume", 0))
+    p:close()
+  end
+  do
+    local p = genProject(true)
+    local mut = mutateMod.new(p)
+    local ok = pcall(mut.addParam, mut, "x", { module = "G", ctl = "Volume", base = 64, min = 0, max = 128, units = "bad" })
+    local retry = pcall(mut.addParam, mut, "x", { module = "G", ctl = "Volume", base = 64, min = 0, max = 128 })
+    check("LV43: a bad unit is rejected before the param name is taken", not ok and retry)
+    local oks = pcall(mut.addSwap, mut, "s", { variants = { a = { module = "Amp", ctl = "Volume", units = "db" }, b = function() end }, initial = "a" })
+    sunvox.render(480)
+    check("LV42: a dB Amplifier swap installs with unity full gain", oks and p:getCtl("Amp", "Volume", 0) == 256, p:getCtl("Amp", "Volume", 0))
+    p:close()
+  end
+  do
+    local p = genProject()
+    local sp = spaceMod.new(p, { smoothing = 0 })
+    sp:addNode("a", { key = "C", reception = 1 })
+    sp:setLocation("a")
+    sp:addEmitter("e", { node = "a", targets = { gain = { module = "G", ctl = "Volume", max = 33 } } })
+    sp:update(0.02)
+    sunvox.render(480)
+    sp:setEmitter("e", { targets = { gain = { module = "H", ctl = "Volume", max = 33 } } })
+    sp:update(0.02)
+    sunvox.render(480)
+    check("LV36: a replacement emitter target receives its first write", p:getCtl("H", "Volume", 0) == 33, p:getCtl("H", "Volume", 0))
+    p:close()
+  end
+  do
+    local p = genProject()
+    local am = adaptiveMod.new(p)
+    am:addLayer("bed", { module = "G", ctl = "Volume", gain = 1, min = 0, max = 128 })
+    sunvox.render(480)
+    local tries = 0
+    stub({ sv_set_module_ctl_value = function(...)
+      tries = tries + 1
+      if tries == 1 then return -1 end
+      return real.sv_set_module_ctl_value(...)
+    end })
+    am:setLayerGain("bed", 0, 0)
+    for _ = 1, 5 do am:update(0.02); sunvox.render(480) end
+    unstub()
+    check("LV35: a refused layer write is retried on later updates", tries > 1 and p:getCtl("G", "Volume", 0) == 0,
+      ("tries %d volume %d"):format(tries, p:getCtl("G", "Volume", 0)))
+    p:close()
+  end
 end
 
 return T

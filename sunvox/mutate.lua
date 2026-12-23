@@ -115,7 +115,9 @@ local function compileGainTarget(mut, spec, fn, what)
     end
     local okm, m = pcall(mut.proj.module, mut.proj, spec.module)
     if not okm then error(fn .. ": " .. what .. ": " .. tostring(m), 3) end
-    local ctlArg = spec.ctl == nil and 1 or spec.ctl
+    -- LV50: an omitted ctl selects the controller named Volume, not controller 1 (Balance on an Amplifier).
+    local ctlArg = spec.ctl
+    if ctlArg == nil then ctlArg = "Volume" end
     local okc, info = pcall(mut.proj.ctlInfo, mut.proj, m, ctlArg)
     if not okc then error(fn .. ": " .. what .. ": " .. tostring(info), 3) end
     if spec.scaled ~= nil and spec.scaled ~= "norm" and spec.scaled ~= "real" then
@@ -128,10 +130,25 @@ local function compileGainTarget(mut, spec, fn, what)
       end
       unitMod = mut._units or require(parentName .. ".units")
       mut._units = unitMod
+      local valid = unitMod.getUnits(mut.proj, m, info.index)
+      local known = false
+      for _, u in ipairs(valid) do if u == spec.units then known = true end end
+      if not known then
+        error(fn .. ": " .. what .. ".units" .. " " .. show(spec.units) .. " is not available for '" .. info.name .. "'. Valid units: " .. table.concat(valid, ", "), 3)
+      end
     end
     local isAmpVol = mut.proj:getModuleType(m) == "Amplifier" and info.name == "Volume"
-    local defaultLo = spec.scaled == "norm" and 0 or (isAmpVol and 0 or info.min)
-    local defaultHi = spec.scaled == "norm" and 1 or (isAmpVol and 256 or info.max)
+    -- LV42: ranges are in the declared unit. In dB, gain 0 is silence and gain 1 is unity (0 dB).
+    local defaultLo, defaultHi
+    if spec.units == "db" then
+      defaultLo, defaultHi = -math.huge, 0
+    elseif spec.scaled == "norm" then
+      defaultLo, defaultHi = 0, 1
+    elseif isAmpVol then
+      defaultLo, defaultHi = 0, 256
+    else
+      defaultLo, defaultHi = info.min, info.max
+    end
     local lo = spec.min ~= nil and finiteArg(spec.min, fn, what .. ".min", 4) or defaultLo
     local hi = spec.max ~= nil and finiteArg(spec.max, fn, what .. ".max", 4) or defaultHi
     return {
@@ -157,11 +174,17 @@ local function writeGainTarget(mut, t, gain, variantName, swapView)
     t.fn(x, variantName, swapView)
   elseif t.kind == "macro" then
     local v = t.lo + (t.hi - t.lo) * x
-    if t.written == v then return end
+    if t.written == v then return true end
     t.written = v
     mut.macros:set(t.macro, v)
+    return true
   elseif t.kind == "ctl" then
     local raw = t.lo + (t.hi - t.lo) * x
+    if t.units == "db" then
+      -- LV42: gain is a linear amplitude. Silence at 0; otherwise hi dB plus the amplitude in dB.
+      raw = x <= 0 and -math.huge or t.hi + 20 * math.log(x) / math.log(10)
+      if t.lo ~= -math.huge and raw < t.lo then raw = t.lo end
+    end
     local v
     if t.units then
       v = t.unitMod.toReal(mut.proj, t.module, t.ctl, raw, t.units)
@@ -171,10 +194,18 @@ local function writeGainTarget(mut, t, gain, variantName, swapView)
       v = math.floor(raw + 0.5)
     end
     v = clamp(v, t.cmin, t.cmax)
-    if t.written == v then return end
-    t.written = v
-    mut.proj:setBase(t.module, t.ctl, v, { scaled = 0 })
+    if t.written == v and not t.dirty then return true end
+    local ok = mut.proj:setBase(t.module, t.ctl, v, { scaled = 0 })
+    if ok == nil then
+      t.dirty = true
+      t.tries = (t.tries or 0) + 1
+      if t.tries >= 8 then t.dirty = nil end
+      return false
+    end
+    t.written, t.dirty, t.tries = v, nil, 0
+    return true
   end
+  return true
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -298,11 +329,14 @@ local function writeSwapGains(mut, sw, force)
   local view = swapView(sw)
   for _, vname in ipairs(sw.variantOrder) do
     local v = sw.variants[vname]
-    if force or v.lastWritten == nil or math.abs(v.gain - v.lastWritten) > 1e-7 then
-      v.lastWritten = v.gain
+    local dirty = false
+    for _, t in ipairs(v.targets) do if t.dirty then dirty = true end end
+    if force or dirty or v.lastWritten == nil or math.abs(v.gain - v.lastWritten) > 1e-7 then
+      local accepted = true
       for _, t in ipairs(v.targets) do
-        writeGainTarget(mut, t, v.gain, vname, view)
+        if writeGainTarget(mut, t, v.gain, vname, view) == false then accepted = false end
       end
+      if accepted then v.lastWritten = v.gain else v.lastWritten = nil end
       if v.onUpdate then
         v.onUpdate(v.gain, vname, view)
       end
@@ -406,7 +440,12 @@ function Mutate:addSwap(id, spec)
   }
   self.swaps[id] = sw
   self.swapOrder[#self.swapOrder + 1] = id
-  writeSwapGains(self, sw, true)
+  local ok, err = pcall(writeSwapGains, self, sw, true)
+  if not ok then
+    self.swaps[id] = nil
+    for i, sid in ipairs(self.swapOrder) do if sid == id then table.remove(self.swapOrder, i); break end end
+    error(err, 0)
+  end
   local view = swapView(sw)
   return view
 end
@@ -486,7 +525,15 @@ function Mutate:swapTo(id, variantName, opts)
 end
 
 local function advanceSwap(mut, sw, dt)
-  if not sw.fading then return end
+  if not sw.fading then
+    -- LV35: a finished swap still retries a controller write the engine refused.
+    local dirty = false
+    for _, vname in ipairs(sw.variantOrder) do
+      for _, t in ipairs(sw.variants[vname].targets) do if t.dirty then dirty = true end end
+    end
+    if dirty then writeSwapGains(mut, sw, false) end
+    return
+  end
   sw.fadeElapsed = sw.fadeElapsed + dt
   local u = sw.fadeTime > 0 and clamp(sw.fadeElapsed / sw.fadeTime, 0, 1) or 1
   sw.progress = u
@@ -568,9 +615,16 @@ local function writeParam(mut, p, force)
       v = math.floor(val + 0.5)
     end
     v = clamp(v, ct.cmin, ct.cmax)
-    if ct.written ~= v then
-      ct.written = v
-      mut.proj:setBase(ct.module, ct.ctl, v, { scaled = 0 })
+    if ct.written ~= v or ct.dirty then
+      local ok = mut.proj:setBase(ct.module, ct.ctl, v, { scaled = 0 })
+      if ok == nil then
+        ct.dirty = true
+        ct.tries = (ct.tries or 0) + 1
+        if ct.tries >= 8 then ct.dirty = nil end
+        p.value = nil
+      else
+        ct.written, ct.dirty, ct.tries = v, nil, 0
+      end
     end
   end
   if p.macro then
@@ -635,6 +689,12 @@ function Mutate:addParam(id, spec)
       end
       unitMod = self._units or require(parentName .. ".units")
       self._units = unitMod
+      local valid = unitMod.getUnits(self.proj, m, info.index)
+      local known = false
+      for _, u in ipairs(valid) do if u == spec.units then known = true end end
+      if not known then
+        error(fn .. ": " .. "units" .. " " .. show(spec.units) .. " is not available for '" .. info.name .. "'. Valid units: " .. table.concat(valid, ", "), 2)
+      end
     end
     ctlTarget = {
       module = m,
@@ -676,7 +736,12 @@ function Mutate:addParam(id, spec)
   }
   self.params[id] = p
   self.paramOrder[#self.paramOrder + 1] = id
-  writeParam(self, p, true)
+  local ok, err = pcall(writeParam, self, p, true)
+  if not ok then
+    self.params[id] = nil
+    for i, pid in ipairs(self.paramOrder) do if pid == id then table.remove(self.paramOrder, i); break end end
+    error(err, 0)
+  end
   local view = paramView(p)
   return view
 end
